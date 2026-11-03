@@ -40,9 +40,11 @@ import { ChildAppShell } from './components/ChildAppShell';
 import { DesignSystemGallery } from './components/DesignSystemGallery';
 import { Milestone1TestRunner } from './components/Milestone1TestRunner';
 import { BackendConsole } from './components/BackendConsole';
+import { DeviceManagementConsole } from './components/DeviceManagementConsole';
 
 type TabType =
   | 'overview'
+  | 'device_management'
   | 'backend_console'
   | 'parent_shell'
   | 'child_shell'
@@ -59,7 +61,7 @@ type TabType =
   | 'milestones';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabType>('backend_console');
+  const [activeTab, setActiveTab] = useState<TabType>('device_management');
   const [searchQuery, setSearchQuery] = useState('');
   const [priorityFilter, setPriorityFilter] = useState<'ALL' | 'P0' | 'P1' | 'P2'>('ALL');
   const [selectedReq, setSelectedReq] = useState<Requirement | null>(null);
@@ -100,8 +102,8 @@ export default function App() {
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-base font-bold tracking-tight text-white">FamilyGuard Platform Workbench</h1>
-              <span className="px-2 py-0.5 text-xs font-semibold uppercase tracking-wider rounded-md bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">
-                Milestone 2 Completed
+              <span className="px-2 py-0.5 text-xs font-semibold uppercase tracking-wider rounded-md bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                Milestone 3 (Pairing & Devices)
               </span>
             </div>
             <p className="text-xs text-slate-400">Spring Boot 3.3 + PostgreSQL 16 + Android Jetpack Compose</p>
@@ -111,10 +113,11 @@ export default function App() {
         {/* Global Navigation Tabs */}
         <nav className="flex items-center gap-1 overflow-x-auto py-1 scrollbar-none">
           {[
+            { id: 'device_management', label: 'Device & Pairing Engine', icon: Smartphone, badge: 'M3 Active' },
             { id: 'backend_console', label: 'Backend API Engine', icon: Server, badge: 'M2 Live' },
             { id: 'parent_shell', label: 'Parent App Shell', icon: Smartphone, badge: '38 Screens' },
             { id: 'child_shell', label: 'Child App Shell', icon: Shield, badge: '11 Screens' },
-            { id: 'test_runner', label: 'Test Suites', icon: Activity, badge: '13 M2 / 16 UI' },
+            { id: 'test_runner', label: 'Test Suites', icon: Activity, badge: '13 M3 / 13 M2 / 16 UI' },
             { id: 'design_system', label: 'Design Tokens', icon: Palette },
             { id: 'overview', label: 'Architecture', icon: Compass },
             { id: 'rtm', label: 'RTM (36 FRs)', icon: FileText },
@@ -134,7 +137,7 @@ export default function App() {
                 onClick={() => setActiveTab(tab.id as TabType)}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium transition-all whitespace-nowrap ${
                   isActive
-                    ? 'bg-cyan-600 text-white shadow-md shadow-cyan-600/30'
+                    ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30'
                     : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
                 }`}
               >
@@ -143,7 +146,7 @@ export default function App() {
                 {tab.badge && (
                   <span
                     className={`ml-1 px-1.5 py-0.2 text-[10px] font-bold rounded ${
-                      isActive ? 'bg-cyan-700 text-cyan-100' : 'bg-slate-800 text-slate-300'
+                      isActive ? 'bg-indigo-700 text-indigo-100' : 'bg-slate-800 text-slate-300'
                     }`}
                   >
                     {tab.badge}
@@ -157,6 +160,9 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-6 space-y-6">
+        {/* TAB: DEVICE MANAGEMENT & PAIRING (M3) */}
+        {activeTab === 'device_management' && <DeviceManagementConsole />}
+
         {/* TAB: BACKEND CONSOLE (M2) */}
         {activeTab === 'backend_console' && <BackendConsole />}
 

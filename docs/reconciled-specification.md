@@ -58,13 +58,53 @@ The automated test runner was executed via `npx tsx test/backend-integration.tes
 
 ---
 
-## 3. Milestone Progress Status
+## 3. Milestone 3 Pairing & Device Management — Verified Implementation
+
+### 3.1 Device Management Architecture & Implementation
+* **Capability Negotiator (`android/app-child/src/main/java/com/familyguard/child/pairing/CapabilityNegotiator.kt`):**
+  * Android runtime probe inspecting `DevicePolicyManager.isDeviceOwnerApp()`, `UsageStatsManager`, `VpnService.prepare()`, `Settings.canDrawOverlays()`, and `PowerManager.isIgnoringBatteryOptimizations()`.
+  * Negotiates between `DEVICE_OWNER` mode (full hardware policy enforcement, package suspension, anti-uninstall) and `STANDARD_COMPANION` mode (reactive overlays, notification-based alerts).
+* **Pairing Session Controller & Engine (`DeviceController.java`, `DeviceDtos.java`, `apiEngine.ts`):**
+  * Generates cryptographically random 6-digit numeric tokens with a strict 15-minute TTL (`expiresInSeconds: 900`).
+  * Tokens are hashed with SHA-256 before storage in `pairing_sessions`.
+  * QR Code payload formatted as compact JSON: `{"v":1,"sid":"...","fid":"...","tok":"...","exp":...}`.
+  * Atomic claim locking: Enforces single-use invalidation (`used_at IS NOT NULL`). Replay attacks are rejected with HTTP 410 `TOKEN_ALREADY_USED`.
+  * Expired tokens are rejected with HTTP 410 `TOKEN_EXPIRED`.
+* **Heartbeat & Telemetry Ingestion (`/v1/devices/{id}/heartbeat`):**
+  * Device check-in processing battery level, charging status, policy version, and active OS permission states.
+  * **Dynamic Health Derivation:** If critical Usage Stats permission is revoked in Android OS Settings, device status immediately shifts from `HEALTHY` to `DEGRADED`, triggering parent alerts.
+* **Remote Unpairing & Credential Revocation (`DELETE /v1/devices/{id}/enrollment`):**
+  * Immediate revocation marks enrollment status as `REVOKED`.
+  * Subsequent device heartbeat attempts receive HTTP 401 Unauthorized (`DEVICE_REVOKED`).
+  * Emits tamper-evident audit record `DEVICE_UNPAIRED`.
+
+### 3.2 Milestone 3 Integration Test Suite Results (`test/device-pairing.test.ts`)
+Executed via `npx tsx test/device-pairing.test.ts`. All 13 tests passed:
+1. `[PASS] TC-001a: Pairing Token Generation Success` (HTTP 201 with 6-digit numeric token)
+2. `[PASS] TC-001b: 15-Minute TTL and QR Payload Structure` (expiresInSeconds=900, QR payload present)
+3. `[PASS] TC-001c: QR Payload Fields Match Reconciled Spec v2.2` (v=1, sid matches, tok matches, fid matches)
+4. `[PASS] TC-002: Rejection of Expired Pairing Token` (HTTP 410 with TOKEN_EXPIRED)
+5. `[PASS] TC-003a: First Enrollment Claim Succeeds` (HTTP 200 with deviceJwt and deviceSecret)
+6. `[PASS] TC-003b: Replay Attempt Rejected with HTTP 410` (HTTP 410 TOKEN_ALREADY_USED)
+7. `[PASS] TC-004a: Standard Companion Mode Verified for Non-DO Device` (provisioningMode: STANDARD_COMPANION)
+8. `[PASS] TC-004b: Device Owner Mode Verified when isDeviceOwner=true` (provisioningMode: DEVICE_OWNER)
+9. `[PASS] TC-005a: Heartbeat with full permissions reports HEALTHY` (HTTP 200 with healthStatus=HEALTHY)
+10. `[PASS] TC-005b: Revocation of Usage Stats immediately shifts health to DEGRADED` (HTTP 200 with healthStatus=DEGRADED)
+11. `[PASS] TC-006a: Guardian successfully unpairs device (P16 action)` (HTTP 200 with status=REVOKED)
+12. `[PASS] TC-006b: Revoked Device Heartbeat Rejected with HTTP 401` (HTTP 401 DEVICE_REVOKED)
+13. `[PASS] TC-007: Audit Ledger contains all lifecycle events` (PAIRING_SESSION_CREATED, DEVICE_ENROLLED, and DEVICE_UNPAIRED)
+
+---
+
+## 4. Milestone Progress Status
 * **Milestone 0 (Requirements & Technical Foundation):** Approved.
 * **Milestone 1 (Design Foundation & Application Shells):** Completed & Verified (16/16 UI Tests Passed).
-* **Milestone 2 (Backend Foundation):** **Completed & Verified (13/13 Integration Tests Passed).**
-* **Next Stage — Milestone 3 (Pairing and Device Management):**
-  * Parent-child device pairing flow (P06 / C02).
-  * 15-minute ephemeral pairing session generation with QR code.
-  * Hardware capability negotiator probe (`isDeviceOwner`, SDK level, permissions).
-  * Device heartbeat check-in service (P08 / C04).
-  * Device unpairing and instant credential revocation (P16).
+* **Milestone 2 (Backend Foundation):** Completed & Verified (13/13 Integration Tests Passed).
+* **Milestone 3 (Pairing and Device Management):** **Completed & Verified (13/13 Integration Tests Passed).**
+* **Next Stage — Milestone 4 (Policy Management Engine):**
+  * Time limit configuration (daily budget, category limits).
+  * Downtime & bed-time scheduling (curfew windows, weekend vs weekday variations).
+  * Monotonically increasing policy versioning with SHA-256 checksums.
+  * Policy sync & delta compilation endpoint (`GET /v1/devices/{id}/policy`).
+  * Instant lock override (`POST /v1/devices/{id}/lock`).
+

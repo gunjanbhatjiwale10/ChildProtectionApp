@@ -119,6 +119,102 @@ paths:
               schema:
                 $ref: '#/components/schemas/ChildProfileResponse'
 
+  /families/{familyId}/pairing-sessions:
+    post:
+      summary: Generate one-time 15-minute pairing session and QR payload (P06)
+      operationId: createPairingSession
+      parameters:
+        - name: familyId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '201':
+          description: Pairing token and QR payload generated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PairingSessionResponse'
+
+  /device-enrollments/claim:
+    post:
+      summary: Child agent claims pairing session with verified capability profile (C02)
+      operationId: claimDeviceEnrollment
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClaimEnrollmentRequest'
+      responses:
+        '200':
+          description: Device claimed successfully; HMAC credentials returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceCredentialsResponse'
+        '400':
+          $ref: '#/components/responses/400BadRequest'
+        '410':
+          description: Pairing token expired or already claimed
+
+  /devices:
+    get:
+      summary: List all enrolled family devices with capability profiles (P10)
+      operationId: listDevices
+      responses:
+        '200':
+          description: List of family devices
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DeviceDetail'
+
+  /devices/{deviceId}/heartbeat:
+    post:
+      summary: Child agent periodic health check-in (P08, C04)
+      operationId: submitHeartbeat
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HeartbeatRequest'
+      responses:
+        '200':
+          description: Heartbeat received; health status evaluated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HeartbeatResponse'
+
+  /devices/{deviceId}/enrollment:
+    delete:
+      summary: Guardian unpairs device and revokes credentials immediately (P16)
+      operationId: unpairDevice
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Device credentials revoked; unpair complete
+
 components:
   securitySchemes:
     bearerAuth:
