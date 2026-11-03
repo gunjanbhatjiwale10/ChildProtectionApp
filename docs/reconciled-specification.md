@@ -96,15 +96,50 @@ Executed via `npx tsx test/device-pairing.test.ts`. All 13 tests passed:
 
 ---
 
-## 4. Milestone Progress Status
+## 4. Milestone 4: Policy Management & App Rules Implementation
+
+### 4.1 Architecture & Domain Models
+* **Policy Versioning:** Monotonically increasing versions (`v1, v2, v3...`) stored in `policy_versions` table with SHA-256 payload checksums.
+* **Daily Screen Time Budget:** Overall daily allowance in minutes (0–360m) configured on `PUT /v1/families/{id}/children/{childId}/policy`.
+* **Category Limits:** Individual quotas for `GAMES`, `SOCIAL`, `ENTERTAINMENT`, and `EDUCATION`.
+* **Bedtime Curfew Windows:** Dual weekday (Sun–Thu) and weekend (Fri–Sat) time windows. Active status evaluated via `isBedtimeActive()`.
+* **Instant Emergency Lock (P08):** `POST /v1/devices/{id}/lock` instantly locks child device screen regardless of remaining daily quota; emits `INSTANT_LOCK_ENGAGED` or `INSTANT_LOCK_RELEASED` in append-only audit ledger.
+* **Conflict Resolution:** Mandatory safety blocks (e.g. Gambling/Casino) cannot be unblocked by parent allowlists; mandatory flag strictly takes precedence.
+* **Android Enforcer (`PolicyEnforcer.kt`):** Dual-mode enforcement adapter supporting enterprise `DevicePolicyManager.setPackagesSuspended()` for `DEVICE_OWNER` mode vs reactive `SYSTEM_ALERT_WINDOW` overlay for `STANDARD_COMPANION` mode.
+
+### 4.2 Milestone 4 Automated Test Suite Results (`test/policy-engine.test.ts`)
+Executed via `npx tsx test/policy-engine.test.ts`. All 17 tests passed (100%):
+1. `[PASS] TC-008a: Initial Policy Auto-Bootstrap (Version 1)`
+2. `[PASS] TC-008b: First Policy Update Increments Version to 2`
+3. `[PASS] TC-008c: Second Update Monotonically Increments to Version 3`
+4. `[PASS] TC-009a: Rejection of Negative Screen Time Quota (HTTP 400 ProblemDetails)`
+5. `[PASS] TC-009b: Category Limits Preserved and Normalized`
+6. `[PASS] TC-010a: Weekday Bedtime Active During Curfew Window (22:00)`
+7. `[PASS] TC-010b: Weekday Bedtime Inactive During Daytime (14:00)`
+8. `[PASS] TC-010c: Weekend Extended Hours Honored (Inactive at 21:30, Active at 23:15)`
+9. `[PASS] TC-011a: Guardian Instant Lock Engaged`
+10. `[PASS] TC-011b: Device Policy Sync Reflects Emergency Lock Status and Reason`
+11. `[PASS] TC-011c: Guardian Instant Lock Released`
+12. `[PASS] TC-012a: Policy Payload Checksum Matches SHA-256 Digest`
+13. `[PASS] TC-012b: Revoked Device Policy Sync Denied with HTTP 401`
+14. `[PASS] TC-013a: Device Policy Acknowledgement Accepted as ENFORCED`
+15. `[PASS] TC-013b: Degraded Enforcement State Recorded with Diagnostic Rationale`
+16. `[PASS] TC-014a: Mandatory Safety Block Overrides Parental Allowlist`
+17. `[PASS] TC-014b: Cross-Tenant Policy Access Forbidden (HTTP 403 BOLA Prevention)`
+
+---
+
+## 5. Milestone Progress Status
 * **Milestone 0 (Requirements & Technical Foundation):** Approved.
 * **Milestone 1 (Design Foundation & Application Shells):** Completed & Verified (16/16 UI Tests Passed).
 * **Milestone 2 (Backend Foundation):** Completed & Verified (13/13 Integration Tests Passed).
-* **Milestone 3 (Pairing and Device Management):** **Completed & Verified (13/13 Integration Tests Passed).**
-* **Next Stage — Milestone 4 (Policy Management Engine):**
-  * Time limit configuration (daily budget, category limits).
-  * Downtime & bed-time scheduling (curfew windows, weekend vs weekday variations).
-  * Monotonically increasing policy versioning with SHA-256 checksums.
-  * Policy sync & delta compilation endpoint (`GET /v1/devices/{id}/policy`).
-  * Instant lock override (`POST /v1/devices/{id}/lock`).
+* **Milestone 3 (Pairing and Device Management):** Completed & Verified (13/13 Integration Tests Passed).
+* **Milestone 4 (Policy Management Engine & App Rules):** **Completed & Verified (17/17 Policy Engine Tests Passed).**
+* **Cumulative Tests Passed:** **59 / 59 Tests (100% Pass Rate).**
+* **Next Stage — Milestone 5 (Requests & Approvals):**
+  * Child extra-time requests (C07, C08) with requested duration and optional reason.
+  * Guardian requests inbox (P28, P29, P30) with 15-minute expiration timer and biometric re-authentication hook.
+  * Ephemeral extra-time grant issuance without permanent policy drift.
+  * Child grant receipt sync and monotonic countdown timer.
+
 

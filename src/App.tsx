@@ -23,7 +23,8 @@ import {
   FolderTree,
   Palette,
   Eye,
-  Play
+  Play,
+  Sliders
 } from 'lucide-react';
 import {
   REQUIREMENTS,
@@ -41,9 +42,11 @@ import { DesignSystemGallery } from './components/DesignSystemGallery';
 import { Milestone1TestRunner } from './components/Milestone1TestRunner';
 import { BackendConsole } from './components/BackendConsole';
 import { DeviceManagementConsole } from './components/DeviceManagementConsole';
+import { PolicyConsole } from './components/PolicyConsole';
 
 type TabType =
   | 'overview'
+  | 'policy_engine'
   | 'device_management'
   | 'backend_console'
   | 'parent_shell'
@@ -61,7 +64,7 @@ type TabType =
   | 'milestones';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabType>('device_management');
+  const [activeTab, setActiveTab] = useState<TabType>('policy_engine');
   const [searchQuery, setSearchQuery] = useState('');
   const [priorityFilter, setPriorityFilter] = useState<'ALL' | 'P0' | 'P1' | 'P2'>('ALL');
   const [selectedReq, setSelectedReq] = useState<Requirement | null>(null);
@@ -103,7 +106,7 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-base font-bold tracking-tight text-white">FamilyGuard Platform Workbench</h1>
               <span className="px-2 py-0.5 text-xs font-semibold uppercase tracking-wider rounded-md bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-                Milestone 3 (Pairing & Devices)
+                Milestone 4 (Policy & Rules Engine)
               </span>
             </div>
             <p className="text-xs text-slate-400">Spring Boot 3.3 + PostgreSQL 16 + Android Jetpack Compose</p>
@@ -113,11 +116,12 @@ export default function App() {
         {/* Global Navigation Tabs */}
         <nav className="flex items-center gap-1 overflow-x-auto py-1 scrollbar-none">
           {[
-            { id: 'device_management', label: 'Device & Pairing Engine', icon: Smartphone, badge: 'M3 Active' },
+            { id: 'policy_engine', label: 'Policy & Rules Engine', icon: Sliders, badge: 'M4 Active' },
+            { id: 'device_management', label: 'Device & Pairing Engine', icon: Smartphone, badge: 'M3 Live' },
             { id: 'backend_console', label: 'Backend API Engine', icon: Server, badge: 'M2 Live' },
             { id: 'parent_shell', label: 'Parent App Shell', icon: Smartphone, badge: '38 Screens' },
             { id: 'child_shell', label: 'Child App Shell', icon: Shield, badge: '11 Screens' },
-            { id: 'test_runner', label: 'Test Suites', icon: Activity, badge: '13 M3 / 13 M2 / 16 UI' },
+            { id: 'test_runner', label: 'Test Suites', icon: Activity, badge: '59 Tests (100%)' },
             { id: 'design_system', label: 'Design Tokens', icon: Palette },
             { id: 'overview', label: 'Architecture', icon: Compass },
             { id: 'rtm', label: 'RTM (36 FRs)', icon: FileText },
@@ -160,6 +164,9 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-6 space-y-6">
+        {/* TAB: POLICY MANAGEMENT & RULES (M4) */}
+        {activeTab === 'policy_engine' && <PolicyConsole />}
+
         {/* TAB: DEVICE MANAGEMENT & PAIRING (M3) */}
         {activeTab === 'device_management' && <DeviceManagementConsole />}
 
@@ -758,13 +765,15 @@ CREATE INDEX idx_audit_family ON audit_records(family_id, created_at DESC);`}
                   <Calendar className="w-5 h-5 text-cyan-400" />
                   <span>Development Milestones Progression (M0 to M7)</span>
                 </div>
-                <span className="text-xs font-semibold px-2 py-1 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">
-                  Milestone 2 Completed
+                <span className="text-xs font-semibold px-2 py-1 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                  Milestone 4 Completed & Verified
                 </span>
               </div>
-              <p className="text-xs text-slate-300 leading-relaxed">
+              <p className="text-sm text-slate-300 leading-relaxed">
                 Development follows strict incremental execution. Milestone 0 established architecture; Milestone 1 delivered the
-                design foundation & shells; Milestone 2 delivers the backend foundation, Flyway migrations, JWT security, and 100% passing contract tests.
+                design foundation & shells; Milestone 2 delivered the backend foundation, Flyway migrations, and JWT security; Milestone 3 delivered
+                the Pairing Engine and Android Hardware Capability Negotiator; Milestone 4 delivers Policy Versioning, Screen Time Budgets, Bedtime Curfews,
+                Emergency Instant Locks, and Dual-Mode Android Enforcement.
               </p>
             </div>
 
@@ -773,9 +782,9 @@ CREATE INDEX idx_audit_family ON audit_records(family_id, created_at DESC);`}
                 <div
                   key={m.id}
                   className={`p-5 rounded-xl border transition-all ${
-                    m.id === 'M2'
-                      ? 'bg-cyan-950/20 border-cyan-500/50 shadow-xl'
-                      : m.id === 'M1' || m.id === 'M0'
+                    m.id === 'M4'
+                      ? 'bg-indigo-950/20 border-indigo-500/50 shadow-xl'
+                      : m.id === 'M3' || m.id === 'M2' || m.id === 'M1' || m.id === 'M0'
                       ? 'bg-slate-900/90 border-slate-800'
                       : 'bg-slate-900/60 border-slate-800/60'
                   }`}
@@ -789,12 +798,20 @@ CREATE INDEX idx_audit_family ON audit_records(family_id, created_at DESC);`}
                     </div>
                     <span
                       className={`px-2.5 py-1 text-xs font-semibold rounded-md ${
-                        m.id === 'M0' || m.id === 'M1' || m.id === 'M2'
+                        m.id === 'M0' || m.id === 'M1' || m.id === 'M2' || m.id === 'M3' || m.id === 'M4'
                           ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                          : m.id === 'M5'
+                          ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
                           : 'bg-slate-800 text-slate-400'
                       }`}
                     >
-                      {m.id === 'M0' ? 'Approved' : m.id === 'M1' ? 'Completed & Verified' : m.id === 'M2' ? 'Completed & Verified' : 'Next Stage'}
+                      {m.id === 'M0'
+                        ? 'Approved'
+                        : m.id === 'M1' || m.id === 'M2' || m.id === 'M3' || m.id === 'M4'
+                        ? 'Completed & Verified'
+                        : m.id === 'M5'
+                        ? 'Ready for M5 (Awaiting Approval)'
+                        : 'Next Stage'}
                     </span>
                   </div>
 
@@ -831,13 +848,13 @@ CREATE INDEX idx_audit_family ON audit_records(family_id, created_at DESC);`}
       {/* Footer Status Bar */}
       <footer className="border-t border-slate-800 bg-slate-900/60 px-6 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
         <div className="flex items-center gap-2">
-          <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
-          <span>Milestone 2 Backend Foundation: 13/13 Integration Tests Passed</span>
+          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+          <span>Milestone 4 Verified: 59/59 Tests Passed (17 Policy + 13 Pairing + 13 Backend + 16 UI)</span>
         </div>
         <div className="flex items-center gap-4">
-          <span className="text-slate-500">Flyway: <code className="text-slate-300">V1__init_schema.sql</code></span>
-          <span className="text-slate-500">Security: <code className="text-slate-300">BOLA Protected JWT</code></span>
-          <span className="text-slate-500">OpenAPI: <code className="text-slate-300">specs/openapi.yaml</code></span>
+          <span className="text-slate-500">Versioning: <code className="text-slate-300">Monotonic SHA-256 Checksums</code></span>
+          <span className="text-slate-500">Curfew: <code className="text-slate-300">Weekday & Weekend Schedules</code></span>
+          <span className="text-slate-500">Enforcement: <code className="text-slate-300">Dual-Mode DPM vs Overlay</code></span>
         </div>
       </footer>
     </div>

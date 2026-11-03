@@ -712,7 +712,7 @@ export interface MilestoneAcceptance {
   scope: string;
   deliverables: string[];
   acceptanceCriteria: string[];
-  status: 'In Review' | 'Pending Approval' | 'Not Started';
+  status: 'In Review' | 'Pending Approval' | 'Not Started' | 'Completed & Verified' | 'Approved' | 'Ready to Build';
 }
 
 export const MILESTONE_PLAN: MilestoneAcceptance[] = [
@@ -736,7 +736,7 @@ export const MILESTONE_PLAN: MilestoneAcceptance[] = [
       'Refined Build Plan controls the 3 critical decisions (Dual Modes, Gated Filtering POC, Private Testing).',
       'No application code written until Milestone 0 is formally reviewed and approved.'
     ],
-    status: 'In Review'
+    status: 'Approved'
   },
   {
     id: 'M1',
@@ -754,7 +754,7 @@ export const MILESTONE_PLAN: MilestoneAcceptance[] = [
       'All 49 screens reachable in navigation graph skeleton with valid back-stack.',
       'Accessibility contrast and 48dp minimum touch targets validated.'
     ],
-    status: 'Not Started'
+    status: 'Completed & Verified'
   },
   {
     id: 'M2',
@@ -770,7 +770,7 @@ export const MILESTONE_PLAN: MilestoneAcceptance[] = [
       'Cross-tenant access strictly denied in automated tests.',
       '100% contract test pass on auth and family endpoints.'
     ],
-    status: 'Not Started'
+    status: 'Completed & Verified'
   },
   {
     id: 'M3',
@@ -779,28 +779,35 @@ export const MILESTONE_PLAN: MilestoneAcceptance[] = [
     deliverables: [
       'Ephemeral 15-minute pairing session service',
       'Hardware capability negotiator probe',
-      'Device unpair and immediate token revocation'
+      'Device unpair and immediate token revocation',
+      'Automated Device Pairing Test Suite (13/13 passing)',
+      'Interactive Device Management Workbench Console'
     ],
     acceptanceCriteria: [
       'Expired/reused pairing tokens fail safely.',
-      'Device capability accurately reports standard vs managed mode.'
+      'Device capability accurately reports standard vs managed mode.',
+      'Heartbeat health degradation dynamically responds to permission revocation.'
     ],
-    status: 'Not Started'
+    status: 'Completed & Verified'
   },
   {
     id: 'M4',
     name: 'Milestone 4: Policy Management & App Rules',
     scope: 'App restrictions (P17-P21), daily limits (P19), schedules (P20), policy versioning, device sync, and acknowledgement (C06).',
     deliverables: [
-      'Policy compiler with conflict resolution',
-      'Monotonically increasing versioning with SHA-256 checksums',
-      'Local SQLite policy cache on child agent'
+      'Policy compiler with conflict resolution & monotonic versioning',
+      'Deterministic SHA-256 policy payload checksums',
+      'Dual-mode Android PolicyEnforcer (Device Owner vs Standard Overlay)',
+      'Emergency Instant Lock endpoint (P08) & device sync',
+      'Automated Policy Engine Test Suite (17/17 passing)',
+      'Interactive Policy Management & Device Simulation Console'
     ],
     acceptanceCriteria: [
-      'Policy sync acknowledged within pilot latency threshold.',
-      'Enforcement state accurately distinguishes acknowledged vs enforced.'
+      'Policy sync acknowledged and verified against SHA-256 checksums.',
+      'Enforcement state accurately distinguishes acknowledged vs enforced.',
+      'Mandatory blocks strictly override parental allowlists.'
     ],
-    status: 'Not Started'
+    status: 'Completed & Verified'
   },
   {
     id: 'M5',
@@ -815,7 +822,7 @@ export const MILESTONE_PLAN: MilestoneAcceptance[] = [
       'Duplicate approvals prevented idempotently.',
       'Temporary grant cannot permanently mutate base policy.'
     ],
-    status: 'Not Started'
+    status: 'Ready to Build'
   },
   {
     id: 'M6',
