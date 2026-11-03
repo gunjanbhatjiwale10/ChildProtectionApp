@@ -1,0 +1,282 @@
+openapi: 3.1.0
+info:
+  title: FamilyGuard Platform REST API
+  description: Authoritative backend REST APIs for FamilyGuard Android Parental Control Platform.
+  version: 1.0.0
+servers:
+  - url: https://api.familyguard.internal/v1
+    description: Production Cloud Plane
+  - url: http://localhost:8080/v1
+    description: Local Development Environment
+
+security:
+  - bearerAuth: []
+
+paths:
+  /auth/register:
+    post:
+      summary: Register guardian account and create family tenant
+      operationId: registerGuardian
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: Guardian successfully registered with JWT tokens
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/400BadRequest'
+
+  /auth/login:
+    post:
+      summary: Authenticate guardian credentials
+      operationId: loginGuardian
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Authentication successful
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401':
+          $ref: '#/components/responses/401Unauthorized'
+
+  /families:
+    post:
+      summary: Create new family tenant workspace (P04)
+      operationId: createFamily
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateFamilyRequest'
+      responses:
+        '201':
+          description: Family tenant created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FamilyResponse'
+
+  /families/{familyId}:
+    get:
+      summary: Get family workspace details and members
+      operationId: getFamily
+      parameters:
+        - name: familyId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Family details returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FamilyResponse'
+        '403':
+          $ref: '#/components/responses/403CrossTenant'
+
+  /families/{familyId}/children:
+    post:
+      summary: Add child profile to family (P05)
+      operationId: addChildProfile
+      parameters:
+        - name: familyId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddChildRequest'
+      responses:
+        '201':
+          description: Child profile created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChildProfileResponse'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  responses:
+    400BadRequest:
+      description: Validation failed or malformed request
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    401Unauthorized:
+      description: Authentication failed or token expired
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    403CrossTenant:
+      description: Cross-tenant access forbidden
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+
+  schemas:
+    RegisterRequest:
+      type: object
+      required:
+        - email
+        - password
+        - fullName
+        - acceptTermsAndPrivacy
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 8
+        fullName:
+          type: string
+        acceptTermsAndPrivacy:
+          type: boolean
+
+    LoginRequest:
+      type: object
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+
+    AuthResponse:
+      type: object
+      properties:
+        accessToken:
+          type: string
+        refreshToken:
+          type: string
+        tokenType:
+          type: string
+          example: Bearer
+        expiresInSeconds:
+          type: integer
+          example: 900
+        parent:
+          $ref: '#/components/schemas/ParentProfile'
+
+    ParentProfile:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        familyId:
+          type: string
+          format: uuid
+        email:
+          type: string
+        fullName:
+          type: string
+        role:
+          type: string
+          example: PRIMARY_GUARDIAN
+
+    CreateFamilyRequest:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+
+    FamilyResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+
+    AddChildRequest:
+      type: object
+      required:
+        - displayName
+        - ageBand
+      properties:
+        displayName:
+          type: string
+        ageBand:
+          type: string
+          enum: [UNDER_9, 9_TO_12, 13_TO_15, 16_PLUS]
+        avatarId:
+          type: string
+
+    ChildProfileResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        displayName:
+          type: string
+        ageBand:
+          type: string
+        avatarId:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+
+    ProblemDetails:
+      type: object
+      required:
+        - type
+        - title
+        - status
+        - detail
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
