@@ -289,7 +289,14 @@ export function runDevicePairingTestSuite() {
 }
 
 // Direct execution when invoked via `npx tsx test/device-pairing.test.ts`
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (
+  typeof process !== 'undefined' &&
+  process &&
+  Array.isArray(process.argv) &&
+  process.argv[1] &&
+  typeof import.meta !== 'undefined' &&
+  import.meta.url === `file://${process.argv[1]}`
+) {
   const result = runDevicePairingTestSuite();
   if (result.failed > 0) {
     process.exit(1);

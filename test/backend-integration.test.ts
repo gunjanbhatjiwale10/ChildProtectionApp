@@ -208,4 +208,13 @@ export function runBackendIntegrationTestSuite() {
 }
 
 // Run immediately if executed via CLI
-runBackendIntegrationTestSuite();
+if (
+  typeof process !== 'undefined' &&
+  process &&
+  Array.isArray(process.argv) &&
+  process.argv[1] &&
+  typeof import.meta !== 'undefined' &&
+  import.meta.url === `file://${process.argv[1]}`
+) {
+  runBackendIntegrationTestSuite();
+}

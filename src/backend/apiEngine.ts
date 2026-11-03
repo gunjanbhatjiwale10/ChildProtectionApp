@@ -1,4 +1,11 @@
-import crypto from 'crypto';
+import {
+  generateUuid,
+  getRandomBytesHex,
+  sha256Hex,
+  hmacSha256Base64Url,
+  toBase64Url,
+  fromBase64Url
+} from './cryptoUtils';
 
 export interface ParentAccountRecord {
   id: string;
@@ -109,12 +116,9 @@ export function signJwt(payload: Record<string, any>, expiresInSeconds = 900): s
   const exp = Math.floor(Date.now() / 1000) + expiresInSeconds;
   const fullPayload = { ...payload, exp, iat: Math.floor(Date.now() / 1000) };
 
-  const encodedHeader = Buffer.from(JSON.stringify(header)).toString('base64url');
-  const encodedPayload = Buffer.from(JSON.stringify(fullPayload)).toString('base64url');
-  const signature = crypto
-    .createHmac('sha256', JWT_SECRET)
-    .update(`${encodedHeader}.${encodedPayload}`)
-    .digest('base64url');
+  const encodedHeader = toBase64Url(JSON.stringify(header));
+  const encodedPayload = toBase64Url(JSON.stringify(fullPayload));
+  const signature = hmacSha256Base64Url(JWT_SECRET, `${encodedHeader}.${encodedPayload}`);
 
   return `${encodedHeader}.${encodedPayload}.${signature}`;
 }
@@ -125,14 +129,11 @@ export function verifyJwt(token: string): { valid: boolean; claims?: any; error?
     if (parts.length !== 3) return { valid: false, error: 'Malformed token' };
 
     const [header, payload, sig] = parts;
-    const expectedSig = crypto
-      .createHmac('sha256', JWT_SECRET)
-      .update(`${header}.${payload}`)
-      .digest('base64url');
+    const expectedSig = hmacSha256Base64Url(JWT_SECRET, `${header}.${payload}`);
 
     if (sig !== expectedSig) return { valid: false, error: 'Invalid signature' };
 
-    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    const claims = JSON.parse(fromBase64Url(payload));
     if (claims.exp && claims.exp < Math.floor(Date.now() / 1000)) {
       return { valid: false, error: 'Token expired' };
     }
@@ -144,7 +145,7 @@ export function verifyJwt(token: string): { valid: boolean; claims?: any; error?
 }
 
 export function hashPassword(password: string): string {
-  return crypto.createHash('sha256').update(`salt-${password}`).digest('hex');
+  return sha256Hex(`salt-${password}`);
 }
 
 // REST API Service Methods implementing contracts from openapi.yaml
@@ -189,8 +190,8 @@ export const ApiEngine = {
       };
     }
 
-    const familyId = crypto.randomUUID();
-    const parentId = crypto.randomUUID();
+    const familyId = generateUuid();
+    const parentId = generateUuid();
 
     const family: FamilyRecord = {
       id: familyId,
@@ -216,7 +217,7 @@ export const ApiEngine = {
 
     // Audit Record
     db.auditRecords.push({
-      id: crypto.randomUUID(),
+      id: generateUuid(),
       familyId,
       actorId: parentId,
       actorType: 'PARENT',
@@ -342,7 +343,7 @@ export const ApiEngine = {
     // STRICT TENANT BOUNDARY CHECK (STRIDE: BOLA / Cross-Tenant Access Prevention)
     if (tokenResult.claims.family_id !== familyId) {
       db.auditRecords.push({
-        id: crypto.randomUUID(),
+        id: generateUuid(),
         familyId: tokenResult.claims.family_id,
         actorId: tokenResult.claims.sub,
         actorType: 'PARENT',
@@ -472,7 +473,7 @@ export const ApiEngine = {
     }
 
     const child: ChildRecord = {
-      id: crypto.randomUUID(),
+      id: generateUuid(),
       familyId,
       displayName: body.displayName.trim(),
       ageBand: body.ageBand as any,
@@ -485,7 +486,7 @@ export const ApiEngine = {
     db.children.set(familyId, familyChildren);
 
     db.auditRecords.push({
-      id: crypto.randomUUID(),
+      id: generateUuid(),
       familyId,
       actorId: tokenResult.claims.sub,
       actorType: 'PARENT',
@@ -535,8 +536,8 @@ export const ApiEngine = {
     }
 
     const plainToken = String(Math.floor(100000 + Math.random() * 900000));
-    const tokenHash = crypto.createHash('sha256').update(plainToken).digest('hex');
-    const sessionId = crypto.randomUUID();
+    const tokenHash = sha256Hex(plainToken);
+    const sessionId = generateUuid();
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
     const session: PairingSessionRecord = {
@@ -553,7 +554,7 @@ export const ApiEngine = {
     db.pairingByTokenHash.set(tokenHash, sessionId);
 
     db.auditRecords.push({
-      id: crypto.randomUUID(),
+      id: generateUuid(),
       familyId,
       actorId: tokenResult.claims.sub,
       actorType: 'PARENT',
@@ -602,7 +603,7 @@ export const ApiEngine = {
       };
     }
 
-    const inputHash = crypto.createHash('sha256').update(body.token.trim()).digest('hex');
+    const inputHash = sha256Hex(body.token.trim());
     const sessionId = db.pairingByTokenHash.get(inputHash);
 
     if (!sessionId || !db.pairingSessions.has(sessionId)) {
@@ -646,9 +647,9 @@ export const ApiEngine = {
       };
     }
 
-    const deviceId = crypto.randomUUID();
-    const deviceSecret = crypto.randomBytes(32).toString('hex');
-    const secretHash = crypto.createHash('sha256').update(deviceSecret).digest('hex');
+    const deviceId = generateUuid();
+    const deviceSecret = getRandomBytesHex(32);
+    const secretHash = sha256Hex(deviceSecret);
 
     session.usedAt = new Date().toISOString();
     session.claimedByDeviceId = deviceId;
@@ -677,7 +678,7 @@ export const ApiEngine = {
     db.devices.set(deviceId, deviceRecord);
 
     db.auditRecords.push({
-      id: crypto.randomUUID(),
+      id: generateUuid(),
       familyId: session.familyId,
       actorId: deviceId,
       actorType: 'DEVICE',
@@ -890,7 +891,7 @@ export const ApiEngine = {
     device.healthStatus = 'REVOKED';
 
     db.auditRecords.push({
-      id: crypto.randomUUID(),
+      id: generateUuid(),
       familyId: device.familyId,
       actorId: tokenResult.claims.sub,
       actorType: 'PARENT',
