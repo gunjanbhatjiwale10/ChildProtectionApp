@@ -1,0 +1,6 @@
+{
+  "name": "Parental Control Platform Architecture & Feasibility Spec",
+  "description": "Reconciled architecture specification, traceability matrix, Android feasibility assessment, VPN vs DNS test plan, and phased roadmap for Android-first parental controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
