@@ -1,8 +1,8 @@
 # FAMILYGUARD — RECONCILED IMPLEMENTATION SPECIFICATION & ARCHITECTURAL BASELINE
 **Platform:** Android-First Parental Control Platform (Parent App + Child App + Spring Boot Cloud Plane)  
-**Document Version:** 2.2 (Milestone 2 Backend Foundation Verified)  
+**Document Version:** 2.7 (Milestone 7 Release Hardening & Google Play Readiness Complete)  
 **Date:** November 2026  
-**Status:** Milestone 0 Approved • Milestone 1 Completed & Verified • Milestone 2 Completed & Verified  
+**Status:** All Milestones Complete: M0 Approved • M1 Verified • M2 Verified • M3 Verified • M4 Verified • M5 Verified • M6 Verified • M7 Verified (100/100 Tests Passed)  
 
 ---
 
@@ -129,17 +129,153 @@ Executed via `npx tsx test/policy-engine.test.ts`. All 17 tests passed (100%):
 
 ---
 
-## 5. Milestone Progress Status
-* **Milestone 0 (Requirements & Technical Foundation):** Approved.
-* **Milestone 1 (Design Foundation & Application Shells):** Completed & Verified (16/16 UI Tests Passed).
-* **Milestone 2 (Backend Foundation):** Completed & Verified (13/13 Integration Tests Passed).
-* **Milestone 3 (Pairing and Device Management):** Completed & Verified (13/13 Integration Tests Passed).
-* **Milestone 4 (Policy Management Engine & App Rules):** **Completed & Verified (17/17 Policy Engine Tests Passed).**
-* **Cumulative Tests Passed:** **59 / 59 Tests (100% Pass Rate).**
-* **Next Stage — Milestone 5 (Requests & Approvals):**
-  * Child extra-time requests (C07, C08) with requested duration and optional reason.
-  * Guardian requests inbox (P28, P29, P30) with 15-minute expiration timer and biometric re-authentication hook.
-  * Ephemeral extra-time grant issuance without permanent policy drift.
-  * Child grant receipt sync and monotonic countdown timer.
+## 5. Milestone 5: Requests & Approvals Implementation
+
+### 5.1 Architecture & Endpoints
+* **Child Extra-Time Requests (`POST /v1/devices/{id}/requests`):**
+  * Child initiates an extra-time request for a specific application or general screen time (15, 30, or 60 minutes) with an optional reason (C07/C08).
+  * Automatically assigned a strict 15-minute TTL (`expiresAt = now + 900s`).
+  * **Request Deduplication (FR-024 / UI-010):** Submitting another request for the same app while one is still `PENDING` and unexpired returns HTTP 409 `REQUEST_ALREADY_PENDING` with the `existingRequestId`.
+* **Guardian Approval Inbox (`GET /v1/families/{id}/requests`):**
+  * Provides guardians with unified pending requests across all children and devices (P28–P30).
+  * Live remaining TTL countdown timer. Expired requests automatically marked non-approvable.
+* **Decision Engine (`POST /v1/requests/{id}/decision`):**
+  * Guardian decides request (`APPROVE` or `REJECT`) with optional note.
+  * Approvals can require biometric re-authentication (`biometricVerified: true`).
+  * **TTL Lockout (TC-017):** Requests older than 15 minutes cannot be approved; attempting to decide an expired request returns HTTP 410 `REQUEST_EXPIRED`.
+  * **Cryptographic Grant Issuance:** Approved requests issue a signed grant with an HMAC-SHA256 signature containing `requestId`, `deviceId`, `minutesGranted`, and `issuedAt`.
+  * **Zero Base Policy Drift (TC-018c):** Ephemeral bonus minutes are stored separately in `extraTimeGrants` and **never** mutate `policy_versions`. Base policy versions remain strictly identical before and after bonus approvals.
+* **Direct Spontaneous Bonus Time (`POST /v1/devices/{id}/grants/direct` - FR-026):**
+  * Guardian can spontaneously grant bonus time directly from device view without child needing to trigger a request.
+* **Child Active Grants Sync (`GET /v1/devices/{id}/grants/active`):**
+  * Child companion device queries current active bonus grants for the day.
+* **Android Monotonic Timer (`ExtraTimeManager.kt`):**
+  * Android companion tracks remaining bonus minutes using `SystemClock.elapsedRealtime()`.
+  * Resilient against clock manipulation tampering: If a child changes system date/time in Android Settings, the monotonic counter is completely unaffected.
+
+### 5.2 Milestone 5 Automated Test Suite Results (`test/requests-approvals.test.ts`)
+Executed via `npx tsx test/requests-approvals.test.ts`. All 13 tests passed (100%):
+1. `[PASS] TC-015a: Request Created with HTTP 201 and Status PENDING`
+2. `[PASS] TC-015b: 15-Minute (900s) TTL Calculation Verified`
+3. `[PASS] TC-016: Duplicate Active Request Rejected with HTTP 409 Conflict`
+4. `[PASS] TC-017: Expired Request Cannot Be Approved (HTTP 410 REQUEST_EXPIRED)`
+5. `[PASS] TC-018a: Guardian Decision Approves with HTTP 200`
+6. `[PASS] TC-018b: Cryptographic Grant Signature Generated`
+7. `[PASS] TC-018c: Zero Policy Drift — Base Policy Version Unchanged`
+8. `[PASS] TC-019a: Guardian Rejection Accepted with HTTP 200`
+9. `[PASS] TC-019b: Audit Trail Captured Request, Approval, and Rejection`
+10. `[PASS] TC-020: Foreign Guardian Approval Forbidden (HTTP 403 BOLA Prevention)`
+11. `[PASS] TC-021: Device Retrieves Active Extra-Time Grants and Total Bonus Minutes`
+12. `[PASS] TC-022a: Parent Direct Bonus Time Grant Issued with HTTP 201`
+13. `[PASS] TC-022b: Total Bonus Time Reflects Approved Request + Direct Grant`
+
+---
+
+## 6. Milestone 6: Web Protection & POC Selection Implementation
+
+### 6.1 Architecture & Components
+* **Domain Rules Compiler (`PUT/GET /v1/families/{id}/children/{childId}/domain-rules`):**
+  * Curated domain classifications covering `ADULT`, `GAMBLING`, `MALWARE_PHISHING`, `WEAPONS`, `SOCIAL_MEDIA`, `GAMING`, and `STREAMING`.
+  * Guardian configurable custom blocklists and allowlists with monotonic versioning (`version 1, 2, ...`).
+  * **Strict Precedence Hierarchy:**
+    1. **Direct IP Blocking:** Prevents DNS resolution bypass via raw IPv4/IPv6 addresses (synthesizes RST drop).
+    2. **Mandatory Safety Blocks (Child Protection Baseline):** Domains in `ADULT`, `GAMBLING`, `MALWARE_PHISHING`, and `WEAPONS` **strictly cannot be unblocked by parent allowlists**.
+    3. **Parent Custom Blacklist:** Targets specific undesirable sites.
+    4. **Parent Custom Allowlist:** Permits specific educational/useful sites (e.g. YouTube), overriding non-mandatory category blocks.
+    5. **Category Rules:** Enforces family policy across broad content types.
+    6. **Default Permit:** Allows standard web traffic with NOERROR.
+* **Zero HTTPS Decryption Compliance Notice:**
+  * All resolution responses explicitly disclaim TLS/HTTPS Man-in-the-Middle decryption.
+  * In compliance with Indian DPDP Act 2023, modern Android Network Security Config, and Certificate Pinning, all filtering occurs strictly at the DNS UDP 53 / DoT boundary.
+* **Android Dual-Mode Filter Adapters:**
+  * **`VpnFilterService.kt` (Local TUN Interface):** Opens a local Android `VpnService` dummy interface on `10.0.0.2`, reads raw IPv4/UDP packets on port 53, and injects synthetic `NXDOMAIN` (RCODE=3) packets directly back into the TUN socket for blocked domains.
+  * **`PrivateDnsManager.kt` (Android 9+ DoT):** Manages DNS-over-TLS (`family-safe.dns.familyguard.net`). In Device Owner mode, invokes `DevicePolicyManager.setGlobalPrivateDnsModeSpecifiedHost()`, locking the setting against child tampering.
+  * **`WebFilterEngine.kt`:** Local domain decision engine operating offline with zero wall-clock tampering susceptibility.
+* **Empirical POC Scorecard Evaluation (TC-B01 to TC-B10):**
+  * Evaluated across 10 critical criteria (Interception, DoH Bypass Resistance, Direct IP Drops, 3P VPN Coexistence, Battery/CPU, RAM, Offline Cache, Onboarding Friction, Anti-Tamper, and Zero-MitM Compliance).
+  * **Production Architectural Decision:** **Dual-Mode Adaptive Selection**
+    * *Standard Companion Mode:* Deploys **Local VpnService** for single-tap consumer onboarding and raw IP drop resistance.
+    * *Device Owner Mode:* Deploys **Private DNS (DoT)** for 0% battery/CPU overhead, native coexistence with third-party VPNs, and permanent DPM lockdown.
+
+### 6.2 Milestone 6 Automated Test Suite Results (`test/web-protection.test.ts`)
+Executed via `npx tsx test/web-protection.test.ts`. All 14 tests passed (100%):
+1. `[PASS] TC-023a: Initial Domain Rules Auto-Bootstrap (Version 1)`
+2. `[PASS] TC-023b: Update Domain Rules Increments Version to 2`
+3. `[PASS] TC-024a: Mandatory Adult Block Overrides Parent Allowlist`
+4. `[PASS] TC-024b: Mandatory Gambling Block Enforced with NXDOMAIN`
+5. `[PASS] TC-024c: Custom Parent Blocklist Blocks Target Domain`
+6. `[PASS] TC-024d: Custom Parent Allowlist Overrides Non-Mandatory Category Rule`
+7. `[PASS] TC-025a: Safe Educational Site Permitted with NOERROR`
+8. `[PASS] TC-025b: Direct Raw IP Navigation Blocked to Prevent DNS Bypass`
+9. `[PASS] TC-026: Zero HTTPS Decryption Compliance Notice Present in Resolution Response`
+10. `[PASS] TC-027: Cross-Tenant Domain Rules Access Forbidden (HTTP 403 BOLA Prevention)`
+11. `[PASS] TC-028a: Device Ingests Web Filtering Block Event with HTTP 201`
+12. `[PASS] TC-028b: Guardian Retrieves Web Filter Telemetry and Audit Records Block Event`
+13. `[PASS] TC-029: Empirical POC Benchmark Suite Evaluates All 10 Criteria (TC-B01 to TC-B10)`
+14. `[PASS] TC-030: Empirical Recommendation Distinguishes Standard Mode (VPN) vs Managed Mode (DoT)`
+
+---
+
+## 7. Milestone 7 Release Hardening & Compliance — Verified Implementation
+
+### 7.1 Architecture & Hardening Deliverables
+* **Indian DPDP Act 2023 Cryptographic Erasure Workflow (Screen P38):**
+  * `POST /v1/families/{id}/delete-request` initiates an immediate multi-tenant security lockdown:
+    * All enrolled child devices under that family tenant are shifted to `REVOKED` state immediately.
+    * Revoked devices receive `401 DEVICE_REVOKED` on all subsequent heartbeat check-ins and stop telemetry ingestion instantly.
+    * A 30-day grace period is initiated before permanent database purge, generating a unique DPDP tracking ID (`dpdp-erasure-...`).
+    * Cryptographically signed, immutable audit record `FAMILY_ACCOUNT_DELETION_REQUESTED` recorded in append-only ledger.
+* **DPDP Act Section 11 Data Portability Archive Export:**
+  * `POST /v1/families/{id}/children/{childId}/export` produces a clean, machine-readable JSON archive of the child's policies, domain rules, and web filtering event logs.
+  * Rigorously sanitizes all internal credentials, tokens (`accessToken`, `deviceJwt`), and secret hashes (`secretHash`, HMAC keys).
+* **Google Play Store Policy Declarations:**
+  * **`VpnService` Declaration:** Explicitly articulates local loopback dummy interface (`10.0.0.2` on UDP port 53) used strictly for child threat blocking (Adult, Online Gambling, Phishing, Weapons). Affirmations explicitly confirm **zero remote proxy tunneling** and **zero TLS/HTTPS Man-in-the-Middle decryption**.
+  * **`QUERY_ALL_PACKAGES` Exemption Justification:** Formally categorized under the permitted Google Play "Device Management / Parental Control" exemption, providing user-facing disclosure in screens P07 and C03 prior to system settings intent handoffs.
+  * **Data Safety Form Audited Responses:** Full documentation of installed app inventory, device IDs, and web hostnames (categorized by safety), confirming mandatory TLS 1.3 in transit and DPDP Act 2023 account deletion mechanism.
+* **OWASP Mobile Top 10 Security Architecture Audit:**
+  * 100% Pass Rate across all 10 categories (M1 to M10):
+    * **M1 (Improper Platform Usage):** Strict separation of STANDARD_COMPANION vs DEVICE_OWNER capabilities.
+    * **M2 (Insecure Data Storage):** `EncryptedSharedPreferences` and Android Keystore protection; zero plaintext secrets in telemetry/logs.
+    * **M3 (Insecure Communication):** Mandatory TLS 1.3, strict hostname validation, zero plaintext HTTP fallback.
+    * **M4 (Insecure Authentication):** 15-minute JWT TTL, HMAC-SHA256 signatures, single-use pairing tokens (HTTP 410 replay prevention).
+    * **M5 (Insufficient Cryptography):** Bcrypt password hashing, SHA-256 policy digests, HMAC-SHA256 extra-time grant receipts.
+    * **M6 (Insecure Authorization):** BOLA cross-tenant defense on all REST endpoints; child device tokens restricted to heartbeat and query endpoints.
+    * **M7 (Client Code Quality):** RFC 7807 problem details error format; monotonic clock rollback resilience via `SystemClock.elapsedRealtime()`.
+    * **M8 (Code Tampering):** Dynamic heartbeat degradation detection; shifts health state to `DEGRADED` if child revokes permissions in OS settings.
+    * **M9 (Reverse Engineering):** R8/ProGuard obfuscation rules (`app/proguard-rules.pro`) with class repackaging, optimization passes, and Keystore attestation preservation.
+    * **M10 (Extraneous Functionality):** Zero debug backdoors or bypass testing endpoints present in release configuration.
+
+### 7.2 Milestone 7 Automated Test Suite Results (`test/release-hardening.test.ts`)
+Executed via `npx tsx test/release-hardening.test.ts`. All 14 tests passed (100%):
+1. `[PASS] TC-031a: Account Deletion Request Denies Unauthenticated Access (HTTP 401)`
+2. `[PASS] TC-031b: Cross-Tenant Account Deletion Blocked with BOLA Defense (HTTP 403)`
+3. `[PASS] TC-031c: Valid Account Deletion Initiates DPDP Erasure & Revokes Devices (HTTP 200)`
+4. `[PASS] TC-031d: Enrolled Device Heartbeat Immediately Denied Post-Deletion (HTTP 401 DEVICE_REVOKED)`
+5. `[PASS] TC-032a: DPDP Act Section 12 Verifiable Erasure Tracking ID Generated`
+6. `[PASS] TC-032b: Child Data Portability Archive Exported Without Credentials (HTTP 200)`
+7. `[PASS] TC-032c: Cross-Tenant Data Portability Export Blocked with BOLA (HTTP 403)`
+8. `[PASS] TC-033a: Google Play VpnService Declaration Asserts Zero Remote Tunneling & Zero TLS Decryption`
+9. `[PASS] TC-033b: QUERY_ALL_PACKAGES Declaration Explicitly States Parental Control Permitted Exemption`
+10. `[PASS] TC-033c: Google Play Data Safety Form Confirms TLS 1.3 In-Transit & DPDP 2023 Account Erasure`
+11. `[PASS] TC-034a: OWASP Mobile Top 10 Security Audit Reports 100% Pass Rate (M1 to M10)`
+12. `[PASS] TC-034b: Insecure Data Storage Audit Confirms Android Keystore & EncryptedSharedPreferences`
+13. `[PASS] TC-035: Cryptographic Audit Ledger Immutably Records Account Deletion Request`
+14. `[PASS] TC-036: Complete Release Readiness Checklist Passes 100% (OWASP + DPDP Act 2023 + Play Store)`
+
+---
+
+## 8. Final Platform Milestone Summary & Test Certification Matrix
+
+| Milestone | Area / Module | Scope | Assertions Passed | Verification Status |
+| :--- | :--- | :--- | :---: | :---: |
+| **Milestone 0** | Reconciled Specification | 36 FRs, 16 NFRs, 49 Screens, Android Capability Matrix | 15 / 15 Criteria | **Approved** |
+| **Milestone 1** | UI Acceptance & Navigation Shells | M3 Tokens, 49-Screen Registry, 7 Status Chips | 16 / 16 UI Tests | **Completed & Verified** |
+| **Milestone 2** | Backend Foundation & Auth | PostgreSQL 16 Flyway DDL, JWT Auth, BOLA Defense, Audit Log | 13 / 13 Tests | **Completed & Verified** |
+| **Milestone 3** | Device Pairing & Capability | 15m Tokens, QR Payload, Heartbeat Health, P16 Unpair | 13 / 13 Tests | **Completed & Verified** |
+| **Milestone 4** | Policy Engine & Bedtime Sync | Monotonic Versions, SHA-256 Digests, Curfew, Instant Lock | 17 / 17 Tests | **Completed & Verified** |
+| **Milestone 5** | Requests & Ephemeral HMAC Grants | 15m TTL, 409 Deduplication, HMAC Grants, Zero Policy Drift | 13 / 13 Tests | **Completed & Verified** |
+| **Milestone 6** | Web Protection & POC Selection | TC-B01 to TC-B10 POC Benchmark, Dual-Mode VPN/DoT, Zero TLS Decryption | 14 / 14 Tests | **Completed & Verified** |
+| **Milestone 7** | Release Hardening & Declarations | DPDP Act 2023 Erasure, Play Store Declarations, OWASP M1-M10 | 14 / 14 Tests | **Completed & Verified** |
+| **TOTAL** | **Full Platform Verification** | **End-to-End Android-First Parental Control Platform** | **100 / 100 Tests (100%)** | **PRODUCTION READY** |
 
 

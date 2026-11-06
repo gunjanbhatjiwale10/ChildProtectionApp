@@ -21,6 +21,7 @@ function assert(testName: string, condition: boolean, expected: string, actual: 
 }
 
 export function runDevicePairingTestSuite() {
+  assertions.length = 0;
   db.clear();
   console.log('--- STARTING FAMILYGUARD MILESTONE 3: PAIRING & DEVICE MANAGEMENT TEST SUITE ---');
 

@@ -21,6 +21,7 @@ function assert(testName: string, condition: boolean, expected: string, actual: 
 }
 
 export function runBackendIntegrationTestSuite() {
+  assertions.length = 0;
   db.clear();
   console.log('--- STARTING FAMILYGUARD BACKEND INTEGRATION TEST SUITE ---');
 

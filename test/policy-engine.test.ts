@@ -27,6 +27,7 @@ function assert(testName: string, condition: boolean, expected: string, actual: 
 }
 
 export function runPolicyEngineTestSuite() {
+  assertions.length = 0;
   db.clear();
   console.log('--- STARTING FAMILYGUARD MILESTONE 4: POLICY MANAGEMENT & APP RULES TEST SUITE ---');
 

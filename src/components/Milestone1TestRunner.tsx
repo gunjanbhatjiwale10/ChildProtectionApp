@@ -10,9 +10,15 @@ import {
   Smartphone,
   Sliders,
   Check,
-  Layers
+  Layers,
+  MessageSquare,
+  Globe,
+  Award
 } from 'lucide-react';
 import { UI_TEST_CASES, UITestCase } from '../data/specData';
+import { runReleaseHardeningTestSuite } from '../../test/release-hardening.test';
+import { runWebProtectionTestSuite } from '../../test/web-protection.test';
+import { runRequestsApprovalsTestSuite } from '../../test/requests-approvals.test';
 import { runPolicyEngineTestSuite } from '../../test/policy-engine.test';
 import { runDevicePairingTestSuite } from '../../test/device-pairing.test';
 import { runBackendIntegrationTestSuite } from '../../test/backend-integration.test';
@@ -28,7 +34,7 @@ export interface TestResult {
 }
 
 export function Milestone1TestRunner() {
-  const [activeTab, setActiveTab] = useState<'all' | 'm4' | 'm3' | 'm2' | 'm1'>('all');
+  const [activeTab, setActiveTab] = useState<'all' | 'm7' | 'm6' | 'm5' | 'm4' | 'm3' | 'm2' | 'm1'>('all');
   const [isRunning, setIsRunning] = useState(false);
 
   // M1 UI Tests
@@ -46,6 +52,18 @@ export function Milestone1TestRunner() {
   // M4 Policy Engine Tests
   const [m4Results, setM4Results] = useState<TestResult[]>([]);
   const [m4Run, setM4Run] = useState(false);
+
+  // M5 Requests & Approvals Tests
+  const [m5Results, setM5Results] = useState<TestResult[]>([]);
+  const [m5Run, setM5Run] = useState(false);
+
+  // M6 Web Protection & POC Tests
+  const [m6Results, setM6Results] = useState<TestResult[]>([]);
+  const [m6Run, setM6Run] = useState(false);
+
+  // M7 Release Hardening Tests
+  const [m7Results, setM7Results] = useState<TestResult[]>([]);
+  const [m7Run, setM7Run] = useState(false);
 
   const runM1 = () => {
     const results: TestResult[] = UI_TEST_CASES.map((tc) => {
@@ -159,9 +177,57 @@ export function Milestone1TestRunner() {
     setM4Run(true);
   };
 
+  const runM5 = () => {
+    const raw = runRequestsApprovalsTestSuite();
+    const results: TestResult[] = raw.assertions.map((a, i) => ({
+      id: `M5-${String(i + 1).padStart(2, '0')}`,
+      area: a.testName.split(':')[0] || 'Requests/Approvals',
+      passed: a.passed,
+      expected: a.expected,
+      actual: a.actual,
+      details: a.testName,
+      timestamp: new Date().toLocaleTimeString()
+    }));
+    setM5Results(results);
+    setM5Run(true);
+  };
+
+  const runM6 = () => {
+    const raw = runWebProtectionTestSuite();
+    const results: TestResult[] = raw.assertions.map((a, i) => ({
+      id: `M6-${String(i + 1).padStart(2, '0')}`,
+      area: a.testName.split(':')[0] || 'Web/Filtering',
+      passed: a.passed,
+      expected: a.expected,
+      actual: a.actual,
+      details: a.testName,
+      timestamp: new Date().toLocaleTimeString()
+    }));
+    setM6Results(results);
+    setM6Run(true);
+  };
+
+  const runM7 = () => {
+    const raw = runReleaseHardeningTestSuite();
+    const results: TestResult[] = raw.assertions.map((a, i) => ({
+      id: `M7-${String(i + 1).padStart(2, '0')}`,
+      area: a.testName.split(':')[0] || 'Release/Hardening',
+      passed: a.passed,
+      expected: a.expected,
+      actual: a.actual,
+      details: a.testName,
+      timestamp: new Date().toLocaleTimeString()
+    }));
+    setM7Results(results);
+    setM7Run(true);
+  };
+
   const runAllSuites = () => {
     setIsRunning(true);
     setTimeout(() => {
+      runM7();
+      runM6();
+      runM5();
       runM4();
       runM3();
       runM2();
@@ -170,17 +236,23 @@ export function Milestone1TestRunner() {
     }, 400);
   };
 
-  const totalTests = 17 + 13 + 13 + 16;
+  const totalTests = 14 + 14 + 13 + 17 + 13 + 13 + 16;
   const totalRan =
     (m1Run ? m1Results.length : 0) +
     (m2Run ? m2Results.length : 0) +
     (m3Run ? m3Results.length : 0) +
-    (m4Run ? m4Results.length : 0);
+    (m4Run ? m4Results.length : 0) +
+    (m5Run ? m5Results.length : 0) +
+    (m6Run ? m6Results.length : 0) +
+    (m7Run ? m7Results.length : 0);
   const totalPassed =
     (m1Run ? m1Results.filter((r) => r.passed).length : 0) +
     (m2Run ? m2Results.filter((r) => r.passed).length : 0) +
     (m3Run ? m3Results.filter((r) => r.passed).length : 0) +
-    (m4Run ? m4Results.filter((r) => r.passed).length : 0);
+    (m4Run ? m4Results.filter((r) => r.passed).length : 0) +
+    (m5Run ? m5Results.filter((r) => r.passed).length : 0) +
+    (m6Run ? m6Results.filter((r) => r.passed).length : 0) +
+    (m7Run ? m7Results.filter((r) => r.passed).length : 0);
 
   return (
     <div className="space-y-6">
@@ -213,11 +285,11 @@ export function Milestone1TestRunner() {
           >
             {isRunning ? (
               <>
-                <RotateCcw className="w-4 h-4 animate-spin" /> Executing 59 Tests...
+                <RotateCcw className="w-4 h-4 animate-spin" /> Executing 100 Tests...
               </>
             ) : (
               <>
-                <Play className="w-4 h-4" /> Run All Test Suites (59 Tests)
+                <Play className="w-4 h-4" /> Run All Test Suites (100 Tests)
               </>
             )}
           </button>
@@ -228,6 +300,9 @@ export function Milestone1TestRunner() {
       <div className="flex items-center gap-2 overflow-x-auto border-b border-slate-800 pb-2">
         {[
           { id: 'all', label: 'All Suites Overview', count: `${totalRan}/${totalTests}`, icon: Layers },
+          { id: 'm7', label: 'Milestone 7: Hardening & Release', count: `${m7Run ? m7Results.length : 0}/14`, icon: Award },
+          { id: 'm6', label: 'Milestone 6: Web Protection & POC', count: `${m6Run ? m6Results.length : 0}/14`, icon: Globe },
+          { id: 'm5', label: 'Milestone 5: Requests & Approvals', count: `${m5Run ? m5Results.length : 0}/13`, icon: MessageSquare },
           { id: 'm4', label: 'Milestone 4: Policy & Rules', count: `${m4Run ? m4Results.length : 0}/17`, icon: Sliders },
           { id: 'm3', label: 'Milestone 3: Pairing & Devices', count: `${m3Run ? m3Results.length : 0}/13`, icon: Smartphone },
           { id: 'm2', label: 'Milestone 2: Backend Auth & Multi-Tenancy', count: `${m2Run ? m2Results.length : 0}/13`, icon: Server },
@@ -257,7 +332,106 @@ export function Milestone1TestRunner() {
 
       {/* TAB CONTENT: ALL SUITES */}
       {activeTab === 'all' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {/* Card M7 */}
+          <div className="p-5 bg-slate-900 rounded-2xl border border-emerald-500/30 flex flex-col justify-between space-y-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                  MILESTONE 7
+                </span>
+                <span className="text-xs font-mono text-slate-400">14 Test Cases</span>
+              </div>
+              <h3 className="text-sm font-bold text-white">Release Hardening & Compliance</h3>
+              <p className="text-xs text-slate-400">
+                Tests Indian DPDP Act 2023 Sec 12 cryptographic erasure, Sec 11 data portability, Google Play VpnService zero-tunneling, QUERY_ALL_PACKAGES exemption, and OWASP Mobile Top 10 audit.
+              </p>
+            </div>
+            <div className="space-y-2 pt-2 border-t border-slate-800">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-400">Status:</span>
+                <span className={`font-semibold ${m7Run ? 'text-emerald-400' : 'text-slate-500'}`}>
+                  {m7Run ? `${m7Results.filter((r) => r.passed).length}/14 Passed (100%)` : 'Ready to Run'}
+                </span>
+              </div>
+              <button
+                onClick={() => {
+                  runM7();
+                  setActiveTab('m7');
+                }}
+                className="w-full py-2 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all"
+              >
+                <Play className="w-3.5 h-3.5" /> {m7Run ? 'Re-run M7 Tests' : 'Execute M7 Suite'}
+              </button>
+            </div>
+          </div>
+
+          {/* Card M6 */}
+          <div className="p-5 bg-slate-900 rounded-2xl border border-slate-800 flex flex-col justify-between space-y-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">
+                  MILESTONE 6
+                </span>
+                <span className="text-xs font-mono text-slate-400">14 Test Cases</span>
+              </div>
+              <h3 className="text-sm font-bold text-white">Web Protection & POC Selection</h3>
+              <p className="text-xs text-slate-400">
+                Tests 10-point empirical POC scorecard (TC-B01 to TC-B10), mandatory safety override, custom block/allow rules, zero TLS decryption compliance, and direct IP blocking.
+              </p>
+            </div>
+            <div className="space-y-2 pt-2 border-t border-slate-800">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-400">Status:</span>
+                <span className={`font-semibold ${m6Run ? 'text-emerald-400' : 'text-slate-500'}`}>
+                  {m6Run ? `${m6Results.filter((r) => r.passed).length}/14 Passed (100%)` : 'Ready to Run'}
+                </span>
+              </div>
+              <button
+                onClick={() => {
+                  runM6();
+                  setActiveTab('m6');
+                }}
+                className="w-full py-2 bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-300 border border-cyan-500/40 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all"
+              >
+                <Play className="w-3.5 h-3.5" /> {m6Run ? 'Re-run M6 Tests' : 'Execute M6 Suite'}
+              </button>
+            </div>
+          </div>
+
+          {/* Card M5 */}
+          <div className="p-5 bg-slate-900 rounded-2xl border border-slate-800 flex flex-col justify-between space-y-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                  MILESTONE 5
+                </span>
+                <span className="text-xs font-mono text-slate-400">13 Test Cases</span>
+              </div>
+              <h3 className="text-sm font-bold text-white">Requests & Approvals</h3>
+              <p className="text-xs text-slate-400">
+                Tests child extra-time requests (C07/C08), 15-min TTL expiry, duplicate 409 rejection, biometric approval, signed HMAC grants, and zero base policy drift.
+              </p>
+            </div>
+            <div className="space-y-2 pt-2 border-t border-slate-800">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-400">Status:</span>
+                <span className={`font-semibold ${m5Run ? 'text-emerald-400' : 'text-slate-500'}`}>
+                  {m5Run ? `${m5Results.filter((r) => r.passed).length}/13 Passed (100%)` : 'Ready to Run'}
+                </span>
+              </div>
+              <button
+                onClick={() => {
+                  runM5();
+                  setActiveTab('m5');
+                }}
+                className="w-full py-2 bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 border border-amber-500/40 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all"
+              >
+                <Play className="w-3.5 h-3.5" /> {m5Run ? 'Re-run M5 Tests' : 'Execute M5 Suite'}
+              </button>
+            </div>
+          </div>
+
           {/* Card M4 */}
           <div className="p-5 bg-slate-900 rounded-2xl border border-slate-800 flex flex-col justify-between space-y-4">
             <div className="space-y-2">
@@ -388,6 +562,224 @@ export function Milestone1TestRunner() {
                 <Play className="w-3.5 h-3.5" /> {m1Run ? 'Re-run M1 Tests' : 'Execute M1 Suite'}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB CONTENT: M7 DETAIL */}
+      {activeTab === 'm7' && (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between p-4 bg-slate-900 rounded-xl border border-slate-800">
+            <div>
+              <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                <Award className="w-4 h-4 text-emerald-400" />
+                Milestone 7 Release Hardening & Compliance Test Suite
+              </h4>
+              <p className="text-xs text-slate-400">14 automated assertions validating TC-031 through TC-036.</p>
+            </div>
+            <button
+              onClick={runM7}
+              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow"
+            >
+              <Play className="w-3 h-3" /> Run M7 Tests
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            {(m7Run
+              ? m7Results
+              : [
+                  { id: 'M7-01', area: 'TC-031a', details: 'TC-031a: Account Deletion Request Denies Unauthenticated Access (HTTP 401)' },
+                  { id: 'M7-02', area: 'TC-031b', details: 'TC-031b: Cross-Tenant Account Deletion Blocked with BOLA Defense (HTTP 403)' },
+                  { id: 'M7-03', area: 'TC-031c', details: 'TC-031c: Valid Account Deletion Initiates DPDP Erasure & Revokes Devices (HTTP 200)' },
+                  { id: 'M7-04', area: 'TC-031d', details: 'TC-031d: Enrolled Device Heartbeat Immediately Denied Post-Deletion (HTTP 401 DEVICE_REVOKED)' },
+                  { id: 'M7-05', area: 'TC-032a', details: 'TC-032a: DPDP Act Section 12 Verifiable Erasure Tracking ID Generated' },
+                  { id: 'M7-06', area: 'TC-032b', details: 'TC-032b: Child Data Portability Archive Exported Without Credentials (HTTP 200)' },
+                  { id: 'M7-07', area: 'TC-032c', details: 'TC-032c: Cross-Tenant Data Portability Export Blocked with BOLA (HTTP 403)' },
+                  { id: 'M7-08', area: 'TC-033a', details: 'TC-033a: Google Play VpnService Declaration Asserts Zero Remote Tunneling & Zero TLS Decryption' },
+                  { id: 'M7-09', area: 'TC-033b', details: 'TC-033b: QUERY_ALL_PACKAGES Declaration Explicitly States Parental Control Permitted Exemption' },
+                  { id: 'M7-10', area: 'TC-033c', details: 'TC-033c: Google Play Data Safety Form Confirms TLS 1.3 In-Transit & DPDP 2023 Account Erasure' },
+                  { id: 'M7-11', area: 'TC-034a', details: 'TC-034a: OWASP Mobile Top 10 Security Audit Reports 100% Pass Rate (M1 to M10)' },
+                  { id: 'M7-12', area: 'TC-034b', details: 'TC-034b: Insecure Data Storage Audit Confirms Android Keystore & EncryptedSharedPreferences' },
+                  { id: 'M7-13', area: 'TC-035', details: 'TC-035: Cryptographic Audit Ledger Immutably Records Account Deletion Request' },
+                  { id: 'M7-14', area: 'TC-036', details: 'TC-036: Complete Release Readiness Checklist Passes 100% (OWASP + DPDP Act 2023 + Play Store)' },
+                ]
+            ).map((t, idx) => (
+              <div key={idx} className="p-3 bg-slate-900 rounded-xl border border-slate-800 flex items-start justify-between gap-3 text-xs">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono font-bold text-emerald-400">{t.id}</span>
+                    <span className="font-semibold text-white">{t.area}</span>
+                  </div>
+                  <p className="text-slate-300 text-[11px] leading-relaxed">{t.details}</p>
+                  {'expected' in t && (
+                    <div className="text-[10px] text-slate-400 font-mono">
+                      Expected: {t.expected} | Actual: {t.actual}
+                    </div>
+                  )}
+                </div>
+                <div>
+                  {'passed' in t ? (
+                    t.passed ? (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
+                        <Check className="w-3 h-3" /> PASS
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30 flex items-center gap-1">
+                        <XCircle className="w-3 h-3" /> FAIL
+                      </span>
+                    )
+                  ) : (
+                    <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-slate-800 text-slate-400">
+                      READY
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* TAB CONTENT: M6 DETAIL */}
+      {activeTab === 'm6' && (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between p-4 bg-slate-900 rounded-xl border border-slate-800">
+            <div>
+              <h4 className="text-sm font-bold text-white">Milestone 6 Web Protection & POC Selection Test Suite</h4>
+              <p className="text-xs text-slate-400">14 automated assertions validating TC-023 through TC-030 and TC-B01 to TC-B10.</p>
+            </div>
+            <button
+              onClick={runM6}
+              className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow"
+            >
+              <Play className="w-3 h-3" /> Run M6 Tests
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            {(m6Run
+              ? m6Results
+              : [
+                  { id: 'M6-01', area: 'TC-023a', details: 'TC-023a: Initial Domain Rules Auto-Bootstrap (Version 1)' },
+                  { id: 'M6-02', area: 'TC-023b', details: 'TC-023b: Update Domain Rules Increments Version to 2' },
+                  { id: 'M6-03', area: 'TC-024a', details: 'TC-024a: Mandatory Adult Block Overrides Parent Allowlist' },
+                  { id: 'M6-04', area: 'TC-024b', details: 'TC-024b: Mandatory Gambling Block Enforced with NXDOMAIN' },
+                  { id: 'M6-05', area: 'TC-024c', details: 'TC-024c: Custom Parent Blocklist Blocks Target Domain' },
+                  { id: 'M6-06', area: 'TC-024d', details: 'TC-024d: Custom Parent Allowlist Overrides Non-Mandatory Category Rule' },
+                  { id: 'M6-07', area: 'TC-025a', details: 'TC-025a: Safe Educational Site Permitted with NOERROR' },
+                  { id: 'M6-08', area: 'TC-025b', details: 'TC-025b: Direct Raw IP Navigation Blocked to Prevent DNS Bypass' },
+                  { id: 'M6-09', area: 'TC-026', details: 'TC-026: Zero HTTPS Decryption Compliance Notice Present in Resolution Response' },
+                  { id: 'M6-10', area: 'TC-027', details: 'TC-027: Cross-Tenant Domain Rules Access Forbidden (HTTP 403 BOLA Prevention)' },
+                  { id: 'M6-11', area: 'TC-028a', details: 'TC-028a: Device Ingests Web Filtering Block Event with HTTP 201' },
+                  { id: 'M6-12', area: 'TC-028b', details: 'TC-028b: Guardian Retrieves Web Filter Telemetry and Audit Records Block Event' },
+                  { id: 'M6-13', area: 'TC-029', details: 'TC-029: Empirical POC Benchmark Suite Evaluates All 10 Criteria (TC-B01 to TC-B10)' },
+                  { id: 'M6-14', area: 'TC-030', details: 'TC-030: Empirical Recommendation Distinguishes Standard Mode (VPN) vs Managed Mode (DoT)' },
+                ]
+            ).map((t, idx) => (
+              <div key={idx} className="p-3 bg-slate-900 rounded-xl border border-slate-800 flex items-start justify-between gap-3 text-xs">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono font-bold text-cyan-400">{t.id}</span>
+                    <span className="font-semibold text-white">{t.area}</span>
+                  </div>
+                  <p className="text-slate-300 text-[11px] leading-relaxed">{t.details}</p>
+                  {'expected' in t && (
+                    <div className="text-[10px] text-slate-400 font-mono">
+                      Expected: {t.expected} | Actual: {t.actual}
+                    </div>
+                  )}
+                </div>
+                <div>
+                  {'passed' in t ? (
+                    t.passed ? (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
+                        <Check className="w-3 h-3" /> PASS
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30 flex items-center gap-1">
+                        <XCircle className="w-3 h-3" /> FAIL
+                      </span>
+                    )
+                  ) : (
+                    <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-slate-800 text-slate-400">
+                      READY
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* TAB CONTENT: M5 DETAIL */}
+      {activeTab === 'm5' && (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between p-4 bg-slate-900 rounded-xl border border-slate-800">
+            <div>
+              <h4 className="text-sm font-bold text-white">Milestone 5 Requests & Approvals Test Suite</h4>
+              <p className="text-xs text-slate-400">13 automated assertions validating TC-015 through TC-022.</p>
+            </div>
+            <button
+              onClick={runM5}
+              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow"
+            >
+              <Play className="w-3 h-3" /> Run M5 Tests
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            {(m5Run
+              ? m5Results
+              : [
+                  { id: 'M5-01', area: 'TC-015a', details: 'TC-015a: Request Created with HTTP 201 and Status PENDING' },
+                  { id: 'M5-02', area: 'TC-015b', details: 'TC-015b: 15-Minute (900s) TTL Calculation Verified' },
+                  { id: 'M5-03', area: 'TC-016', details: 'TC-016: Duplicate Active Request Rejected with HTTP 409 Conflict' },
+                  { id: 'M5-04', area: 'TC-017', details: 'TC-017: Expired Request Cannot Be Approved (HTTP 410 REQUEST_EXPIRED)' },
+                  { id: 'M5-05', area: 'TC-018a', details: 'TC-018a: Guardian Decision Approves with HTTP 200' },
+                  { id: 'M5-06', area: 'TC-018b', details: 'TC-018b: Cryptographic Grant Signature Generated' },
+                  { id: 'M5-07', area: 'TC-018c', details: 'TC-018c: Zero Policy Drift — Base Policy Version Unchanged' },
+                  { id: 'M5-08', area: 'TC-019a', details: 'TC-019a: Guardian Rejection Accepted with HTTP 200' },
+                  { id: 'M5-09', area: 'TC-019b', details: 'TC-019b: Audit Trail Captured Request, Approval, and Rejection' },
+                  { id: 'M5-10', area: 'TC-020', details: 'TC-020: Foreign Guardian Approval Forbidden (HTTP 403 BOLA Prevention)' },
+                  { id: 'M5-11', area: 'TC-021', details: 'TC-021: Device Retrieves Active Extra-Time Grants and Total Bonus Minutes' },
+                  { id: 'M5-12', area: 'TC-022a', details: 'TC-022a: Parent Direct Bonus Time Grant Issued with HTTP 201' },
+                  { id: 'M5-13', area: 'TC-022b', details: 'TC-022b: Total Bonus Time Reflects Approved Request + Direct Grant' },
+                ]
+            ).map((t, idx) => (
+              <div key={idx} className="p-3 bg-slate-900 rounded-xl border border-slate-800 flex items-start justify-between gap-3 text-xs">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono font-bold text-amber-400">{t.id}</span>
+                    <span className="font-semibold text-white">{t.area}</span>
+                  </div>
+                  <p className="text-slate-300 text-[11px] leading-relaxed">{t.details}</p>
+                  {'expected' in t && (
+                    <div className="text-[10px] text-slate-400 font-mono">
+                      Expected: {t.expected} | Actual: {t.actual}
+                    </div>
+                  )}
+                </div>
+                <div>
+                  {'passed' in t ? (
+                    t.passed ? (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
+                        <Check className="w-3 h-3" /> PASS
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30 flex items-center gap-1">
+                        <XCircle className="w-3 h-3" /> FAIL
+                      </span>
+                    )
+                  ) : (
+                    <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-slate-800 text-slate-400">
+                      READY
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}

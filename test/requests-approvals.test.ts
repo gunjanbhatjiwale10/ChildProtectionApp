@@ -24,6 +24,7 @@ function assert(testName: string, condition: boolean, expected: string, actual: 
 }
 
 export function runRequestsApprovalsTestSuite() {
+  assertions.length = 0;
   db.clear();
   console.log('--- STARTING FAMILYGUARD MILESTONE 5: REQUESTS & APPROVALS TEST SUITE ---');
 
