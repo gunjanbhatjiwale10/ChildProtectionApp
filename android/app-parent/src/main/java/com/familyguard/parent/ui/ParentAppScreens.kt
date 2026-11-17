@@ -351,7 +351,7 @@ private fun ParentHomeScreen(
                                     strokeWidth = 2.dp
                                 )
                             } else {
-                                Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                             }
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(if (isSyncing) "Syncing..." else "Sync Now", fontSize = 13.sp)
@@ -361,7 +361,7 @@ private fun ParentHomeScreen(
                             onClick = onGoToDevices,
                             shape = RoundedCornerShape(10.dp)
                         ) {
-                            Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
                             Text("Pair / IP", fontSize = 13.sp)
                         }
@@ -382,7 +382,7 @@ private fun ParentHomeScreen(
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            imageVector = if (locked) Icons.Default.Lock else Icons.Default.LockOpen,
+                            imageVector = if (locked) Icons.Default.Lock else Icons.Default.CheckCircle,
                             contentDescription = null,
                             tint = if (locked) FamilyGuardColors.ErrorText else Color.White
                         )
@@ -625,7 +625,7 @@ private fun ParentDevicesScreen(
                             onClick = { clipboard.setText(AnnotatedString(qrString)) },
                             shape = RoundedCornerShape(10.dp)
                         ) {
-                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Copy FG1 Token", fontSize = 12.sp)
                         }
@@ -831,7 +831,7 @@ private fun ParentRulesScreen(
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(10.dp)
                         ) {
-                            Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Policy QR", fontSize = 12.sp)
                         }

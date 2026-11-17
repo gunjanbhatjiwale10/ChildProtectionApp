@@ -17,9 +17,9 @@ sealed class ChildDestination(
     val icon: ImageVector,
     val screenCode: String
 ) {
-    object Status : ChildDestination("child_status", "Device Status", Icons.Default.Shield, "C04")
-    object Usage : ChildDestination("child_usage", "Today's Usage", Icons.Default.Timer, "C05")
-    object Help : ChildDestination("child_help", "Help & Support", Icons.Default.HelpOutline, "C10")
+    object Status : ChildDestination("child_status", "Device Status", Icons.Default.Lock, "C04")
+    object Usage : ChildDestination("child_usage", "Today's Usage", Icons.Default.DateRange, "C05")
+    object Help : ChildDestination("child_help", "Help & Support", Icons.Default.Info, "C10")
     object Privacy : ChildDestination("child_privacy", "Privacy Info", Icons.Default.Info, "C11")
 
     companion object {
@@ -79,7 +79,7 @@ fun ChildTopBar(
         actions = {
             IconButton(onClick = onHelpClick) {
                 Icon(
-                    imageVector = Icons.Default.HelpOutline,
+                    imageVector = Icons.Default.Info,
                     contentDescription = "Help & Support",
                     tint = FamilyGuardColors.PrimaryNavy
                 )

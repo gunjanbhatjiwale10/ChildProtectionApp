@@ -17,8 +17,8 @@ sealed class ParentDestination(
     val screenCode: String
 ) {
     object Home : ParentDestination("parent_home", "Home", Icons.Default.Home, "P09")
-    object Devices : ParentDestination("parent_devices", "Devices", Icons.Default.PhoneAndroid, "P10-P16")
-    object Rules : ParentDestination("parent_rules", "Rules", Icons.Default.Rule, "P17-P27")
+    object Devices : ParentDestination("parent_devices", "Devices", Icons.Default.Phone, "P10-P16")
+    object Rules : ParentDestination("parent_rules", "Rules", Icons.Default.List, "P17-P27")
     object Requests : ParentDestination("parent_requests", "Requests", Icons.Default.Notifications, "P28-P31")
     object Settings : ParentDestination("parent_settings", "Settings", Icons.Default.Settings, "P32-P38")
 
@@ -119,7 +119,7 @@ fun ParentTopBar(
         actions = {
             IconButton(onClick = onNotificationClick) {
                 Icon(
-                    imageVector = Icons.Default.NotificationsNone,
+                    imageVector = Icons.Default.Notifications,
                     contentDescription = "Notifications",
                     tint = FamilyGuardColors.PrimaryNavy
                 )
