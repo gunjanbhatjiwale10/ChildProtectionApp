@@ -5,7 +5,39 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
-    plugins: [react(), tailwindcss()],
+    plugins: [
+      react(),
+      tailwindcss(),
+      {
+        name: 'apk-mime-headers',
+        configureServer(server) {
+          server.middlewares.use('/downloads', (req, res, next) => {
+            if (req.url) {
+              const cleanPath = req.url.split('?')[0];
+              if (cleanPath.endsWith('.apk')) {
+                const filename = path.basename(cleanPath);
+                res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+                res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+              }
+            }
+            next();
+          });
+        },
+        configurePreviewServer(server) {
+          server.middlewares.use('/downloads', (req, res, next) => {
+            if (req.url) {
+              const cleanPath = req.url.split('?')[0];
+              if (cleanPath.endsWith('.apk')) {
+                const filename = path.basename(cleanPath);
+                res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+                res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+              }
+            }
+            next();
+          });
+        },
+      },
+    ],
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

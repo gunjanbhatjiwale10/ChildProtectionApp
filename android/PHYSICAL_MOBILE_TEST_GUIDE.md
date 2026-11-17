@@ -11,22 +11,24 @@ This guide explains how to build and install the **standalone offline APKs** (`a
 
 ---
 
-## 1. Build Both APKs Locally
+## 1. Download or Build Both APKs
 
-> **Note:** An Android SDK + JDK 17 environment (Android Studio) is required to compile `.apk` files.
+### Option A: Direct Download from the Running Web App (Fastest)
+1. Open the FamilyGuard web app URL on **Phone A** and **Phone B** (or download onto your PC and transfer/ADB install).
+2. On the **Mobile APKs** tab, download:
+   - **`familyguard-parent-debug.apk`** -> install on **Phone A (Parent)**
+   - **`familyguard-child-debug.apk`** -> install on **Phone B (Child)**
+3. When prompted by Android, enable **Install unknown apps** for your browser.
 
-### Option A: Android Studio (Recommended)
-1. Open the `/android` folder in **Android Studio** (Ladybug or newer).
-2. Let Gradle sync (Gradle `8.9`, AGP `8.7.2`, Kotlin `2.0.21`).
-3. Connect **Phone A (Parent)** via USB Debugging -> Select run configuration **`app-parent`** -> Click **Run**.
-4. Connect **Phone B (Child)** via USB Debugging -> Select run configuration **`app-child`** -> Click **Run**.
-
-### Option B: Command Line (`gradle` / `adb`)
+### Option B: Headless CLI Build (No Android Studio Required)
 ```bash
-cd android
-gradle :app-parent:assembleDebug :app-child:assembleDebug
+./android/build-apks.sh
+```
 
-# Install onto connected phones (replace <serial> from `adb devices`)
+### Option C: Android Studio / Gradle CLI on Local Machine
+1. Open the `/android` folder in **Android Studio** (or run `gradle :app-parent:assembleDebug :app-child:assembleDebug` inside `android/`).
+2. Install onto connected phones via USB Debugging:
+```bash
 adb -s <PARENT_PHONE_SERIAL> install -r app-parent/build/outputs/apk/debug/app-parent-debug.apk
 adb -s <CHILD_PHONE_SERIAL>  install -r app-child/build/outputs/apk/debug/app-child-debug.apk
 ```

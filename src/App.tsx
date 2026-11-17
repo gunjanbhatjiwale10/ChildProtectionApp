@@ -27,7 +27,8 @@ import {
   Sliders,
   MessageSquare,
   Globe,
-  Award
+  Award,
+  Download
 } from 'lucide-react';
 import {
   REQUIREMENTS,
@@ -49,8 +50,10 @@ import { PolicyConsole } from './components/PolicyConsole';
 import { RequestsConsole } from './components/RequestsConsole';
 import { WebProtectionConsole } from './components/WebProtectionConsole';
 import { ReleaseHardeningConsole } from './components/ReleaseHardeningConsole';
+import { MobileApkDownloadsConsole } from './components/MobileApkDownloadsConsole';
 
 type TabType =
+  | 'mobile_apks'
   | 'overview'
   | 'release_hardening'
   | 'web_protection'
@@ -73,7 +76,7 @@ type TabType =
   | 'milestones';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabType>('release_hardening');
+  const [activeTab, setActiveTab] = useState<TabType>('mobile_apks');
   const [searchQuery, setSearchQuery] = useState('');
   const [priorityFilter, setPriorityFilter] = useState<'ALL' | 'P0' | 'P1' | 'P2'>('ALL');
   const [selectedReq, setSelectedReq] = useState<Requirement | null>(null);
@@ -125,6 +128,7 @@ export default function App() {
         {/* Global Navigation Tabs */}
         <nav className="flex items-center gap-1 overflow-x-auto py-1 scrollbar-none">
           {[
+            { id: 'mobile_apks', label: 'Mobile APKs', icon: Download, badge: '2 APKs' },
             { id: 'release_hardening', label: 'Hardening & Release', icon: Award, badge: 'M7 Live' },
             { id: 'web_protection', label: 'Web Protection & POC', icon: Globe, badge: 'M6 Live' },
             { id: 'requests_engine', label: 'Requests & Approvals', icon: MessageSquare, badge: 'M5 Live' },
@@ -176,6 +180,9 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-6 space-y-6">
+        {/* TAB: MOBILE APK DOWNLOADS */}
+        {activeTab === 'mobile_apks' && <MobileApkDownloadsConsole />}
+
         {/* TAB: RELEASE HARDENING & GOOGLE PLAY DECLARATIONS (M7) */}
         {activeTab === 'release_hardening' && <ReleaseHardeningConsole />}
 
