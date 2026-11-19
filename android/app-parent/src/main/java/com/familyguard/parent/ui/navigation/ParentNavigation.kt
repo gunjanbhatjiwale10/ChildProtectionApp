@@ -10,20 +10,21 @@ import com.familyguard.core.theme.FamilyGuardColors
 /**
  * 5 Persistent Parent Destinations (Section 4.1 UI Specification v1.0)
  */
-sealed class ParentDestination(
+enum class ParentDestination(
     val route: String,
     val title: String,
     val icon: ImageVector,
     val screenCode: String
 ) {
-    object Home : ParentDestination("parent_home", "Home", Icons.Default.Home, "P09")
-    object Devices : ParentDestination("parent_devices", "Devices", Icons.Default.Phone, "P10-P16")
-    object Rules : ParentDestination("parent_rules", "Rules", Icons.Default.List, "P17-P27")
-    object Requests : ParentDestination("parent_requests", "Requests", Icons.Default.Notifications, "P28-P31")
-    object Settings : ParentDestination("parent_settings", "Settings", Icons.Default.Settings, "P32-P38")
+    Home("parent_home", "Home", Icons.Default.Home, "P09"),
+    Devices("parent_devices", "Devices", Icons.Default.Phone, "P10-P16"),
+    Rules("parent_rules", "Rules", Icons.Default.List, "P17-P27"),
+    Requests("parent_requests", "Requests", Icons.Default.Notifications, "P28-P31"),
+    Settings("parent_settings", "Settings", Icons.Default.Settings, "P32-P38");
 
     companion object {
-        val items = listOf(Home, Devices, Rules, Requests, Settings)
+        val items: List<ParentDestination>
+            get() = entries
     }
 }
 

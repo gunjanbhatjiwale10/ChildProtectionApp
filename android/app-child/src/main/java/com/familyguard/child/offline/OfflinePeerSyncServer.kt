@@ -140,13 +140,16 @@ class OfflinePeerSyncServer(
                             overlayGranted = runtime.overlayGranted,
                             vpnPrepared = runtime.vpnPrepared,
                             vpnRunning = runtime.vpnRunning,
+                            batteryUnoptimized = runtime.batteryUnoptimized,
                             batteryPercent = runtime.batteryPercent,
                             todayTotalUsedMinutes = runtime.todayTotalUsedMinutes,
                             topAppsUsage = runtime.topAppsUsage,
+                            installedApps = runtime.installedApps,
                             dnsQueriesIntercepted = runtime.dnsQueriesIntercepted,
                             dnsQueriesBlocked = runtime.dnsQueriesBlocked,
                             dnsBlockedEvents = runtime.dnsEvents.filter { it.action == "BLOCKED" }.take(20),
                             pendingRequests = runtime.extraTimeRequests.filter { it.status == "PENDING" },
+                            tamperAlerts = runtime.tamperAlerts.take(20),
                             timestampMillis = System.currentTimeMillis()
                         )
                         writeResponse(out, 200, "OK", telemetry.toJsonObject().toString())
@@ -168,6 +171,19 @@ class OfflinePeerSyncServer(
                         val minutes = obj.optInt("minutesGranted", 15)
                         stateStore.applyExtraTimeDecision(requestId, approved, pkgName, minutes)
                         writeResponse(out, 200, "OK", """{"status":"APPLIED"}""")
+                    }
+
+                    request.method == "POST" && request.path == "/revoke" -> {
+                        if (paired == null) {
+                            writeResponse(out, 200, "OK", """{"status":"ALREADY_UNPAIRED"}""")
+                            return
+                        }
+                        if (!OfflineCryptoHelper.verifySignature(paired.hmacSecretHex, request.body, signature)) {
+                            writeResponse(out, 401, "Unauthorized", """{"error":"INVALID_HMAC_SIGNATURE"}""")
+                            return
+                        }
+                        stateStore.unpair("Remotely unpaired by Guardian over LAN")
+                        writeResponse(out, 200, "OK", """{"status":"REVOKED"}""")
                     }
 
                     else -> {

@@ -28,7 +28,8 @@ import {
   MessageSquare,
   Globe,
   Award,
-  Download
+  Download,
+  Cloud
 } from 'lucide-react';
 import {
   REQUIREMENTS,
@@ -51,8 +52,11 @@ import { RequestsConsole } from './components/RequestsConsole';
 import { WebProtectionConsole } from './components/WebProtectionConsole';
 import { ReleaseHardeningConsole } from './components/ReleaseHardeningConsole';
 import { MobileApkDownloadsConsole } from './components/MobileApkDownloadsConsole';
+import { LiveCloudFamilyConsole } from './components/LiveCloudFamilyConsole';
+import { ErrorBoundary } from './components/ErrorBoundary';
 
 type TabType =
+  | 'live_cloud'
   | 'mobile_apks'
   | 'overview'
   | 'release_hardening'
@@ -76,7 +80,7 @@ type TabType =
   | 'milestones';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabType>('mobile_apks');
+  const [activeTab, setActiveTab] = useState<TabType>('live_cloud');
   const [searchQuery, setSearchQuery] = useState('');
   const [priorityFilter, setPriorityFilter] = useState<'ALL' | 'P0' | 'P1' | 'P2'>('ALL');
   const [selectedReq, setSelectedReq] = useState<Requirement | null>(null);
@@ -118,17 +122,18 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-base font-bold tracking-tight text-white">FamilyGuard Platform Workbench</h1>
               <span className="px-2 py-0.5 text-xs font-semibold uppercase tracking-wider rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                Milestone 7 (Release Hardening & Google Play Declarations)
+                v2.0 Full Hybrid Cloud + Offline LAN
               </span>
             </div>
-            <p className="text-xs text-slate-400">Spring Boot 3.3 + PostgreSQL 16 + Android Jetpack Compose</p>
+            <p className="text-xs text-slate-400">Firebase Auth &amp; Firestore Cloud Sync + Android Jetpack Compose v2.0 APKs</p>
           </div>
         </div>
 
         {/* Global Navigation Tabs */}
         <nav className="flex items-center gap-1 overflow-x-auto py-1 scrollbar-none">
           {[
-            { id: 'mobile_apks', label: 'Mobile APKs', icon: Download, badge: '2 APKs' },
+            { id: 'live_cloud', label: 'Live Cloud Console', icon: Cloud, badge: 'Live' },
+            { id: 'mobile_apks', label: 'Mobile APKs', icon: Download, badge: 'v2.0 APKs' },
             { id: 'release_hardening', label: 'Hardening & Release', icon: Award, badge: 'M7 Live' },
             { id: 'web_protection', label: 'Web Protection & POC', icon: Globe, badge: 'M6 Live' },
             { id: 'requests_engine', label: 'Requests & Approvals', icon: MessageSquare, badge: 'M5 Live' },
@@ -180,6 +185,13 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-6 space-y-6">
+        {/* TAB: LIVE CLOUD FAMILY CONSOLE (FIREBASE) */}
+        {activeTab === 'live_cloud' && (
+          <ErrorBoundary>
+            <LiveCloudFamilyConsole />
+          </ErrorBoundary>
+        )}
+
         {/* TAB: MOBILE APK DOWNLOADS */}
         {activeTab === 'mobile_apks' && <MobileApkDownloadsConsole />}
 

@@ -11,19 +11,20 @@ import com.familyguard.core.theme.FamilyGuardColors
  * Child Destination Navigation Models (UI Specification Section 5.1)
  * The Child app maintains a simple dashboard rather than a complex 5-tab structure.
  */
-sealed class ChildDestination(
+enum class ChildDestination(
     val route: String,
     val title: String,
     val icon: ImageVector,
     val screenCode: String
 ) {
-    object Status : ChildDestination("child_status", "Device Status", Icons.Default.Lock, "C04")
-    object Usage : ChildDestination("child_usage", "Today's Usage", Icons.Default.DateRange, "C05")
-    object Help : ChildDestination("child_help", "Help & Support", Icons.Default.Info, "C10")
-    object Privacy : ChildDestination("child_privacy", "Privacy Info", Icons.Default.Info, "C11")
+    Status("child_status", "Device Status", Icons.Default.Lock, "C04"),
+    Usage("child_usage", "Today's Usage", Icons.Default.DateRange, "C05"),
+    Help("child_help", "Help & Support", Icons.Default.Info, "C10"),
+    Privacy("child_privacy", "Privacy Info", Icons.Default.Info, "C11");
 
     companion object {
-        val items = listOf(Status, Usage, Help, Privacy)
+        val items: List<ChildDestination>
+            get() = entries
     }
 }
 

@@ -47,42 +47,42 @@ interface ChecklistStep {
 const PHYSICAL_TEST_STEPS: ChecklistStep[] = [
   {
     id: 'step_install',
-    phase: '01. Install',
-    title: 'Sideload Parent APK on Phone A and Child APK on Phone B',
+    phase: '01. Install v2.0',
+    title: 'Install Parent v2.0 APK on Phone A and Child v2.0 APK on Phone B',
     instruction:
-      'Open this page on each phone and download its matching APK (allow "Install unknown apps" in Android browser settings if prompted).'
+      'Download both v2.0.0-full-hybrid APKs below (they upgrade cleanly over v1.0.1). Complete the Guardian Onboarding, DPDP Act 2023 consent, and 4–6 digit anti-tamper PIN setup on Phone A.'
   },
   {
     id: 'step_pair',
-    phase: '02. Offline Pair',
-    title: 'Connect both phones to the same Wi-Fi or mobile hotspot and pair via QR or 6-digit PIN',
+    phase: '02. Hybrid Link',
+    title: 'Pair via Cloud Sync QR (Web Console) or Offline LAN Wi-Fi QR / 6-digit PIN',
     instruction:
-      'Open FamilyGuard Parent (Devices tab) on Phone A, then scan the QR or enter the 6-digit PIN inside FamilyGuard Child on Phone B. Select the discovered Child device on Phone A and tap Connect & Sync.'
+      'For remote cellular sync, scan the Cloud Link QR from the Live Cloud Console tab. For offline LAN sync, connect both phones to the same Wi-Fi/hotspot and pair via QR or 6-digit PIN; background auto-sync runs every 25 seconds.'
   },
   {
     id: 'step_perms',
     phase: '03. OS Permissions',
-    title: 'Grant Usage Access, Display Over Other Apps, VPN Shield, and Notifications on Phone B',
+    title: 'Grant Usage Access, Overlay, VPN Shield, Notifications, and Battery Exemption on Phone B',
     instruction:
-      'Follow the 4-item permission checklist on Phone B (Device Status tab) and verify on Phone A (Home tab -> Sync Now) that all permissions report GRANTED.'
+      'Complete the 5-item protection checklist on Phone B (including Exempt from Battery Optimization for MIUI/vivo background reliability).'
   },
   {
     id: 'step_limits',
-    phase: '04. Limits & Lock',
-    title: 'Verify App Limit Overlay, Extra-Time Request, and Instant Lock',
+    phase: '04. Apps, Categories & Bedtime',
+    title: 'Test Real Installed App Picker, Category Quotas, Bedtime Editor, and Direct Bonus Grant',
     instruction:
-      'Set a 1-minute test limit or Block on Chrome/YouTube in Phone A Rules and Push via Wi-Fi. Open that app on Phone B to verify LockOverlayActivity, then test Instant Lock from Phone A Home.'
+      'Pick real installed apps synced from Phone B inside Phone A Rules, set Games/Social category limits and Weekday/Weekend bedtime curfews, and test Instant Lock + spontaneous +15m/+30m bonus grants.'
   },
   {
-    id: 'step_vpn',
-    phase: '05. Local VPN DNS',
-    title: 'Verify Local DNS Filtering with Zero HTTPS Decryption',
+    id: 'step_tamper',
+    phase: '05. Anti-Tamper PIN & Audit',
+    title: 'Verify Guardian PIN Gate on Child Phone and Immutable Audit Log on Parent',
     instruction:
-      'With VPN Shield active on Phone B, browse tiktok.com (blocked via synthetic NXDOMAIN) and wikipedia.org (allowed via 1.1.1.1 forwarding), then check blocked DNS telemetry on Phone A.'
+      'Try tapping Unpair, Stop Monitor, or Pause VPN on Phone B — verify the Guardian PIN dialog blocks unauthorized changes and logs failed PIN or permission-revocation alerts to Phone A Audit Log.'
   }
 ];
 
-const CHECKLIST_STORAGE_KEY = 'familyguard_physical_test_checklist_v1';
+const CHECKLIST_STORAGE_KEY = 'familyguard_physical_test_checklist_v2';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -178,11 +178,10 @@ export const MobileApkDownloadsConsole: React.FC = () => {
       <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
         <div className="space-y-2 max-w-3xl">
           <h2 className="text-xl font-bold tracking-tight text-white">
-            Offline Android Test APKs
+            FamilyGuard v2.0 Hybrid Cloud &amp; Offline LAN APKs
           </h2>
           <p className="text-sm text-slate-300 leading-relaxed">
-            Install the Parent APK on Phone A and the Child APK on Phone B. Both apps operate completely standalone over
-            direct Wi-Fi or hotspot LAN peer sync without requiring Android Studio or a backend server.
+            Install the Parent v2.0 APK on Phone A and the Child v2.0 APK on Phone B. Both apps support full-scale multi-child policies, real installed app picking, bedtime curfews, anti-tamper Guardian PIN protection, automatic Firestore Cloud Sync, and offline Wi-Fi LAN + signed QR fallback.
           </p>
           {manifest && (
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 font-mono tabular-nums pt-1">

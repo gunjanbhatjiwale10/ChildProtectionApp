@@ -7,6 +7,10 @@ DOWNLOADS_DIR="$ROOT_DIR/public/downloads"
 
 export ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
+if [ -x "/opt/jdk/bin/java" ]; then
+  export JAVA_HOME="/opt/jdk"
+  export PATH="$JAVA_HOME/bin:$PATH"
+fi
 if [ -d "/opt/gradle/gradle-8.9/bin" ]; then
   export PATH="/opt/gradle/gradle-8.9/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
 fi
@@ -35,15 +39,15 @@ GRADLE_VER=$(gradle --version | awk '/^Gradle /{print $2; exit}')
 cat > "$DOWNLOADS_DIR/apk-manifest.json" <<EOF
 {
   "generatedAtIso": "$NOW_ISO",
-  "connectivityMode": "Offline Standalone (LAN Wi-Fi Peer Sync + Signed QR)",
+  "connectivityMode": "Hybrid Cloud (Firebase Firestore) + Offline LAN Wi-Fi & Signed QR",
   "gradleVersion": "${GRADLE_VER:-8.9}",
   "artifacts": [
     {
       "id": "parent",
       "appName": "FamilyGuard Parent",
       "applicationId": "com.familyguard.parent",
-      "versionName": "1.0.0-offline-mvp",
-      "versionCode": 1,
+      "versionName": "2.0.0-full-hybrid",
+      "versionCode": 3,
       "buildType": "Debug (Sideload Ready)",
       "fileName": "familyguard-parent-debug.apk",
       "downloadPath": "/downloads/familyguard-parent-debug.apk",
@@ -59,8 +63,8 @@ cat > "$DOWNLOADS_DIR/apk-manifest.json" <<EOF
       "id": "child",
       "appName": "FamilyGuard Child",
       "applicationId": "com.familyguard.child",
-      "versionName": "1.0.0-offline-mvp",
-      "versionCode": 1,
+      "versionName": "2.0.0-full-hybrid",
+      "versionCode": 3,
       "buildType": "Debug (Sideload Ready)",
       "fileName": "familyguard-child-debug.apk",
       "downloadPath": "/downloads/familyguard-child-debug.apk",
@@ -70,7 +74,7 @@ cat > "$DOWNLOADS_DIR/apk-manifest.json" <<EOF
       "minSdk": 26,
       "targetSdk": 35,
       "targetPhone": "Phone B (Child)",
-      "keyPermissions": ["PACKAGE_USAGE_STATS", "SYSTEM_ALERT_WINDOW", "BIND_VPN_SERVICE", "CAMERA", "POST_NOTIFICATIONS"]
+      "keyPermissions": ["PACKAGE_USAGE_STATS", "SYSTEM_ALERT_WINDOW", "BIND_VPN_SERVICE", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "QUERY_ALL_PACKAGES", "CAMERA", "POST_NOTIFICATIONS"]
     }
   ]
 }

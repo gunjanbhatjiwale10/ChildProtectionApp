@@ -115,7 +115,9 @@ class PolicyEnforcer(
         packageName: String,
         usedMinutesToday: Int,
         policy: CachedPolicy,
-        now: LocalDateTime = LocalDateTime.now()
+        now: LocalDateTime = LocalDateTime.now(),
+        appCategory: String = "GENERAL",
+        categoryUsedMinutes: Int = 0
     ): EnforcementAction {
         // 1. Instant Lock Override (P08)
         if (policy.instantLockActive) {
@@ -133,7 +135,7 @@ class PolicyEnforcer(
             )
         }
 
-        // 3. App-Specific & Category Rules
+        // 3. App-Specific Rules
         val rule = policy.appRules.find { it.packageName == packageName }
 
         // Mandatory safety blocks (Casino, Adult, or guardian permanently blocked)
@@ -144,6 +146,18 @@ class PolicyEnforcer(
         // App-specific quota exceeded
         if (rule?.limitMinutes != null && usedMinutesToday >= rule.limitMinutes) {
             return enforceBlock(packageName, "Daily time limit reached (${rule.limitMinutes} min)")
+        }
+
+        // 4. Category Daily Limit Enforcement (GAMES, SOCIAL, ENTERTAINMENT, EDUCATION)
+        val effectiveCategory = rule?.category?.takeIf { it.isNotBlank() && it != "APP" } ?: appCategory
+        val categoryCap = policy.categoryLimits[effectiveCategory]
+        if (categoryCap != null && (categoryCap == 0 || categoryUsedMinutes >= categoryCap)) {
+            val msg = if (categoryCap == 0) {
+                "$effectiveCategory apps are blocked by category limit"
+            } else {
+                "$effectiveCategory daily category limit reached ($categoryCap min)"
+            }
+            return enforceBlock(packageName, msg)
         }
 
         return EnforcementAction.Allow

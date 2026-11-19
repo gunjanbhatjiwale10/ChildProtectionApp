@@ -1,21 +1,25 @@
 package com.familyguard.child.usage
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AppOpsManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
 import android.os.BatteryManager
 import android.os.Build
+import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.familyguard.core.offline.OfflineAppUsageStat
+import com.familyguard.core.offline.OfflineInstalledApp
 import java.util.Calendar
 
 data class UsageSnapshot(
@@ -52,6 +56,15 @@ class UsageMonitorHelper(private val context: Context) {
 
     fun hasVpnPermission(): Boolean = VpnService.prepare(context) == null
 
+    fun isBatteryOptimizationIgnored(): Boolean {
+        return try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+            pm.isIgnoringBatteryOptimizations(context.packageName)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun hasNotificationPermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
@@ -75,6 +88,22 @@ class UsageMonitorHelper(private val context: Context) {
             Uri.parse("package:${context.packageName}")
         ).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    fun buildBatteryOptimizationIntent(): Intent {
+        return try {
+            Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:${context.packageName}")
+            ).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+        } catch (_: Throwable) {
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
         }
     }
 
@@ -139,7 +168,8 @@ class UsageMonitorHelper(private val context: Context) {
                     OfflineAppUsageStat(
                         packageName = pkg,
                         appName = resolveAppLabel(pkg),
-                        usedMinutesToday = mins
+                        usedMinutesToday = mins,
+                        category = inferAppCategory(pkg)
                     )
                 )
             }
@@ -148,6 +178,81 @@ class UsageMonitorHelper(private val context: Context) {
         val sorted = items.sortedByDescending { it.usedMinutesToday }.take(12)
         val totalMinutes = (totalMillis / 60_000L).toInt()
         return UsageSnapshot(totalMinutes, minutesByPkg, sorted)
+    }
+
+    /**
+     * Queries all launchable user-facing apps installed on the Child phone so the Parent
+     * can pick real apps instead of typing package names manually.
+     */
+    fun queryInstalledLaunchableApps(usageByPkg: Map<String, Int>): List<OfflineInstalledApp> {
+        return try {
+            val pm = context.packageManager
+            val launcherIntent = Intent(Intent.ACTION_MAIN, null).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            }
+            val resolved = pm.queryIntentActivities(launcherIntent, 0)
+            val seen = LinkedHashMap<String, OfflineInstalledApp>()
+            for (info in resolved) {
+                val pkg = info.activityInfo?.packageName ?: continue
+                if (pkg == context.packageName || pkg.startsWith("com.android.settings")) continue
+                if (seen.containsKey(pkg)) continue
+                val label = try {
+                    info.loadLabel(pm)?.toString()?.trim().takeUnless { it.isNullOrBlank() } ?: resolveAppLabel(pkg)
+                } catch (_: Throwable) {
+                    resolveAppLabel(pkg)
+                }
+                seen[pkg] = OfflineInstalledApp(
+                    packageName = pkg,
+                    appName = label.take(64),
+                    category = inferAppCategory(pkg),
+                    usedMinutesToday = usageByPkg[pkg] ?: 0
+                )
+            }
+            seen.values
+                .sortedWith(compareByDescending<OfflineInstalledApp> { it.usedMinutesToday }.thenBy { it.appName.lowercase() })
+                .take(80)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun inferAppCategory(packageName: String): String {
+        val lower = packageName.lowercase()
+        when {
+            lower.contains("roblox") || lower.contains("minecraft") || lower.contains("supercell") ||
+                lower.contains("pubg") || lower.contains("bgmi") || lower.contains("freefire") ||
+                lower.contains("game") || lower.contains("candycrush") || lower.contains("ludo") -> return "GAMES"
+
+            lower.contains("instagram") || lower.contains("snapchat") || lower.contains("whatsapp") ||
+                lower.contains("facebook") || lower.contains("twitter") || lower.contains("discord") ||
+                lower.contains("telegram") || lower.contains("musically") || lower.contains("tiktok") ||
+                lower.contains("reddit") -> return "SOCIAL"
+
+            lower.contains("youtube") || lower.contains("netflix") || lower.contains("hotstar") ||
+                lower.contains("primevideo") || lower.contains("spotify") || lower.contains("jio") ||
+                lower.contains("twitch") || lower.contains("mxplayer") -> return "ENTERTAINMENT"
+
+            lower.contains("duolingo") || lower.contains("khanacademy") || lower.contains("byjus") ||
+                lower.contains("unacademy") || lower.contains("classroom") || lower.contains("wikipedia") ||
+                lower.contains("coursera") || lower.contains("vedantu") -> return "EDUCATION"
+        }
+
+        return try {
+            val appInfo = context.packageManager.getApplicationInfo(packageName, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                when (appInfo.category) {
+                    ApplicationInfo.CATEGORY_GAME -> "GAMES"
+                    ApplicationInfo.CATEGORY_SOCIAL -> "SOCIAL"
+                    ApplicationInfo.CATEGORY_VIDEO, ApplicationInfo.CATEGORY_AUDIO -> "ENTERTAINMENT"
+                    ApplicationInfo.CATEGORY_PRODUCTIVITY -> "EDUCATION"
+                    else -> "GENERAL"
+                }
+            } else {
+                "GENERAL"
+            }
+        } catch (_: Throwable) {
+            "GENERAL"
+        }
     }
 
     fun resolveAppLabel(packageName: String): String {

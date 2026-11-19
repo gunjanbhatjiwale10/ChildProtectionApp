@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -38,11 +39,18 @@ import com.familyguard.core.components.EnforcementStatus
 import com.familyguard.core.components.MetricCard
 import com.familyguard.core.components.StatusChip
 import com.familyguard.core.components.UsageProgressBar
+import com.familyguard.core.offline.CloudSyncSession
 import com.familyguard.core.offline.OfflineCryptoHelper
 import com.familyguard.core.offline.OfflinePolicySnapshot
 import com.familyguard.core.offline.PairingInvitePayload
 import com.familyguard.core.theme.FamilyGuardColors
 import com.familyguard.core.theme.FamilyGuardTheme
+
+private enum class ProtectedChildAction(val label: String) {
+    PAUSE_VPN("Pause Local VPN Shield"),
+    STOP_MONITOR("Stop Protection Monitor"),
+    UNPAIR_DEVICE("Unpair / Reset Child Device")
+}
 
 @Composable
 fun ChildAppRoot() {
@@ -53,8 +61,8 @@ fun ChildAppRoot() {
 
     var currentRoute by remember { mutableStateOf(ChildDestination.Status.route) }
     var showScanner by remember { mutableStateOf(false) }
-    var scanMode by remember { mutableStateOf("AUTO") } // AUTO handles FG1 (pair) or FGP1 (policy)
     var statusBanner by remember { mutableStateOf<String?>(null) }
+    var pendingPinAction by remember { mutableStateOf<ProtectedChildAction?>(null) }
 
     val vpnLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -80,6 +88,17 @@ fun ChildAppRoot() {
             ContextCompat.startForegroundService(context, svc)
         } catch (t: Throwable) {
             statusBanner = "Monitor service waiting for permission: ${t.message ?: "check notifications/battery"}"
+        }
+    }
+
+    fun stopMonitorNow() {
+        try {
+            val svc = Intent(context, GuardianMonitorService::class.java).apply {
+                action = GuardianMonitorService.ACTION_STOP_MONITOR
+            }
+            context.startService(svc)
+            statusBanner = "Guardian monitor stopped by verified Guardian PIN."
+        } catch (_: Throwable) {
         }
     }
 
@@ -111,8 +130,40 @@ fun ChildAppRoot() {
         }
     }
 
+    fun executeProtectedAction(action: ProtectedChildAction) {
+        when (action) {
+            ProtectedChildAction.PAUSE_VPN -> startOrToggleVpn(false)
+            ProtectedChildAction.STOP_MONITOR -> stopMonitorNow()
+            ProtectedChildAction.UNPAIR_DEVICE -> {
+                startOrToggleVpn(false)
+                stopMonitorNow()
+                stateStore.unpair("Unpaired by verified Guardian PIN")
+            }
+        }
+    }
+
+    fun requestProtectedAction(action: ProtectedChildAction) {
+        if (stateStore.hasGuardianPin()) {
+            pendingPinAction = action
+        } else {
+            executeProtectedAction(action)
+        }
+    }
+
     fun handleIncomingQrOrPayload(raw: String) {
         val trimmed = raw.trim()
+
+        // 1. Hybrid Cloud Sync Token (FGCLOUD2:...) from Web Live Cloud Console
+        val cloudSession = CloudSyncSession.fromCloudQrString(trimmed)
+        if (cloudSession != null) {
+            stateStore.applyCloudSession(cloudSession)
+            ensureMonitorRunning()
+            showScanner = false
+            statusBanner = "Linked to Cloud Sync (${cloudSession.familyName} • ${cloudSession.childName})!"
+            return
+        }
+
+        // 2. Offline LAN Pairing Invite (FG1:...) from Parent APK
         val invite = PairingInvitePayload.fromQrString(trimmed)
         if (invite != null) {
             stateStore.pairWithInvite(invite)
@@ -122,6 +173,7 @@ fun ChildAppRoot() {
             return
         }
 
+        // 3. Offline Signed Policy QR (FGP1:...)
         val secret = runtimeState.pairedIdentity?.hmacSecretHex
         if (secret != null && trimmed.startsWith("FGP1:")) {
             val policy = OfflinePolicySnapshot.fromSignedQrString(trimmed, secret)
@@ -142,7 +194,6 @@ fun ChildAppRoot() {
         stateStore.refreshLocalIpAsync()
     }
 
-    // Automatically launch background monitoring service once paired
     LaunchedEffect(runtimeState.pairedIdentity) {
         if (runtimeState.pairedIdentity != null) {
             ensureMonitorRunning()
@@ -182,7 +233,6 @@ fun ChildAppRoot() {
                         onQrScanned = { handleIncomingQrOrPayload(it) },
                         onManualPayload = { handleIncomingQrOrPayload(it) },
                         onManualPinPair = { pin, childName ->
-                            // Deterministic fallback secret derived cleanly from PIN for manual pairing
                             val derivedSecret = OfflineCryptoHelper.sha256Hex("FG-OFFLINE-PIN-$pin")
                             stateStore.pairWithManualCode(pin, derivedSecret, childName)
                             ensureMonitorRunning()
@@ -196,27 +246,30 @@ fun ChildAppRoot() {
                             usageHelper = usageHelper,
                             showScanner = showScanner,
                             statusBanner = statusBanner,
-                            onOpenPolicyQrScanner = {
-                                scanMode = "POLICY"
-                                showScanner = true
-                            },
+                            onOpenPolicyQrScanner = { showScanner = true },
                             onDismissScanner = { showScanner = false },
                             onQrScanned = { handleIncomingQrOrPayload(it) },
+                            onManualCloudLink = { handleIncomingQrOrPayload(it) },
                             onRequestNotifications = {
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                     notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                 }
                             },
                             onStartMonitor = { ensureMonitorRunning() },
-                            onToggleVpn = { startOrToggleVpn(it) },
-                            onUnpair = {
-                                startOrToggleVpn(false)
-                                stateStore.unpair()
-                            }
+                            onRequestStopMonitor = { requestProtectedAction(ProtectedChildAction.STOP_MONITOR) },
+                            onToggleVpn = { enable ->
+                                if (enable) {
+                                    startOrToggleVpn(true)
+                                } else {
+                                    requestProtectedAction(ProtectedChildAction.PAUSE_VPN)
+                                }
+                            },
+                            onRequestUnpair = { requestProtectedAction(ProtectedChildAction.UNPAIR_DEVICE) }
                         )
                         ChildDestination.Usage.route -> ChildUsageScreen(stateStore = stateStore)
                         ChildDestination.Help.route -> ChildHelpScreen(
                             localIp = runtimeState.localIpAddress,
+                            cloudLinked = runtimeState.cloudSession != null,
                             onEnsureMonitor = { ensureMonitorRunning() }
                         )
                         ChildDestination.Privacy.route -> ChildPrivacyScreen()
@@ -224,7 +277,97 @@ fun ChildAppRoot() {
                 }
             }
         }
+
+        // Anti-Tamper Guardian PIN Challenge Dialog
+        val targetAction = pendingPinAction
+        if (targetAction != null) {
+            GuardianPinChallengeDialog(
+                actionLabel = targetAction.label,
+                onDismiss = { pendingPinAction = null },
+                onVerify = { pin ->
+                    val ok = stateStore.verifyGuardianPin(pin)
+                    if (ok) {
+                        pendingPinAction = null
+                        executeProtectedAction(targetAction)
+                    } else {
+                        stateStore.recordTamperAlert(
+                            action = "CHILD_PIN_FAILED",
+                            details = "Failed Guardian PIN attempt trying to: ${targetAction.label}",
+                            severity = "CRITICAL"
+                        )
+                    }
+                    ok
+                }
+            )
+        }
     }
+}
+
+@Composable
+private fun GuardianPinChallengeDialog(
+    actionLabel: String,
+    onDismiss: () -> Unit,
+    onVerify: (String) -> Boolean
+) {
+    var pinInput by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Lock, contentDescription = null, tint = FamilyGuardColors.ErrorText)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Guardian PIN Required", fontWeight = FontWeight.Bold)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Enter the 4–6 digit Guardian anti-tamper PIN to authorize: $actionLabel",
+                    fontSize = 13.sp,
+                    color = FamilyGuardColors.SecondaryText
+                )
+                OutlinedTextField(
+                    value = pinInput,
+                    onValueChange = {
+                        pinInput = it.filter { ch -> ch.isDigit() }.take(6)
+                        errorMsg = null
+                    },
+                    label = { Text("Guardian PIN") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (errorMsg != null) {
+                    Text(
+                        text = errorMsg!!,
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.ErrorText,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (!onVerify(pinInput)) {
+                        errorMsg = "Incorrect Guardian PIN. Alert logged for parent."
+                        pinInput = ""
+                    }
+                },
+                enabled = pinInput.length >= 4
+            ) {
+                Text("Verify PIN")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable
@@ -239,7 +382,7 @@ fun ChildPairingOnboardingScreen(
 ) {
     var manualText by remember { mutableStateOf("") }
     var pinInput by remember { mutableStateOf("") }
-    var childNameInput by remember { mutableStateOf("Arjun's Phone") }
+    var childNameInput by remember { mutableStateOf("Aarav's Phone") }
 
     LazyColumn(
         modifier = Modifier
@@ -254,13 +397,13 @@ fun ChildPairingOnboardingScreen(
             ) {
                 Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Pair Child Phone (Offline Mode)",
+                        text = "Pair Child Phone (v2.0 Hybrid)",
                         style = MaterialTheme.typography.titleLarge,
                         color = Color.White,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Scan the QR code displayed in the Parent app, or enter the pairing code to begin protected monitoring.",
+                        text = "Scan the Cloud Sync QR from the Web Console, OR scan/enter the Offline LAN QR / 6-digit PIN from the Parent app.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color(0xFFCBD5E1)
                     )
@@ -304,7 +447,7 @@ fun ChildPairingOnboardingScreen(
                 ) {
                     Icon(Icons.Default.Search, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Scan Parent Pairing QR", fontWeight = FontWeight.Bold)
+                    Text("Scan Parent or Cloud Sync QR", fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -316,7 +459,7 @@ fun ChildPairingOnboardingScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Alternative: Manual 6-Digit Pairing Code",
+                        text = "Alternative: Manual 6-Digit Code or Cloud Token",
                         style = MaterialTheme.typography.titleMedium,
                         color = FamilyGuardColors.PrimaryNavy
                     )
@@ -339,7 +482,7 @@ fun ChildPairingOnboardingScreen(
                         enabled = pinInput.length == 6,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Pair with 6-Digit Code")
+                        Text("Pair Offline with 6-Digit Code")
                     }
 
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
@@ -347,7 +490,7 @@ fun ChildPairingOnboardingScreen(
                     OutlinedTextField(
                         value = manualText,
                         onValueChange = { manualText = it },
-                        label = { Text("Or Paste Full Pairing Token (FG1:...)") },
+                        label = { Text("Paste Cloud Token (FGCLOUD2:...) or LAN Token (FG1:...)") },
                         modifier = Modifier.fillMaxWidth(),
                         maxLines = 2
                     )
@@ -356,7 +499,7 @@ fun ChildPairingOnboardingScreen(
                         enabled = manualText.isNotBlank(),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Import Pairing Payload")
+                        Text("Import Cloud / LAN Token")
                     }
                 }
             }
@@ -373,16 +516,20 @@ fun ChildStatusDashboardScreen(
     onOpenPolicyQrScanner: () -> Unit,
     onDismissScanner: () -> Unit,
     onQrScanned: (String) -> Unit,
+    onManualCloudLink: (String) -> Unit,
     onRequestNotifications: () -> Unit,
     onStartMonitor: () -> Unit,
+    onRequestStopMonitor: () -> Unit,
     onToggleVpn: (Boolean) -> Unit,
-    onUnpair: () -> Unit
+    onRequestUnpair: () -> Unit
 ) {
     val context = LocalContext.current
     val runtime by stateStore.state.collectAsState()
     val policy = runtime.policy
+    var cloudTokenInput by remember { mutableStateOf("") }
 
     val allCorePermissionsReady = runtime.usageStatsGranted && runtime.overlayGranted && runtime.vpnPrepared
+    val remainingBonus = stateStore.getRemainingBonusMinutes("")
 
     LazyColumn(
         modifier = Modifier
@@ -427,7 +574,7 @@ fun ChildStatusDashboardScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = runtime.pairedIdentity?.familyName ?: "FamilyGuard",
                                 style = MaterialTheme.typography.titleMedium,
@@ -449,18 +596,32 @@ fun ChildStatusDashboardScreen(
                         )
                     }
 
+                    val transportLabel = if (runtime.cloudSession != null) {
+                        "Hybrid Cloud + LAN Auto-Sync (25s)"
+                    } else {
+                        "Offline LAN Peer: ${runtime.localIpAddress ?: "Wi-Fi/Hotspot"}:${OfflineCryptoHelper.PEER_SYNC_PORT}"
+                    }
                     Text(
-                        text = "LAN Peer Endpoint: ${runtime.localIpAddress ?: "Connect to Wi-Fi/Hotspot"}:${OfflineCryptoHelper.PEER_SYNC_PORT}",
+                        text = transportLabel,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
+                        fontWeight = FontWeight.SemiBold,
                         color = FamilyGuardColors.AccentBlue
                     )
 
                     Text(
-                        text = runtime.lastSyncMessage,
+                        text = "${runtime.lastSyncMessage} • ${runtime.installedApps.size} apps indexed",
                         fontSize = 11.sp,
                         color = FamilyGuardColors.MutedText
                     )
+
+                    if (stateStore.hasGuardianPin()) {
+                        Text(
+                            text = "Anti-Tamper Guardian PIN Gate: ACTIVE",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = FamilyGuardColors.StatusEnforcedText
+                        )
+                    }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
@@ -470,22 +631,24 @@ fun ChildStatusDashboardScreen(
                         ) {
                             Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Scan Policy QR", fontSize = 12.sp)
+                            Text("Scan QR", fontSize = 12.sp)
                         }
 
                         OutlinedButton(
-                            onClick = onStartMonitor,
+                            onClick = {
+                                if (runtime.monitorRunning) onRequestStopMonitor() else onStartMonitor()
+                            },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(10.dp)
                         ) {
-                            Text(if (runtime.monitorRunning) "Monitor Active" else "Start Monitor", fontSize = 12.sp)
+                            Text(if (runtime.monitorRunning) "Stop Monitor" else "Start Monitor", fontSize = 12.sp)
                         }
                     }
                 }
             }
         }
 
-        // Daily Screen Time Progress
+        // Daily Screen Time, Bedtime & Monotonic Bonus Card
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -493,7 +656,7 @@ fun ChildStatusDashboardScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Daily Screen Time Budget",
+                        text = "Daily Screen Time & Schedules",
                         style = MaterialTheme.typography.titleMedium,
                         color = FamilyGuardColors.PrimaryNavy
                     )
@@ -501,6 +664,31 @@ fun ChildStatusDashboardScreen(
                         usedMinutes = runtime.todayTotalUsedMinutes,
                         limitMinutes = policy.dailyTotalLimitMinutes
                     )
+                    if (remainingBonus > 0) {
+                        Text(
+                            text = "Active Bonus Time: +$remainingBonus min remaining (monotonic clock)",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = FamilyGuardColors.StatusEnforcedText
+                        )
+                    }
+                    if (policy.bedtimeEnabled) {
+                        Text(
+                            text = "Bedtime Curfew: Weekdays ${policy.bedtimeWeekdayStart}–${policy.bedtimeWeekdayEnd} • Weekends ${policy.bedtimeWeekendStart}–${policy.bedtimeWeekendEnd}",
+                            fontSize = 12.sp,
+                            color = FamilyGuardColors.SecondaryText
+                        )
+                    }
+                    if (policy.categoryLimits.isNotEmpty()) {
+                        val summary = policy.categoryLimits.entries.joinToString(" · ") { (k, v) ->
+                            "$k ${if (v == 0) "Blocked" else "${v}m"}"
+                        }
+                        Text(
+                            text = "Category Caps: $summary",
+                            fontSize = 11.sp,
+                            color = FamilyGuardColors.MutedText
+                        )
+                    }
                     if (policy.instantLockActive) {
                         Row(
                             modifier = Modifier
@@ -523,7 +711,7 @@ fun ChildStatusDashboardScreen(
             }
         }
 
-        // OS Permission Checklist for Physical Android Testing
+        // 5-Item OS Permission & Background Reliability Checklist
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -531,30 +719,30 @@ fun ChildStatusDashboardScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Required Android Permissions (Physical Phone Setup)",
+                        text = "Protection & Background Stability Checklist",
                         style = MaterialTheme.typography.titleMedium,
                         color = FamilyGuardColors.PrimaryNavy
                     )
 
                     PermissionRow(
                         title = "1. Usage Access (PACKAGE_USAGE_STATS)",
-                        description = "Reads foreground app usage for daily quotas & block overlays.",
+                        description = "Tracks app & category quotas in real time.",
                         granted = runtime.usageStatsGranted,
-                        actionLabel = "Open Usage Settings",
+                        actionLabel = "Grant",
                         onAction = { context.startActivity(usageHelper.buildUsageAccessSettingsIntent()) }
                     )
 
                     PermissionRow(
                         title = "2. Display Over Other Apps",
-                        description = "Allows launching the Lock Shield over paused apps.",
+                        description = "Shows Lock Shield over limited apps.",
                         granted = runtime.overlayGranted,
-                        actionLabel = "Grant Overlay",
+                        actionLabel = "Grant",
                         onAction = { context.startActivity(usageHelper.buildOverlaySettingsIntent()) }
                     )
 
                     PermissionRow(
                         title = "3. Local VPN Web Shield",
-                        description = "Filters DNS UDP 53 locally (Zero TLS/HTTPS decryption).",
+                        description = "Filters DNS UDP 53 locally (Zero HTTPS decryption).",
                         granted = runtime.vpnRunning,
                         actionLabel = if (runtime.vpnRunning) "Pause VPN" else "Enable VPN",
                         onAction = { onToggleVpn(!runtime.vpnRunning) }
@@ -562,16 +750,59 @@ fun ChildStatusDashboardScreen(
 
                     PermissionRow(
                         title = "4. Protection Notifications",
-                        description = "Keeps background monitor reliable across battery savers.",
+                        description = "Keeps monitor active on Android 13+.",
                         granted = usageHelper.hasNotificationPermission(),
-                        actionLabel = "Allow Notifications",
+                        actionLabel = "Allow",
                         onAction = onRequestNotifications
+                    )
+
+                    PermissionRow(
+                        title = "5. Exempt from Battery Optimization",
+                        description = "Prevents MIUI/vivo from killing background auto-sync.",
+                        granted = runtime.batteryUnoptimized,
+                        actionLabel = if (runtime.batteryUnoptimized) "Exempted" else "Exempt",
+                        onAction = { context.startActivity(usageHelper.buildBatteryOptimizationIntent()) }
                     )
                 }
             }
         }
 
-        // DNS Web Shield Live Telemetry Card
+        // Optional Cloud Link Upgrade if currently LAN-only
+        if (runtime.cloudSession == null) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Link to Web Cloud Sync (Optional)",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = FamilyGuardColors.PrimaryNavy,
+                            fontWeight = FontWeight.Bold
+                        )
+                        OutlinedTextField(
+                            value = cloudTokenInput,
+                            onValueChange = { cloudTokenInput = it },
+                            label = { Text("Paste FGCLOUD2:... token from Web Console") },
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 2
+                        )
+                        Button(
+                            onClick = {
+                                onManualCloudLink(cloudTokenInput)
+                                cloudTokenInput = ""
+                            },
+                            enabled = cloudTokenInput.trim().startsWith("FGCLOUD2:"),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Enable Hybrid Cloud Auto-Sync")
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             MetricCard(
                 title = "Local DNS Web Shield",
@@ -587,11 +818,13 @@ fun ChildStatusDashboardScreen(
 
         item {
             OutlinedButton(
-                onClick = onUnpair,
+                onClick = onRequestUnpair,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(10.dp)
             ) {
-                Text("Unpair / Reset Child Device", color = FamilyGuardColors.ErrorText)
+                Icon(Icons.Default.Lock, contentDescription = null, tint = FamilyGuardColors.ErrorText, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Unpair / Reset Child Device (Guardian PIN)", color = FamilyGuardColors.ErrorText)
             }
         }
     }
@@ -648,7 +881,7 @@ fun ChildUsageScreen(stateStore: ChildOfflineStateStore) {
     ) {
         item {
             Text(
-                text = "Today's Real App Usage (UsageStatsManager)",
+                text = "Today's Real App Usage (${runtime.installedApps.size} installed apps)",
                 style = MaterialTheme.typography.titleMedium,
                 color = FamilyGuardColors.PrimaryNavy
             )
@@ -684,7 +917,7 @@ fun ChildUsageScreen(stateStore: ChildOfflineStateStore) {
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(app.appName, fontWeight = FontWeight.SemiBold, color = FamilyGuardColors.PrimaryNavy)
-                            Text(app.packageName, fontSize = 11.sp, color = FamilyGuardColors.MutedText)
+                            Text("${app.category} • ${app.packageName}", fontSize = 11.sp, color = FamilyGuardColors.MutedText)
                         }
                         Column(horizontalAlignment = Alignment.End) {
                             Text("${app.usedMinutesToday} min", fontWeight = FontWeight.Bold, color = FamilyGuardColors.AccentBlue)
@@ -736,7 +969,7 @@ fun ChildUsageScreen(stateStore: ChildOfflineStateStore) {
 }
 
 @Composable
-fun ChildHelpScreen(localIp: String?, onEnsureMonitor: () -> Unit) {
+fun ChildHelpScreen(localIp: String?, cloudLinked: Boolean, onEnsureMonitor: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -745,10 +978,10 @@ fun ChildHelpScreen(localIp: String?, onEnsureMonitor: () -> Unit) {
     ) {
         Card(colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Two-Phone Offline Testing Guide", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
-                Text("1. Connect both Parent & Child phones to the same Wi-Fi or mobile hotspot.", fontSize = 13.sp)
-                Text("2. On Parent phone (Devices tab), select this phone or enter LAN IP: ${localIp ?: "Unavailable"}:${OfflineCryptoHelper.PEER_SYNC_PORT}.", fontSize = 13.sp)
-                Text("3. If Wi-Fi discovery is blocked, tap 'Scan Policy QR' on Device Status and scan the Parent's Policy QR.", fontSize = 13.sp)
+                Text("v2.0 Hybrid Cloud + LAN Guide", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                Text("• Cloud Auto-Sync: ${if (cloudLinked) "ACTIVE (syncing every 25s over HTTPS)" else "Not linked (scan FGCLOUD2 QR from Web Console for cellular sync)"}", fontSize = 13.sp)
+                Text("• Offline LAN Endpoint: ${localIp ?: "Unavailable"}:${OfflineCryptoHelper.PEER_SYNC_PORT}", fontSize = 13.sp)
+                Text("• Anti-Tamper PIN: Unpair, Stop Monitor, and Pause VPN require the Parent's Guardian PIN.", fontSize = 13.sp)
                 Button(onClick = onEnsureMonitor) {
                     Text("Restart Protection Service")
                 }
@@ -770,20 +1003,11 @@ fun ChildPrivacyScreen() {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Lock, contentDescription = null, tint = FamilyGuardColors.AccentBlue)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Transparency & Zero TLS Decryption", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                    Text("DPDP Act 2023 & Zero TLS Decryption", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
                 }
-                Text(
-                    "• FamilyGuard inspects only domain lookups (UDP port 53 DNS) locally on your device.",
-                    fontSize = 13.sp
-                )
-                Text(
-                    "• It NEVER installs root certificates or decrypts HTTPS messages, banking pages, or personal chats.",
-                    fontSize = 13.sp
-                )
-                Text(
-                    "• All policies and pairing keys remain encrypted on-device in Android Keystore.",
-                    fontSize = 13.sp
-                )
+                Text("• FamilyGuard inspects only domain lookups (UDP port 53 DNS) locally on your device.", fontSize = 13.sp)
+                Text("• It NEVER installs root certificates or decrypts HTTPS messages, banking pages, or personal chats.", fontSize = 13.sp)
+                Text("• Only launchable app labels, screen time, battery level, and security audit alerts are synced to your parent.", fontSize = 13.sp)
             }
         }
     }

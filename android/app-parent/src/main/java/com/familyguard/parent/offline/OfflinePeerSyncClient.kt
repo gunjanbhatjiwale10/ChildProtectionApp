@@ -334,6 +334,46 @@ class OfflinePeerSyncClient(context: Context) {
         }
     }
 
+    suspend fun revokeChildDevice(
+        hostIp: String,
+        port: Int,
+        hmacSecretHex: String
+    ): PolicyPushResult = withContext(Dispatchers.IO) {
+        if (hostIp.isBlank()) {
+            return@withContext PolicyPushResult(false, message = "No Child IP configured.")
+        }
+        try {
+            val payloadStr = JSONObject().apply {
+                put("action", "REVOKE")
+                put("ts", System.currentTimeMillis())
+            }.toString()
+            val signature = OfflineCryptoHelper.signPayload(hmacSecretHex, payloadStr)
+            val url = URL("http://${hostIp.trim()}:$port/revoke")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = TIMEOUT_MS
+                readTimeout = TIMEOUT_MS
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("X-FG-Signature", signature)
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(payloadStr)
+                writer.flush()
+            }
+            val code = conn.responseCode
+            val body = readResponseBody(conn, code)
+            conn.disconnect()
+            if (code == 200) {
+                PolicyPushResult(true, message = "Child device remotely unpaired over LAN")
+            } else {
+                PolicyPushResult(false, message = "Remote unpair failed (HTTP $code): $body")
+            }
+        } catch (e: Exception) {
+            PolicyPushResult(false, message = "LAN unreachable (${e.message})")
+        }
+    }
+
     private fun readResponseBody(conn: HttpURLConnection, code: Int): String {
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
         if (stream == null) return ""
