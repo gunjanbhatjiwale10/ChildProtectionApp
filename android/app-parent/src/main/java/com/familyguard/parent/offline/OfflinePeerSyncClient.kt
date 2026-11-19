@@ -114,7 +114,7 @@ class OfflinePeerSyncClient(context: Context) {
                 NsdManager.PROTOCOL_DNS_SD,
                 listener
             )
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.w(TAG, "NSD discovery failed to start: ${e.message}")
             _isDiscovering.value = false
         }
@@ -123,7 +123,7 @@ class OfflinePeerSyncClient(context: Context) {
     fun stopDiscovery() {
         try {
             discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         } finally {
             discoveryListener = null
             _isDiscovering.value = false
@@ -160,7 +160,7 @@ class OfflinePeerSyncClient(context: Context) {
                     drainResolveQueue()
                 }
             })
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             resolving.set(false)
         }
     }

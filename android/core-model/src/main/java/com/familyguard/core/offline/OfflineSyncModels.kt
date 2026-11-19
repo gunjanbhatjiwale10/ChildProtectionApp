@@ -451,10 +451,21 @@ object OfflineCryptoHelper {
     fun getLocalLanIpAddress(): String? {
         return try {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
-            for (iface in interfaces) {
-                if (!iface.isUp || iface.isLoopback) continue
-                val addrs = iface.inetAddresses
-                for (addr in addrs) {
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement() ?: continue
+                val up = try {
+                    iface.isUp && !iface.isLoopback
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!up) continue
+                val addrs = try {
+                    iface.inetAddresses
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
                         val host = addr.hostAddress
                         if (!host.isNullOrBlank() && !host.startsWith("10.0.0.2")) {
@@ -464,7 +475,7 @@ object OfflineCryptoHelper {
                 }
             }
             null
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
@@ -487,7 +498,7 @@ object QrCodeGenerator {
             Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
                 setPixels(pixels, 0, width, 0, 0, width, height)
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }

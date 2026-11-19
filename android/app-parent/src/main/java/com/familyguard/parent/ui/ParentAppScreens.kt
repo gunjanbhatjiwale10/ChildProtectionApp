@@ -1,9 +1,11 @@
 package com.familyguard.parent.ui
 
 import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -45,6 +47,7 @@ import com.familyguard.parent.offline.ParentOfflineStateStore
 import com.familyguard.parent.ui.navigation.FamilyGuardParentBottomNav
 import com.familyguard.parent.ui.navigation.ParentDestination
 import com.familyguard.parent.ui.navigation.ParentTopBar
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -67,10 +70,24 @@ fun ParentAppRoot() {
     ) { }
 
     LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        stateStore.refreshLocalIpAsync()
+        try {
+            syncClient.startDiscovery()
+        } catch (_: Throwable) {
         }
-        syncClient.startDiscovery()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                delay(350L)
+                try {
+                    notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } catch (_: Throwable) {
+                }
+            }
+        }
     }
 
     DisposableEffect(Unit) {

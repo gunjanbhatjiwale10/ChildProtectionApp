@@ -2,8 +2,6 @@ package com.familyguard.child.offline
 
 import android.content.Context
 import android.content.SharedPreferences
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
 import com.familyguard.core.offline.OfflineAppUsageStat
 import com.familyguard.core.offline.OfflineCryptoHelper
 import com.familyguard.core.offline.OfflineDnsEvent
@@ -11,9 +9,11 @@ import com.familyguard.core.offline.OfflineExtraTimeGrant
 import com.familyguard.core.offline.OfflineExtraTimeRequest
 import com.familyguard.core.offline.OfflinePolicySnapshot
 import com.familyguard.core.offline.PairingInvitePayload
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -58,20 +58,7 @@ class ChildOfflineStateStore private constructor(context: Context) {
     val state: StateFlow<ChildRuntimeUiState> = _state.asStateFlow()
 
     private fun createSecurePrefs(context: Context): SharedPreferences {
-        return try {
-            val masterKey = MasterKey.Builder(context)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-            EncryptedSharedPreferences.create(
-                context,
-                "familyguard_child_secure_store",
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            )
-        } catch (_: Exception) {
-            context.getSharedPreferences("familyguard_child_fallback_store", Context.MODE_PRIVATE)
-        }
+        return context.getSharedPreferences("familyguard_child_store", Context.MODE_PRIVATE)
     }
 
     private fun loadInitialState(): ChildRuntimeUiState {
@@ -82,7 +69,7 @@ class ChildOfflineStateStore private constructor(context: Context) {
         val policy = policyJson?.let {
             try {
                 OfflinePolicySnapshot.fromJsonObject(JSONObject(it))
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 OfflinePolicySnapshot()
             }
         } ?: OfflinePolicySnapshot()
@@ -93,10 +80,21 @@ class ChildOfflineStateStore private constructor(context: Context) {
         return ChildRuntimeUiState(
             pairedIdentity = paired,
             policy = policy,
-            localIpAddress = OfflineCryptoHelper.getLocalLanIpAddress(),
+            localIpAddress = null,
             extraTimeRequests = requests,
             activeGrants = policy.extraTimeGrants
         )
+    }
+
+    suspend fun refreshLocalIpAsync() {
+        val lanIp = withContext(Dispatchers.IO) {
+            OfflineCryptoHelper.getLocalLanIpAddress()
+        } ?: return
+        synchronized(this) {
+            if (_state.value.localIpAddress != lanIp) {
+                _state.value = _state.value.copy(localIpAddress = lanIp)
+            }
+        }
     }
 
     @Synchronized
@@ -152,7 +150,7 @@ class ChildOfflineStateStore private constructor(context: Context) {
             .remove(KEY_REQUESTS_JSON)
             .apply()
         _state.value = ChildRuntimeUiState(
-            localIpAddress = OfflineCryptoHelper.getLocalLanIpAddress(),
+            localIpAddress = _state.value.localIpAddress,
             lastSyncMessage = "Device unpaired cleanly"
         )
     }

@@ -2,8 +2,6 @@ package com.familyguard.parent.offline
 
 import android.content.Context
 import android.content.SharedPreferences
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
 import com.familyguard.core.components.EnforcementStatus
 import com.familyguard.core.offline.OfflineAppRule
 import com.familyguard.core.offline.OfflineChildTelemetry
@@ -12,9 +10,11 @@ import com.familyguard.core.offline.OfflineExtraTimeGrant
 import com.familyguard.core.offline.OfflineExtraTimeRequest
 import com.familyguard.core.offline.OfflinePolicySnapshot
 import com.familyguard.core.offline.PairingInvitePayload
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.UUID
 
@@ -68,20 +68,7 @@ class ParentOfflineStateStore private constructor(context: Context) {
     }
 
     private fun createSecurePrefs(context: Context): SharedPreferences {
-        return try {
-            val masterKey = MasterKey.Builder(context)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-            EncryptedSharedPreferences.create(
-                context,
-                "familyguard_parent_secure_store",
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            )
-        } catch (_: Exception) {
-            context.getSharedPreferences("familyguard_parent_fallback_store", Context.MODE_PRIVATE)
-        }
+        return context.getSharedPreferences("familyguard_parent_store", Context.MODE_PRIVATE)
     }
 
     private fun loadInitialState(): ParentAppUiState {
@@ -100,13 +87,14 @@ class ParentOfflineStateStore private constructor(context: Context) {
             familyName = familyName,
             childId = childId,
             childName = childName,
-            pairingCode = code
+            pairingCode = code,
+            hostHint = null
         )
 
         val policy = prefs.getString(KEY_POLICY_JSON, null)?.let { raw ->
             try {
                 OfflinePolicySnapshot.fromJsonObject(JSONObject(raw))
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 OfflinePolicySnapshot(familyId = familyId, childId = childId)
             }
         } ?: OfflinePolicySnapshot(familyId = familyId, childId = childId).also {
@@ -116,7 +104,7 @@ class ParentOfflineStateStore private constructor(context: Context) {
         val telemetry = prefs.getString(KEY_TELEMETRY_JSON, null)?.let { raw ->
             try {
                 OfflineChildTelemetry.fromJsonObject(JSONObject(raw))
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 null
             }
         }
@@ -151,7 +139,8 @@ class ParentOfflineStateStore private constructor(context: Context) {
         familyName: String,
         childId: String,
         childName: String,
-        pairingCode: String
+        pairingCode: String,
+        hostHint: String? = _state.value.invite.parentHostHint
     ): PairingInvitePayload {
         // Deterministic PIN-derived secret ensures BOTH QR scanning and 6-digit manual entry
         // yield the exact same HMAC-SHA256 key on Parent & Child phones.
@@ -165,10 +154,22 @@ class ParentOfflineStateStore private constructor(context: Context) {
             childName = childName,
             pairingCode = pairingCode,
             hmacSecretHex = deterministicSecret,
-            parentHostHint = OfflineCryptoHelper.getLocalLanIpAddress(),
+            parentHostHint = hostHint,
             createdAtMillis = now,
             expiresAtMillis = now + 24 * 60 * 60 * 1000L
         )
+    }
+
+    suspend fun refreshLocalIpAsync() {
+        val lanIp = withContext(Dispatchers.IO) {
+            OfflineCryptoHelper.getLocalLanIpAddress()
+        } ?: return
+        synchronized(this) {
+            val cur = _state.value
+            if (cur.invite.parentHostHint != lanIp) {
+                _state.value = cur.copy(invite = cur.invite.copy(parentHostHint = lanIp))
+            }
+        }
     }
 
     @Synchronized

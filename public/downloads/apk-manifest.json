@@ -1,0 +1,41 @@
+{
+  "generatedAtIso": "2026-11-17T14:31:09Z",
+  "connectivityMode": "Offline Standalone (LAN Wi-Fi Peer Sync + Signed QR)",
+  "gradleVersion": "8.9",
+  "artifacts": [
+    {
+      "id": "parent",
+      "appName": "FamilyGuard Parent",
+      "applicationId": "com.familyguard.parent",
+      "versionName": "1.0.0-offline-mvp",
+      "versionCode": 1,
+      "buildType": "Debug (Sideload Ready)",
+      "fileName": "familyguard-parent-debug.apk",
+      "downloadPath": "/downloads/familyguard-parent-debug.apk",
+      "sizeBytes": 9251062,
+      "sha256": "20c1ec47ae2ea1836e49d14dfeefa9069d61bd0d8f3aad7cbe25b54bfe8fc721",
+      "builtAtIso": "2026-11-17T14:31:09Z",
+      "minSdk": 26,
+      "targetSdk": 35,
+      "targetPhone": "Phone A (Parent)",
+      "keyPermissions": ["INTERNET", "ACCESS_WIFI_STATE", "CHANGE_WIFI_MULTICAST_STATE", "POST_NOTIFICATIONS"]
+    },
+    {
+      "id": "child",
+      "appName": "FamilyGuard Child",
+      "applicationId": "com.familyguard.child",
+      "versionName": "1.0.0-offline-mvp",
+      "versionCode": 1,
+      "buildType": "Debug (Sideload Ready)",
+      "fileName": "familyguard-child-debug.apk",
+      "downloadPath": "/downloads/familyguard-child-debug.apk",
+      "sizeBytes": 11254161,
+      "sha256": "7519e8e60a6e035283a10aa09bede3e7a6e5d4909ba4b72aa53bf64ad0a38395",
+      "builtAtIso": "2026-11-17T14:31:09Z",
+      "minSdk": 26,
+      "targetSdk": 35,
+      "targetPhone": "Phone B (Child)",
+      "keyPermissions": ["PACKAGE_USAGE_STATS", "SYSTEM_ALERT_WINDOW", "BIND_VPN_SERVICE", "CAMERA", "POST_NOTIFICATIONS"]
+    }
+  ]
+}

@@ -73,30 +73,41 @@ fun ChildAppRoot() {
     ) { }
 
     fun ensureMonitorRunning() {
-        val svc = Intent(context, GuardianMonitorService::class.java).apply {
-            action = GuardianMonitorService.ACTION_START_MONITOR
+        try {
+            val svc = Intent(context, GuardianMonitorService::class.java).apply {
+                action = GuardianMonitorService.ACTION_START_MONITOR
+            }
+            ContextCompat.startForegroundService(context, svc)
+        } catch (t: Throwable) {
+            statusBanner = "Monitor service waiting for permission: ${t.message ?: "check notifications/battery"}"
         }
-        ContextCompat.startForegroundService(context, svc)
     }
 
     fun startOrToggleVpn(enable: Boolean) {
         if (!enable) {
-            val stopIntent = Intent(context, VpnFilterService::class.java).apply {
-                action = VpnFilterService.ACTION_STOP_FILTER
+            try {
+                val stopIntent = Intent(context, VpnFilterService::class.java).apply {
+                    action = VpnFilterService.ACTION_STOP_FILTER
+                }
+                context.startService(stopIntent)
+                statusBanner = "Local VPN Web Shield paused."
+            } catch (_: Throwable) {
             }
-            context.startService(stopIntent)
-            statusBanner = "Local VPN Web Shield paused."
             return
         }
-        val prep = VpnService.prepare(context)
-        if (prep != null) {
-            vpnLauncher.launch(prep)
-        } else {
-            val vpnIntent = Intent(context, VpnFilterService::class.java).apply {
-                action = VpnFilterService.ACTION_START_FILTER
+        try {
+            val prep = VpnService.prepare(context)
+            if (prep != null) {
+                vpnLauncher.launch(prep)
+            } else {
+                val vpnIntent = Intent(context, VpnFilterService::class.java).apply {
+                    action = VpnFilterService.ACTION_START_FILTER
+                }
+                ContextCompat.startForegroundService(context, vpnIntent)
+                statusBanner = "Local VPN Web Shield active."
             }
-            ContextCompat.startForegroundService(context, vpnIntent)
-            statusBanner = "Local VPN Web Shield active."
+        } catch (t: Throwable) {
+            statusBanner = "VPN permission required: ${t.message ?: "grant VPN access"}"
         }
     }
 
@@ -125,6 +136,10 @@ fun ChildAppRoot() {
             }
         }
         statusBanner = "Unrecognized or invalid signature on QR payload."
+    }
+
+    LaunchedEffect(Unit) {
+        stateStore.refreshLocalIpAsync()
     }
 
     // Automatically launch background monitoring service once paired
