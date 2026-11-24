@@ -10,6 +10,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDocs,
   onSnapshot,
   query,
   serverTimestamp,
@@ -27,6 +28,7 @@ import {
   Clock,
   Cloud,
   Copy,
+  Download,
   Gift,
   Globe,
   History,
@@ -54,15 +56,19 @@ import {
   FIREBASE_PROJECT_ID,
   OperationType,
   auth,
-  computePairingClaimHash,
+  computeV30PairingClaimHash,
+  createUserWithEmailAndPassword,
   db,
   generateHmacSecretHex,
+  generatePairingSecret256Hex,
   generateSixDigitCode,
   generateSyncCode,
   googleProvider,
   handleFirestoreError,
   hashGuardianPin,
   sanitizeFirestoreId,
+  sendEmailVerification,
+  signInWithEmailAndPassword,
   signPolicySnapshot,
 } from '../firebase';
 
@@ -101,6 +107,7 @@ interface FamilyDoc {
   guardianPinHash: string;
   syncCode: string;
   hmacSecretHex?: string;
+  policyPublicKeySpkiB64?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -169,12 +176,27 @@ interface PairingSessionDoc {
   childName: string;
   claimCodeHash: string;
   claimProof: string;
-  status: 'OPEN' | 'CLAIMED' | 'EXPIRED';
+  pairingProtocol?: 'FGCHILD30' | 'FGCHILD21';
+  status: 'PENDING' | 'OPEN' | 'CLAIMED' | 'EXPIRED';
   claimedByDeviceUid: string;
   claimedDeviceId: string;
   expiresAt?: Timestamp;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
+}
+
+interface SyncCursorDoc {
+  id: string;
+  familyId: string;
+  ownerUid: string;
+  deviceId: string;
+  role: 'PARENT' | 'CHILD';
+  lastReconciledPolicyVersion: number;
+  lastPolicyChecksum?: string;
+  lastAckedEventId?: string;
+  pendingOutboxCount: number;
+  transportMode: string;
+  lastSyncAt?: Timestamp;
 }
 
 interface ChildDeviceDoc {
@@ -385,6 +407,13 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   const [pairingSessions, setPairingSessions] = useState<PairingSessionDoc[]>([]);
   const [requests, setRequests] = useState<ExtraTimeRequestDoc[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogDoc[]>([]);
+  const [syncCursors, setSyncCursors] = useState<SyncCursorDoc[]>([]);
+
+  // Email/Password Auth State (matches Parent Mode in-app sign-in)
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [emailAuthMode, setEmailAuthMode] = useState<'signin' | 'signup'>('signin');
+  const [showDeleteFamilyConfirm, setShowDeleteFamilyConfirm] = useState(false);
 
   const [selectedChildId, setSelectedChildId] = useState<string | null>(null);
   const [activeSection, setActiveSection] = useState<ConsoleSection>('overview');
@@ -619,6 +648,26 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       (err) => handleFirestoreError(err, OperationType.LIST, auditPath)
     );
 
+    const cursorsPath = `families/${fid}/syncCursors`;
+    const unsubCursors = onSnapshot(
+      query(
+        collection(db, cursorsPath),
+        where('ownerUid', '==', user.uid),
+        where('familyId', '==', fid)
+      ),
+      (snap) => {
+        setSyncCursors(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<SyncCursorDoc, 'id'>),
+          }))
+        );
+      },
+      () => {
+        // Non-fatal if syncCursors collection is empty or newly deployed
+      }
+    );
+
     return () => {
       unsubChildren();
       unsubDevices();
@@ -626,6 +675,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       unsubPairing();
       unsubRequests();
       unsubAudit();
+      unsubCursors();
     };
   }, [authReady, user, family]);
 
@@ -750,8 +800,164 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     }
   };
 
+  const handleEmailPasswordAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!emailInput.trim() || passwordInput.length < 6) return;
+    setAuthError(null);
+    setBusyAction('email_auth');
+    try {
+      if (emailAuthMode === 'signup') {
+        const cred = await createUserWithEmailAndPassword(auth, emailInput.trim(), passwordInput);
+        await sendEmailVerification(cred.user);
+        showToast('Account created! Please verify your email address via the link sent to your inbox.');
+      } else {
+        await signInWithEmailAndPassword(auth, emailInput.trim(), passwordInput);
+      }
+      setPasswordInput('');
+    } catch (err: any) {
+      setAuthError(err?.message || 'Email authentication failed.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleResendVerificationEmail = async () => {
+    if (!auth.currentUser) return;
+    setBusyAction('resend_verify');
+    try {
+      await sendEmailVerification(auth.currentUser);
+      showToast(`Verification email sent to ${auth.currentUser.email}.`);
+    } catch (err: any) {
+      setAuthError(err?.message || 'Unable to send verification email.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRefreshVerifiedUser = async () => {
+    if (!auth.currentUser) return;
+    setBusyAction('refresh_verify');
+    try {
+      await auth.currentUser.reload();
+      await auth.currentUser.getIdToken(true);
+      setUser({ ...auth.currentUser } as User);
+      if (auth.currentUser.emailVerified) {
+        showToast('Email verified! Loading your family workspace.');
+      } else {
+        setAuthError('Email is still unverified. Click the link in your inbox, then retry.');
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleSignOut = async () => {
     await signOut(auth);
+  };
+
+  /**
+   * FG30-FR-030: Portable secret-scrubbed JSON export (zero tokens, PIN hashes, or secrets).
+   */
+  const handleExportPrivacyJson = () => {
+    if (!family) return;
+    const payload = {
+      exportSchema: 'familyguard-privacy-export-v3.0',
+      exportedAtIso: new Date().toISOString(),
+      copyright: 'Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.',
+      family: {
+        id: family.id,
+        familyName: family.familyName,
+        guardianDisplayName: family.guardianDisplayName,
+        dpdpConsentAccepted: family.dpdpConsentAccepted,
+        dpdpConsentVersion: family.dpdpConsentVersion,
+      },
+      children: children.map((c) => ({
+        id: c.id,
+        displayName: c.displayName,
+        ageBand: c.ageBand,
+        policyVersion: c.policyVersion,
+        dailyTotalLimitMinutes: c.dailyTotalLimitMinutes,
+        bedtimeEnabled: c.bedtimeEnabled,
+        vpnFilterEnabled: c.vpnFilterEnabled,
+        blockedDomains: c.blockedDomains,
+        allowedDomains: c.allowedDomains,
+      })),
+      devices: devices.map((d) => ({
+        id: d.id,
+        childId: d.childId,
+        deviceName: d.deviceName,
+        osVersion: d.osVersion,
+        agentVersion: d.agentVersion,
+        provisioningMode: d.provisioningMode,
+        status: d.status,
+        enforcedPolicyVersion: d.enforcedPolicyVersion ?? d.appliedPolicyVersion,
+      })),
+      syncCursors: syncCursors.map((s) => ({
+        deviceId: s.deviceId,
+        role: s.role,
+        lastReconciledPolicyVersion: s.lastReconciledPolicyVersion,
+        pendingOutboxCount: s.pendingOutboxCount,
+        transportMode: s.transportMode,
+      })),
+      auditLogs: auditLogs.slice(0, 100).map((a) => ({
+        action: a.action,
+        severity: a.severity,
+        target: a.target,
+        details: a.details,
+        createdAt: a.createdAt?.toDate().toISOString() ?? null,
+      })),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `familyguard-privacy-export-${family.id}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Downloaded secret-scrubbed privacy export JSON.');
+  };
+
+  /**
+   * FG30-FR-030: Verifiable Family Deletion across all Firestore subcollections + family root doc.
+   */
+  const handleDeleteEntireFamily = async () => {
+    if (!user || !family) return;
+    setBusyAction('delete_family');
+    const fid = family.id;
+    try {
+      const subcollections = [
+        'syncCursors',
+        'pairingSessions',
+        'telemetry',
+        'auditLogs',
+        'requests',
+        'policies',
+        'devices',
+        'deviceAuth',
+        'children',
+      ];
+      for (const sub of subcollections) {
+        const snap = await getDocs(
+          query(
+            collection(db, 'families', fid, sub),
+            where('ownerUid', '==', user.uid),
+            where('familyId', '==', fid)
+          )
+        );
+        if (!snap.empty) {
+          const batch = writeBatch(db);
+          snap.docs.forEach((d) => batch.delete(d.ref));
+          await batch.commit();
+        }
+      }
+      await deleteDoc(doc(db, 'families', fid));
+      setShowDeleteFamilyConfirm(false);
+      showToast('All Cloud Firestore family records permanently deleted.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `families/${fid}`);
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleCompleteOnboarding = async (e: React.FormEvent) => {
@@ -1503,8 +1709,8 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   };
 
   /**
-   * Generates a 15-minute single-use isolated Child Pairing Session (FGCHILD21:).
-   * Contains ZERO Guardian ID/refresh tokens.
+   * Rev 1.2: Generates a 15-minute single-use 256-bit isolated Child Pairing Session (FGCHILD30:).
+   * Contains ZERO Guardian ID/refresh tokens. Note: Parent Mode on Android also issues these directly!
    */
   const handleOpenChildPairModal = async () => {
     if (!user || !family || !selectedChild) return;
@@ -1518,8 +1724,9 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         });
       }
       const sessionId = sanitizeFirestoreId(`pair_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
-      const sixDigitCode = generateSixDigitCode();
-      const claimCodeHash = await computePairingClaimHash(sessionId, sixDigitCode);
+      const pairingSecret256Hex = generatePairingSecret256Hex();
+      const displaySixDigitCode = generateSixDigitCode();
+      const claimCodeHash = await computeV30PairingClaimHash(sessionId, pairingSecret256Hex);
       const expiresAtMs = Date.now() + 15 * 60_000;
 
       await setDoc(doc(db, 'families', family.id, 'pairingSessions', sessionId), {
@@ -1529,7 +1736,8 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         childName: selectedChild.displayName.slice(0, 60),
         claimCodeHash,
         claimProof: '',
-        status: 'OPEN',
+        pairingProtocol: 'FGCHILD30',
+        status: 'PENDING',
         claimedByDeviceUid: '',
         claimedDeviceId: '',
         expiresAt: Timestamp.fromMillis(expiresAtMs),
@@ -1547,18 +1755,22 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         cid: selectedChild.id,
         cn: selectedChild.displayName,
         sid: sessionId,
-        code: sixDigitCode,
+        code: displaySixDigitCode,
+        psec: pairingSecret256Hex,
         sec: secretHex,
         exp: expiresAtMs,
       };
+      if (family.policyPublicKeySpkiB64) {
+        qrObj.pub = family.policyPublicKeySpkiB64;
+      }
       if (family.guardianPinHash) {
         qrObj.pin = family.guardianPinHash;
       }
 
       setActiveChildPairSessionId(sessionId);
-      setActiveChildPairCode(sixDigitCode);
+      setActiveChildPairCode(displaySixDigitCode);
       setActiveChildPairExpiresAtMs(expiresAtMs);
-      setActiveChildPairPayload(`FGCHILD21:${JSON.stringify(qrObj)}`);
+      setActiveChildPairPayload(`FGCHILD30:${JSON.stringify(qrObj)}`);
       setShowChildPairModal(true);
 
       await appendAudit(
@@ -1567,7 +1779,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         'PAIRING_SESSION_ISSUED',
         'INFO',
         selectedChild.displayName,
-        `Issued 15-minute single-use isolated Child pairing session (${sessionId}).`
+        `Issued 15-minute single-use 256-bit FGCHILD30 Child pairing session (${sessionId}).`
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `families/${family.id}/pairingSessions`);
@@ -1682,31 +1894,31 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             </div>
             <div className="space-y-2">
               <h2 className="text-xl font-bold text-white tracking-tight">
-                FamilyGuard v2.1 Secure Hybrid Cloud Console
+                FamilyGuard™ v3.0 P0 — Zero-Cost Starter Tier Cloud Console
               </h2>
               <p className="text-sm text-slate-300 leading-relaxed">
-                Sign in with your Google Guardian account to manage multiple children, publish cryptographically signed policies with one-click rollback, issue 15-minute isolated Child pairing sessions, and sync live with v2.1 Android Parent and Child phones over Cloud HTTPS or AES-256-GCM LAN.
+                Sign in with Google or Email/Password (shared directly with Parent Mode in the unified Android APK) to manage multiple children, issue 256-bit single-use <span className="font-mono text-indigo-300">FGCHILD30</span> Child pairing QRs, inspect P0-2 two-way sync cursors, and exercise FG30-FR-030 privacy export &amp; deletion.
               </p>
             </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4 border-t border-slate-800 pt-5 text-xs">
             <div className="space-y-1">
-              <div className="font-semibold text-white">Zero-Trust Family Isolation</div>
+              <div className="font-semibold text-white">Unified Single APK (Rev 1.1)</div>
               <p className="text-slate-400">
-                Every family workspace is scoped strictly to your verified Guardian UID in Cloud Firestore.
+                Install one signed APK on both phones; Parent Mode signs in directly and issues 256-bit pairing QRs without requiring this Web Console.
               </p>
             </div>
             <div className="space-y-1">
-              <div className="font-semibold text-white">Hybrid Cloud + LAN Sync</div>
+              <div className="font-semibold text-white">Auto-Reconnect &amp; Resync (P0-2)</div>
               <p className="text-slate-400">
-                Manage devices over cellular anywhere, with automatic Wi-Fi LAN &amp; QR fallback offline.
+                ConnectivityManager callbacks, durable outbox, and two-way reconciliation converge automatically after offline periods.
               </p>
             </div>
             <div className="space-y-1">
-              <div className="font-semibold text-white">DPDP Act 2023 Ready</div>
+              <div className="font-semibold text-white">ECDSA P-256 &amp; DPDP Ready</div>
               <p className="text-slate-400">
-                Age-band profiles, explicit parental consent records, and append-only tamper audit logs.
+                Hardware-backed ECDSA policy signing, PBKDF2 PIN lockout, and secret-scrubbed privacy export &amp; verifiable deletion.
               </p>
             </div>
           </div>
@@ -1717,18 +1929,102 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-3 pt-2">
-            <button
-              type="button"
-              onClick={handleGoogleSignIn}
-              disabled={busyAction === 'signin'}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <LogIn className="w-4 h-4" />
-              <span>{busyAction === 'signin' ? 'Signing in...' : 'Sign in with Google'}</span>
-            </button>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2 border-t border-slate-800">
+            <div className="space-y-3">
+              <div className="text-xs font-semibold text-slate-300">Option 1: Google Guardian Sign-In</div>
+              <button
+                type="button"
+                onClick={handleGoogleSignIn}
+                disabled={busyAction === 'signin'}
+                className="w-full inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <LogIn className="w-4 h-4" />
+                <span>{busyAction === 'signin' ? 'Signing in...' : 'Sign in with Google'}</span>
+              </button>
+            </div>
+
+            <form onSubmit={handleEmailPasswordAuth} className="space-y-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-300">Option 2: Email / Password (Matches Android Parent Mode)</span>
+                <button
+                  type="button"
+                  onClick={() => setEmailAuthMode((m) => (m === 'signin' ? 'signup' : 'signin'))}
+                  className="text-indigo-400 hover:text-indigo-300 cursor-pointer"
+                >
+                  {emailAuthMode === 'signin' ? 'Create Account' : 'Have an account? Sign In'}
+                </button>
+              </div>
+              <input
+                type="email"
+                required
+                placeholder="guardian@example.com"
+                value={emailInput}
+                onChange={(e) => setEmailInput(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white"
+              />
+              <input
+                type="password"
+                required
+                minLength={6}
+                placeholder="Password (min 6 chars)"
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white"
+              />
+              <button
+                type="submit"
+                disabled={busyAction === 'email_auth'}
+                className="w-full px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+              >
+                {emailAuthMode === 'signin' ? 'Sign In with Email' : 'Create Guardian Account'}
+              </button>
+            </form>
           </div>
         </section>
+      </div>
+    );
+  }
+
+  // Email Verification Gate (required by hardened Firestore Guardian rules)
+  if (!user.emailVerified) {
+    return (
+      <div className="max-w-xl mx-auto rounded-xl bg-slate-900 border border-amber-500/30 p-6 space-y-4">
+        <h2 className="text-base font-bold text-amber-300">
+          Verify Your Guardian Email ({user.email})
+        </h2>
+        <p className="text-xs text-slate-300 leading-relaxed">
+          Firestore security rules require a verified Guardian email before reading or writing family records. Click the verification link sent to your inbox, then click <strong>I Verified — Continue</strong>.
+        </p>
+        {authError && (
+          <div className="rounded-lg bg-red-500/10 border border-red-500/30 px-3 py-2 text-xs text-red-300">
+            {authError}
+          </div>
+        )}
+        <div className="flex flex-wrap gap-3">
+          <button
+            type="button"
+            onClick={handleRefreshVerifiedUser}
+            disabled={busyAction === 'refresh_verify'}
+            className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+          >
+            I Verified — Continue
+          </button>
+          <button
+            type="button"
+            onClick={handleResendVerificationEmail}
+            disabled={busyAction === 'resend_verify'}
+            className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+          >
+            Resend Verification Email
+          </button>
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 text-xs font-semibold cursor-pointer"
+          >
+            Sign Out
+          </button>
+        </div>
       </div>
     );
   }
@@ -2997,6 +3293,95 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             </div>
           </form>
 
+          {/* P0-2 Live Sync Cursors & FG30-FR-030 Privacy Export / Verifiable Family Deletion */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-white">
+                P0-2 Two-Way Sync Cursors ({syncCursors.length})
+              </h3>
+              <p className="text-xs text-slate-400">
+                Real-time reconciliation cursors reported by Parent Mode and Child Mode devices after reconnection.
+              </p>
+              {syncCursors.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No device sync cursors recorded yet. Cursors appear automatically when v3.0 Android devices sync.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {syncCursors.map((c) => (
+                    <div
+                      key={c.id}
+                      className="rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-xs flex items-center justify-between gap-2"
+                    >
+                      <div>
+                        <div className="font-mono font-semibold text-white">
+                          {c.role} · {c.deviceId}
+                        </div>
+                        <div className="text-slate-400">
+                          Reconciled v{c.lastReconciledPolicyVersion} · Outbox: {c.pendingOutboxCount} · {c.transportMode}
+                        </div>
+                      </div>
+                      <span className="font-mono text-[11px] text-slate-400">
+                        {formatTimestamp(c.lastSyncAt)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-3">
+              <h3 className="text-sm font-bold text-white">
+                DPDP / GDPR Privacy Controls (FG30-FR-030)
+              </h3>
+              <p className="text-xs text-slate-400">
+                Export all family settings, children, devices, and audit logs as secret-scrubbed portable JSON (zero tokens or PIN hashes), or permanently delete all Cloud Firestore records.
+              </p>
+              <div className="flex flex-wrap gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={handleExportPrivacyJson}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export Privacy JSON</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowDeleteFamilyConfirm(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-300 text-xs font-semibold cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete Entire Family</span>
+                </button>
+              </div>
+              {showDeleteFamilyConfirm && (
+                <div className="rounded-lg bg-red-950/40 border border-red-500/40 p-3 space-y-2 text-xs">
+                  <p className="text-red-200 font-semibold">
+                    Confirm permanent erasure of all family documents, children, policies, devices, telemetry, and audit logs in Cloud Firestore?
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteEntireFamily()}
+                      disabled={busyAction === 'delete_family'}
+                      className="px-3 py-1.5 rounded bg-red-600 hover:bg-red-500 text-white font-semibold cursor-pointer"
+                    >
+                      {busyAction === 'delete_family' ? 'Deleting...' : 'Yes, Delete Permanently'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowDeleteFamilyConfirm(false)}
+                      className="px-3 py-1.5 rounded bg-slate-800 text-slate-300 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+            </section>
+          </div>
+
           {/* Audit Trail Table */}
           <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -3213,13 +3598,13 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                 <div className="rounded-lg bg-slate-950 border border-slate-800 p-3.5 space-y-2 text-xs text-slate-300">
                   <div className="flex items-center gap-2 text-emerald-300 font-semibold">
                     <Shield className="w-3.5 h-3.5 shrink-0" />
-                    <span>Isolated Child Device Identity (v2.1)</span>
+                    <span>Rev 1.2 — 256-Bit Single-Use Child Pairing (FGCHILD30)</span>
                   </div>
                   <p className="text-slate-400 leading-relaxed">
-                    1. Scan this QR (or paste the <span className="font-mono text-slate-200">FGCHILD21:</span> payload) in <strong>FamilyGuard Child v2.1</strong>. The child phone signs in anonymously with its own isolated Firebase UID and atomically claims this single-use session.
+                    1. Scan this QR (or paste the <span className="font-mono text-slate-200">FGCHILD30:</span> payload) in <strong>FamilyGuard™ v3.0 (Child Mode)</strong>. You can also generate this exact 256-bit QR directly inside Parent Mode on Android without using the Web Console.
                   </p>
                   <p className="text-slate-400 leading-relaxed">
-                    2. Ensure <strong>Anonymous Sign-In</strong> is enabled in Firebase Console (Authentication &rarr; Sign-in method) for project <span className="font-mono text-slate-200">{FIREBASE_PROJECT_ID}</span>.
+                    2. Ensure <strong>Anonymous Sign-In</strong> and <strong>Email/Password</strong> are enabled in Firebase Console (Authentication &rarr; Sign-in method) for project <span className="font-mono text-slate-200">{FIREBASE_PROJECT_ID}</span>.
                   </p>
                 </div>
 
@@ -3230,7 +3615,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                     className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
                   >
                     {copiedPair ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedPair ? 'FGCHILD21 Token Copied' : 'Copy FGCHILD21 Token'}</span>
+                    <span>{copiedPair ? 'FGCHILD30 Token Copied' : 'Copy FGCHILD30 Token'}</span>
                   </button>
                   <button
                     type="button"

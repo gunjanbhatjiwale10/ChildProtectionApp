@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FamilyGuard</string>
+    <string name="device_admin_description">Optional Device Owner / Device Admin protection for FamilyGuard Child Mode.</string>
+</resources>

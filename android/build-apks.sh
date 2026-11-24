@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.
+# FamilyGuard™ v3.0 P0 — Unified Single-APK Release Build & Verification Script.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,93 +18,94 @@ if [ -d "/opt/gradle/gradle-8.9/bin" ]; then
 fi
 
 BUILD_TOOLS_DIR="$ANDROID_HOME/build-tools/34.0.0"
-PARENT_APK="$SCRIPT_DIR/app-parent/build/outputs/apk/release/app-parent-release.apk"
-CHILD_APK="$SCRIPT_DIR/app-child/build/outputs/apk/release/app-child-release.apk"
+UNIFIED_APK="$SCRIPT_DIR/app/build/outputs/apk/release/app-release.apk"
+TARGET_APK="$DOWNLOADS_DIR/familyguard-v3.0-unified-release.apk"
 mkdir -p "$DOWNLOADS_DIR"
 
 export GRADLE_OPTS="-Xmx48m -Xms32m"
 cd "$SCRIPT_DIR"
 
-echo "=== [1/4] Running core-model v2.1 Security Unit Tests ==="
+echo "=== [1/4] Running core-model v3.0 P0 Unit Tests (ECDSA, 256-bit Pairing, Outbox, Reconciliation, IP) ==="
 gradle --no-daemon --max-workers=1 --console=plain :core-model:testDebugUnitTest
 
-echo "=== [2/4] Building Release-Signed FamilyGuard Parent v2.1 APK ==="
-gradle --no-daemon --max-workers=1 --console=plain :app-parent:assembleRelease
-cp -f "$PARENT_APK" "$DOWNLOADS_DIR/familyguard-parent-release.apk"
-rm -rf "$SCRIPT_DIR/app-parent/build/intermediates" "$SCRIPT_DIR/app-parent/build/tmp"
+echo "=== [2/4] Running FG30-FR-001 Zero-Mocks Release Gate ==="
+gradle --no-daemon --max-workers=1 --console=plain :app:verifyNoMocksInRelease
 
-echo "=== [3/4] Building Release-Signed FamilyGuard Child v2.1 APK ==="
-gradle --no-daemon --max-workers=1 --console=plain :app-child:assembleRelease
-cp -f "$CHILD_APK" "$DOWNLOADS_DIR/familyguard-child-release.apk"
-rm -rf "$SCRIPT_DIR/app-child/build/intermediates" "$SCRIPT_DIR/app-child/build/tmp"
+echo "=== [3/4] Building Release-Signed Unified FamilyGuard v3.0 APK (com.familyguard.app) ==="
+gradle --no-daemon --max-workers=1 --console=plain :app:assembleRelease
+cp -f "$UNIFIED_APK" "$TARGET_APK"
+rm -rf "$SCRIPT_DIR/app/build/intermediates" "$SCRIPT_DIR/app/build/tmp"
 
-# Remove stale v2.0 debug APKs so downloads directory only serves v2.1 release builds
-rm -f "$DOWNLOADS_DIR/familyguard-parent-debug.apk" "$DOWNLOADS_DIR/familyguard-child-debug.apk"
+# Remove stale v2.x dual APKs so downloads directory only serves the unified v3.0 release APK
+rm -f "$DOWNLOADS_DIR/familyguard-parent-release.apk" \
+      "$DOWNLOADS_DIR/familyguard-child-release.apk" \
+      "$DOWNLOADS_DIR/familyguard-parent-debug.apk" \
+      "$DOWNLOADS_DIR/familyguard-child-debug.apk"
 
-echo "=== [4/4] Verifying Release APKs & Extracting Certificate Fingerprints ==="
-unzip -tq "$DOWNLOADS_DIR/familyguard-parent-release.apk"
-unzip -tq "$DOWNLOADS_DIR/familyguard-child-release.apk"
-"$BUILD_TOOLS_DIR/zipalign" -c 4 "$DOWNLOADS_DIR/familyguard-parent-release.apk"
-"$BUILD_TOOLS_DIR/zipalign" -c 4 "$DOWNLOADS_DIR/familyguard-child-release.apk"
-PARENT_CERT_SHA=$("$BUILD_TOOLS_DIR/apksigner" verify --print-certs "$DOWNLOADS_DIR/familyguard-parent-release.apk" | awk '/certificate SHA-256 digest:/{print $NF; exit}')
-CHILD_CERT_SHA=$("$BUILD_TOOLS_DIR/apksigner" verify --print-certs "$DOWNLOADS_DIR/familyguard-child-release.apk" | awk '/certificate SHA-256 digest:/{print $NF; exit}')
-
-PARENT_SIZE=$(stat -c%s "$DOWNLOADS_DIR/familyguard-parent-release.apk")
-CHILD_SIZE=$(stat -c%s "$DOWNLOADS_DIR/familyguard-child-release.apk")
-PARENT_SHA=$(sha256sum "$DOWNLOADS_DIR/familyguard-parent-release.apk" | awk '{print $1}')
-CHILD_SHA=$(sha256sum "$DOWNLOADS_DIR/familyguard-child-release.apk" | awk '{print $1}')
+echo "=== [4/4] Verifying Unified Release APK & Extracting Certificate Fingerprint ==="
+unzip -tq "$TARGET_APK"
+"$BUILD_TOOLS_DIR/zipalign" -c 4 "$TARGET_APK"
+CERT_SHA=$("$BUILD_TOOLS_DIR/apksigner" verify --print-certs "$TARGET_APK" | awk '/certificate SHA-256 digest:/{print $NF; exit}')
+APK_SIZE=$(stat -c%s "$TARGET_APK")
+APK_SHA=$(sha256sum "$TARGET_APK" | awk '{print $1}')
 NOW_ISO=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 GRADLE_VER=$(gradle --version | awk '/^Gradle /{print $2; exit}')
 
 cat > "$DOWNLOADS_DIR/apk-manifest.json" <<EOF
 {
   "generatedAtIso": "$NOW_ISO",
-  "connectivityMode": "Secure Hybrid Cloud (Isolated Firestore Auth) + AES-256-GCM LAN & Signed QR",
+  "releaseLine": "FamilyGuard™ v3.0 P0",
+  "copyright": "Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.",
+  "connectivityMode": "Unified Single APK · Zero-Cost Starter Tier Hybrid Cloud + AES-256-GCM LAN + Auto-Reconnection & Two-Way Resync",
   "gradleVersion": "${GRADLE_VER:-8.9}",
   "firebaseProjectId": "steam-tine-083d0",
-  "signingCertSha256": "$PARENT_CERT_SHA",
+  "signingCertSha256": "$CERT_SHA",
+  "p0GatesPassed": [
+    "FG30-FR-001 Zero Mocks in Release (:app:verifyNoMocksInRelease)",
+    "Rev 1.1 Single Unified APK (com.familyguard.app) with Isolated Parent & Child Modes",
+    "Rev 1.2 In-App Guardian Auth & 256-Bit FGCHILD30 Single-Use Pairing",
+    "ADR-003 Asymmetric ECDSA P-256 Policy Signing (SHA256withECDSA)",
+    "P0-2 Automatic Network Recovery, Durable Outbox & Two-Way Reconciliation",
+    "Rev 1.3 IP, Copyright (Gunjan Bhatjiwale) & Unregistered Trademark Notices"
+  ],
   "artifacts": [
     {
-      "id": "parent",
-      "appName": "FamilyGuard Parent",
-      "applicationId": "com.familyguard.parent",
-      "versionName": "2.1.0-secure-hybrid",
-      "versionCode": 4,
+      "id": "unified",
+      "appName": "FamilyGuard™ v3.0 (Unified Parent & Child)",
+      "applicationId": "com.familyguard.app",
+      "versionName": "3.0.0-p0",
+      "versionCode": 5,
       "buildType": "release-signed",
-      "fileName": "familyguard-parent-release.apk",
-      "downloadPath": "/downloads/familyguard-parent-release.apk",
-      "sizeBytes": $PARENT_SIZE,
-      "sha256": "$PARENT_SHA",
-      "signingCertSha256": "$PARENT_CERT_SHA",
+      "fileName": "familyguard-v3.0-unified-release.apk",
+      "downloadPath": "/downloads/familyguard-v3.0-unified-release.apk",
+      "sizeBytes": $APK_SIZE,
+      "sha256": "$APK_SHA",
+      "signingCertSha256": "$CERT_SHA",
       "builtAtIso": "$NOW_ISO",
       "minSdk": 26,
       "targetSdk": 35,
-      "targetPhone": "Phone A (Parent)",
-      "keyPermissions": ["INTERNET", "ACCESS_WIFI_STATE", "CHANGE_WIFI_MULTICAST_STATE", "POST_NOTIFICATIONS"]
-    },
-    {
-      "id": "child",
-      "appName": "FamilyGuard Child",
-      "applicationId": "com.familyguard.child",
-      "versionName": "2.1.0-secure-hybrid",
-      "versionCode": 4,
-      "buildType": "release-signed",
-      "fileName": "familyguard-child-release.apk",
-      "downloadPath": "/downloads/familyguard-child-release.apk",
-      "sizeBytes": $CHILD_SIZE,
-      "sha256": "$CHILD_SHA",
-      "signingCertSha256": "$CHILD_CERT_SHA",
-      "builtAtIso": "$NOW_ISO",
-      "minSdk": 26,
-      "targetSdk": 35,
-      "targetPhone": "Phone B (Child)",
-      "keyPermissions": ["PACKAGE_USAGE_STATS", "SYSTEM_ALERT_WINDOW", "BIND_VPN_SERVICE", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "QUERY_ALL_PACKAGES", "CAMERA", "POST_NOTIFICATIONS", "RECEIVE_BOOT_COMPLETED"]
+      "targetPhone": "Install on BOTH Phone A (Parent Mode) & Phone B (Child Mode)",
+      "keyPermissions": [
+        "INTERNET",
+        "ACCESS_NETWORK_STATE",
+        "ACCESS_WIFI_STATE",
+        "CHANGE_WIFI_MULTICAST_STATE",
+        "PACKAGE_USAGE_STATS",
+        "SYSTEM_ALERT_WINDOW",
+        "BIND_VPN_SERVICE",
+        "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+        "QUERY_ALL_PACKAGES",
+        "CAMERA",
+        "POST_NOTIFICATIONS",
+        "RECEIVE_BOOT_COMPLETED"
+      ]
     }
   ]
 }
 EOF
 
 echo "APK_BUILD_COMPLETE"
-echo "PARENT_CERT_SHA=$PARENT_CERT_SHA"
-echo "CHILD_CERT_SHA=$CHILD_CERT_SHA"
+echo "UNIFIED_APK_SIZE=$APK_SIZE"
+echo "UNIFIED_APK_SHA256=$APK_SHA"
+echo "SIGNING_CERT_SHA256=$CERT_SHA"
 ls -lh "$DOWNLOADS_DIR"

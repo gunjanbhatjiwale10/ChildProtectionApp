@@ -1,3 +1,7 @@
+/*
+ * Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.
+ * FamilyGuard™ v3.0 — Core Offline, Pairing & Policy Models.
+ */
 package com.familyguard.core.offline
 
 import android.graphics.Bitmap
@@ -97,8 +101,8 @@ data class CloudSyncSession(
 }
 
 /**
- * v2.1 Parent-Only Renewable Cloud Session (QR prefix: FGPARENT2:).
- * Carries Guardian's renewable Firebase Auth refreshToken + Web API key.
+ * v3.0 Parent-Only Renewable Cloud Session (in-app Guardian Auth or QR prefix: FGPARENT2:).
+ * Carries Guardian's renewable Firebase Auth refreshToken + Web API key + ECDSA P-256 public key.
  * NEVER shared with or persisted on Child devices.
  */
 data class ParentCloudSession(
@@ -115,7 +119,10 @@ data class ParentCloudSession(
     val guardianPinHash: String = "",
     val refreshToken: String,
     val idToken: String,
-    val idTokenExpiresAtMs: Long = System.currentTimeMillis() + 3_300_000L
+    val idTokenExpiresAtMs: Long = System.currentTimeMillis() + 3_300_000L,
+    val policyPublicKeySpkiB64: String = "",
+    val email: String = "",
+    val emailVerified: Boolean = true
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("pid", projectId)
@@ -132,6 +139,9 @@ data class ParentCloudSession(
         put("rtok", refreshToken)
         put("tok", idToken)
         put("exp", idTokenExpiresAtMs)
+        if (policyPublicKeySpkiB64.isNotBlank()) put("pub", policyPublicKeySpkiB64)
+        if (email.isNotBlank()) put("email", email)
+        put("emailVerified", emailVerified)
     }
 
     fun toLegacyCloudSession(): CloudSyncSession = CloudSyncSession(
@@ -184,7 +194,10 @@ data class ParentCloudSession(
                     guardianPinHash = obj.optString("pinHash", ""),
                     refreshToken = rtok,
                     idToken = tok,
-                    idTokenExpiresAtMs = obj.optLong("exp", System.currentTimeMillis() + 3_300_000L)
+                    idTokenExpiresAtMs = obj.optLong("exp", System.currentTimeMillis() + 3_300_000L),
+                    policyPublicKeySpkiB64 = obj.optString("pub", ""),
+                    email = obj.optString("email", ""),
+                    emailVerified = obj.optBoolean("emailVerified", true)
                 )
             } catch (_: Throwable) {
                 null
@@ -194,9 +207,9 @@ data class ParentCloudSession(
 }
 
 /**
- * v2.1 Single-Use 15-Minute Child Pairing Payload (QR prefix: FGCHILD21:).
- * Contains ZERO Guardian ID/refresh tokens. Child claims this session via its own
- * isolated Firebase Auth Anonymous identity and cryptographic claimProof.
+ * v3.0 Single-Use 15-Minute Child Pairing Payload (QR prefix: FGCHILD30: or legacy FGCHILD21:).
+ * Rev 1.2: Uses a 256-bit CSPRNG pairingSecretHex (64 hex chars) generated directly by Parent Mode,
+ * carries the Guardian's ECDSA P-256 public key (SPKI Base64), and contains ZERO Guardian tokens.
  */
 data class ChildPairingPayload(
     val projectId: String,
@@ -211,9 +224,21 @@ data class ChildPairingPayload(
     val sixDigitCode: String,
     val hmacSecretHex: String,
     val guardianPinHash: String = "",
-    val expiresAtMillis: Long = System.currentTimeMillis() + 900_000L
+    val expiresAtMillis: Long = System.currentTimeMillis() + 900_000L,
+    val pairingSecretHex: String = "",
+    val policyPublicKeySpkiB64: String = "",
+    val protocol: String = PROTOCOL_V30
 ) {
+    fun isV30(): Boolean = protocol == PROTOCOL_V30 && pairingSecretHex.length >= 64
+
+    fun computeClaimProof(): String = if (isV30()) {
+        OfflineCryptoHelper.computeV30PairingClaimHash(sessionId, pairingSecretHex)
+    } else {
+        OfflineCryptoHelper.computePairingClaimHash(sessionId, sixDigitCode)
+    }
+
     fun toQrString(): String {
+        val useV30 = isV30()
         val obj = JSONObject().apply {
             put("pid", projectId)
             put("db", databaseId)
@@ -224,20 +249,32 @@ data class ChildPairingPayload(
             put("cid", childId)
             put("cn", childName)
             put("sid", sessionId)
-            put("code", sixDigitCode)
+            if (useV30) {
+                put("psec", pairingSecretHex)
+                if (sixDigitCode.isNotBlank()) put("code", sixDigitCode)
+                if (policyPublicKeySpkiB64.isNotBlank()) put("pub", policyPublicKeySpkiB64)
+            } else {
+                put("code", sixDigitCode)
+            }
             put("sec", hmacSecretHex)
             if (guardianPinHash.isNotBlank()) put("pin", guardianPinHash)
             put("exp", expiresAtMillis)
         }
-        return "FGCHILD21:$obj"
+        return if (useV30) "FGCHILD30:$obj" else "FGCHILD21:$obj"
     }
 
     companion object {
+        const val PROTOCOL_V30 = "FGCHILD30"
+        const val PROTOCOL_V21 = "FGCHILD21"
+
         fun fromQrString(raw: String): ChildPairingPayload? {
             return try {
                 val trimmed = raw.trim()
-                if (!trimmed.startsWith("FGCHILD21:")) return null
-                val obj = JSONObject(trimmed.removePrefix("FGCHILD21:"))
+                val isV30 = trimmed.startsWith("FGCHILD30:")
+                val isV21 = trimmed.startsWith("FGCHILD21:")
+                if (!isV30 && !isV21) return null
+                val prefix = if (isV30) "FGCHILD30:" else "FGCHILD21:"
+                val obj = JSONObject(trimmed.removePrefix(prefix))
                 val pid = obj.getString("pid")
                 val db = obj.getString("db")
                 val key = obj.getString("key")
@@ -245,12 +282,15 @@ data class ChildPairingPayload(
                 val oid = obj.getString("oid")
                 val cid = obj.getString("cid")
                 val sid = obj.getString("sid")
-                val code = obj.getString("code")
+                val psec = obj.optString("psec", "")
+                val code = obj.optString("code", "")
                 if (pid.isBlank() || db.isBlank() || key.isBlank() || fid.isBlank() ||
-                    oid.isBlank() || cid.isBlank() || sid.isBlank() || code.isBlank()
+                    oid.isBlank() || cid.isBlank() || sid.isBlank()
                 ) {
                     return null
                 }
+                if (isV30 && psec.length < 64) return null
+                if (!isV30 && code.isBlank()) return null
                 ChildPairingPayload(
                     projectId = pid,
                     databaseId = db,
@@ -261,10 +301,13 @@ data class ChildPairingPayload(
                     childId = cid,
                     childName = obj.optString("cn", "Child"),
                     sessionId = sid,
-                    sixDigitCode = code,
+                    sixDigitCode = code.ifBlank { psec.take(8).uppercase() },
                     hmacSecretHex = obj.optString("sec", ""),
                     guardianPinHash = obj.optString("pin", ""),
-                    expiresAtMillis = obj.optLong("exp", System.currentTimeMillis() + 900_000L)
+                    expiresAtMillis = obj.optLong("exp", System.currentTimeMillis() + 900_000L),
+                    pairingSecretHex = psec,
+                    policyPublicKeySpkiB64 = obj.optString("pub", ""),
+                    protocol = if (isV30) PROTOCOL_V30 else PROTOCOL_V21
                 )
             } catch (_: Throwable) {
                 null
@@ -276,7 +319,7 @@ data class ChildPairingPayload(
 /**
  * Isolated Child Device Cloud Session persisted inside AndroidKeyStore on the Child phone
  * after completing atomic pairing session claim. Holds ONLY the Child device's own Firebase
- * Auth UID + renewable refresh token (never Guardian credentials).
+ * Auth UID + renewable refresh token + Guardian ECDSA public key (never Guardian credentials).
  */
 data class ChildDeviceCloudSession(
     val projectId: String,
@@ -293,7 +336,8 @@ data class ChildDeviceCloudSession(
     val deviceIdToken: String,
     val idTokenExpiresAtMs: Long,
     val hmacSecretHex: String,
-    val guardianPinHash: String = ""
+    val guardianPinHash: String = "",
+    val policyPublicKeySpkiB64: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("pid", projectId)
@@ -311,6 +355,7 @@ data class ChildDeviceCloudSession(
         put("exp", idTokenExpiresAtMs)
         put("sec", hmacSecretHex)
         put("pin", guardianPinHash)
+        if (policyPublicKeySpkiB64.isNotBlank()) put("pub", policyPublicKeySpkiB64)
     }
 
     companion object {
@@ -342,7 +387,8 @@ data class ChildDeviceCloudSession(
                     deviceIdToken = tok,
                     idTokenExpiresAtMs = obj.optLong("exp", System.currentTimeMillis() + 3_300_000L),
                     hmacSecretHex = obj.optString("sec", ""),
-                    guardianPinHash = obj.optString("pin", "")
+                    guardianPinHash = obj.optString("pin", ""),
+                    policyPublicKeySpkiB64 = obj.optString("pub", "")
                 )
             } catch (_: Throwable) {
                 null
@@ -468,7 +514,7 @@ data class CloudDeviceStatus(
 )
 
 data class PairingInvitePayload(
-    val version: Int = 2,
+    val version: Int = 3,
     val familyId: String,
     val familyName: String,
     val childId: String,
@@ -478,7 +524,8 @@ data class PairingInvitePayload(
     val parentHostHint: String?,
     val guardianPinHash: String = "",
     val createdAtMillis: Long,
-    val expiresAtMillis: Long
+    val expiresAtMillis: Long,
+    val policyPublicKeySpkiB64: String = ""
 ) {
     fun toQrString(): String {
         val json = JSONObject().apply {
@@ -491,6 +538,7 @@ data class PairingInvitePayload(
             put("sec", hmacSecretHex)
             if (!parentHostHint.isNullOrBlank()) put("host", parentHostHint)
             if (guardianPinHash.isNotBlank()) put("pinHash", guardianPinHash)
+            if (policyPublicKeySpkiB64.isNotBlank()) put("pub", policyPublicKeySpkiB64)
             put("iat", createdAtMillis)
             put("exp", expiresAtMillis)
         }
@@ -515,7 +563,8 @@ data class PairingInvitePayload(
                     parentHostHint = obj.optString("host").takeIf { it.isNotBlank() },
                     guardianPinHash = obj.optString("pinHash", ""),
                     createdAtMillis = obj.optLong("iat", System.currentTimeMillis()),
-                    expiresAtMillis = obj.optLong("exp", System.currentTimeMillis() + 900_000L)
+                    expiresAtMillis = obj.optLong("exp", System.currentTimeMillis() + 900_000L),
+                    policyPublicKeySpkiB64 = obj.optString("pub", "")
                 )
             } catch (_: Exception) {
                 null
@@ -666,11 +715,12 @@ data class OfflinePolicySnapshot(
     val issuedAtMillis: Long = System.currentTimeMillis(),
     val policyChecksum: String = "",
     val policySignature: String = "",
+    val policyAlgorithm: String = AsymmetricPolicySigner.ALGO_ECDSA_P256,
     val publishedByActor: String = "SYSTEM"
 ) {
     /**
-     * Canonical deterministic payload string shared across Web Console, Parent Android, and Child Android
-     * for checksum and HMAC-SHA256 policy signature verification.
+     * Canonical deterministic payload string shared across Web Console, Parent Mode, and Child Mode
+     * for SHA-256 checksum and ADR-003 ECDSA P-256 (or legacy HMAC-SHA256) signature verification.
      */
     fun canonicalPayloadForSigning(): String {
         val sortedCats = listOf("EDUCATION", "ENTERTAINMENT", "GAMES", "SOCIAL")
@@ -697,6 +747,37 @@ data class OfflinePolicySnapshot(
 
     fun checksumSha256(): String = OfflineCryptoHelper.sha256Hex(canonicalPayloadForSigning())
 
+    /**
+     * Signs this policy asymmetrically using the Guardian's non-exportable AndroidKeyStore ECDSA P-256 key.
+     * Falls back to HMAC-SHA256 only if AndroidKeyStore is unavailable (e.g., headless JVM test).
+     */
+    fun signAsymmetric(fallbackHmacSecretHex: String = "", actor: String = publishedByActor): OfflinePolicySnapshot {
+        val canonical = canonicalPayloadForSigning()
+        val checksum = OfflineCryptoHelper.sha256Hex(canonical)
+        val ecdsaSig = AsymmetricPolicySigner.signWithGuardianKeyStore(canonical)
+        if (ecdsaSig.isNotBlank()) {
+            return copy(
+                policyChecksum = checksum,
+                policySignature = ecdsaSig,
+                policyAlgorithm = AsymmetricPolicySigner.ALGO_ECDSA_P256,
+                publishedByActor = actor
+            )
+        }
+        return signWith(fallbackHmacSecretHex, actor)
+    }
+
+    fun signWithPrivateKey(privateKey: java.security.PrivateKey, actor: String = publishedByActor): OfflinePolicySnapshot {
+        val canonical = canonicalPayloadForSigning()
+        val checksum = OfflineCryptoHelper.sha256Hex(canonical)
+        val ecdsaSig = AsymmetricPolicySigner.signWithPrivateKey(privateKey, canonical)
+        return copy(
+            policyChecksum = checksum,
+            policySignature = ecdsaSig,
+            policyAlgorithm = AsymmetricPolicySigner.ALGO_ECDSA_P256,
+            publishedByActor = actor
+        )
+    }
+
     fun signWith(hmacSecretHex: String, actor: String = publishedByActor): OfflinePolicySnapshot {
         val canonical = canonicalPayloadForSigning()
         val checksum = OfflineCryptoHelper.sha256Hex(canonical)
@@ -708,7 +789,30 @@ data class OfflinePolicySnapshot(
         return copy(
             policyChecksum = checksum,
             policySignature = sig,
+            policyAlgorithm = AsymmetricPolicySigner.ALGO_HMAC_SHA256,
             publishedByActor = actor
+        )
+    }
+
+    /**
+     * ADR-003 unified signature & checksum verifier.
+     */
+    fun verifyIntegrity(
+        guardianPublicKeySpkiB64: String,
+        fallbackHmacSecretHex: String,
+        allowLegacyHmacFallback: Boolean = true
+    ): Boolean {
+        val canonical = canonicalPayloadForSigning()
+        if (policyChecksum.isNotBlank()) {
+            val expectedChecksum = OfflineCryptoHelper.sha256Hex(canonical)
+            if (!expectedChecksum.equals(policyChecksum, ignoreCase = true)) return false
+        }
+        return AsymmetricPolicySigner.verifyPolicySignature(
+            canonicalPayload = canonical,
+            signatureStr = policySignature,
+            guardianPublicKeySpkiB64 = guardianPublicKeySpkiB64,
+            fallbackHmacSecretHex = fallbackHmacSecretHex,
+            allowLegacyHmacFallback = allowLegacyHmacFallback
         )
     }
 
@@ -744,11 +848,12 @@ data class OfflinePolicySnapshot(
         put("issuedAtMillis", issuedAtMillis)
         put("policyChecksum", policyChecksum)
         put("policySignature", policySignature)
+        put("policyAlgorithm", policyAlgorithm)
         put("publishedByActor", publishedByActor)
     }
 
     fun toSignedQrString(hmacSecretHex: String): String {
-        val signed = if (policySignature.isBlank() && hmacSecretHex.isNotBlank()) signWith(hmacSecretHex) else this
+        val signed = if (policySignature.isBlank()) signAsymmetric(hmacSecretHex) else this
         val payloadStr = signed.toJsonObject().toString()
         val sig = OfflineCryptoHelper.signPayload(hmacSecretHex, payloadStr)
         val wrapper = JSONObject().apply {
@@ -836,6 +941,7 @@ data class OfflinePolicySnapshot(
                 issuedAtMillis = obj.optLong("issuedAtMillis", System.currentTimeMillis()),
                 policyChecksum = obj.optString("policyChecksum", ""),
                 policySignature = obj.optString("policySignature", ""),
+                policyAlgorithm = obj.optString("policyAlgorithm", AsymmetricPolicySigner.ALGO_HMAC_SHA256),
                 publishedByActor = obj.optString("publishedByActor", "SYSTEM")
             )
         }
@@ -1077,11 +1183,18 @@ object OfflineCryptoHelper {
     }
 
     /**
-     * Proof-of-secret hash stored in /families/{fid}/pairingSessions/{sid}.claimCodeHash.
-     * Child proves knowledge of sixDigitCode by computing identical SHA-256 claimProof.
+     * Legacy v2.1 proof-of-secret hash stored in /families/{fid}/pairingSessions/{sid}.claimCodeHash.
      */
     fun computePairingClaimHash(sessionId: String, sixDigitCode: String): String {
         return sha256Hex("FG21_PAIR:${sessionId.trim()}:${sixDigitCode.trim()}")
+    }
+
+    /**
+     * Rev 1.2 v3.0 256-bit high-entropy proof-of-secret hash stored in claimCodeHash.
+     * Child proves possession of the 256-bit pairing secret (never stored in Firestore) via SHA-256 claimProof.
+     */
+    fun computeV30PairingClaimHash(sessionId: String, secret256Hex: String): String {
+        return sha256Hex("FG30_PAIR:${sessionId.trim()}:${secret256Hex.trim().lowercase()}")
     }
 
     /**

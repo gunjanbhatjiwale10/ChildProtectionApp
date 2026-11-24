@@ -1,7 +1,12 @@
+/*
+ * Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.
+ * FamilyGuard™ v3.0 P0 — Unified Release-Signed APK Downloads & Physical Verification Runbook.
+ */
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   CheckSquare,
   Copy,
   Download,
@@ -12,11 +17,11 @@ import {
   Smartphone,
   Square,
   Terminal,
-  Wifi
+  Wifi,
 } from 'lucide-react';
 
 interface ApkArtifactEntry {
-  id: 'parent' | 'child';
+  id: 'unified' | 'parent' | 'child';
   appName: string;
   applicationId: string;
   versionName: string;
@@ -36,10 +41,13 @@ interface ApkArtifactEntry {
 
 interface ApkBuildManifest {
   generatedAtIso: string;
+  releaseLine?: string;
+  copyright?: string;
   connectivityMode: string;
   gradleVersion: string;
   firebaseProjectId?: string;
   signingCertSha256?: string;
+  p0GatesPassed?: string[];
   artifacts: ApkArtifactEntry[];
 }
 
@@ -52,45 +60,45 @@ interface ChecklistStep {
 
 const PHYSICAL_TEST_STEPS: ChecklistStep[] = [
   {
-    id: 'step_install',
-    phase: '01. Install v2.1',
-    title: 'Install Release-Signed Parent v2.1 APK on Phone A and Child v2.1 APK on Phone B',
+    id: 'step_install_unified',
+    phase: '01. Install Unified v3.0 APK',
+    title: 'Install familyguard-v3.0-unified-release.apk on BOTH Phone A (Parent) and Phone B (Child)',
     instruction:
-      'If upgrading from a v2.0 debug build, uninstall the old debug APK once (different signing key) before installing the v2.1.0-secure-hybrid release-signed APKs. Verify the SHA-256 checksum and signing certificate fingerprint below.'
+      'One single release-signed APK (com.familyguard.app, v3.0.0-p0, versionCode 5) installs on both phones. Verify the APK SHA-256 checksum and signing certificate fingerprint below before sideloading.',
   },
   {
-    id: 'step_link_parent',
-    phase: '02. Link Parent',
-    title: 'Link Guardian Parent Phone via FGPARENT2 QR (Web Console)',
+    id: 'step_role_parent_auth',
+    phase: '02. Parent Mode & Direct Sign-In',
+    title: 'Select Parent Mode on Phone A, Sign In In-App & Generate 256-Bit FGCHILD30 QR',
     instruction:
-      'In the Live Cloud Console tab, click "Link Parent APK" and scan the FGPARENT2 QR inside FamilyGuard Parent v2.1. Confirm your renewable Guardian session is stored in AndroidKeyStore and never scanned on the Child phone.'
+      'Choose Parent / Guardian Mode on first launch, complete DPDP onboarding + Guardian PIN, then sign in with Email/Password directly in Devices tab (no Web Console required). Verify email once, tap "I Verified", and tap "Generate 256-Bit Child Pairing QR (FGCHILD30)".',
   },
   {
-    id: 'step_pair_child',
-    phase: '03. Isolate Child',
-    title: 'Pair Child Phone via 15-Min Single-Use FGCHILD21 QR or AES-256-GCM LAN',
+    id: 'step_role_child_pair',
+    phase: '03. Child Mode & Isolated Claim',
+    title: 'Select Child Mode on Phone B, Scan FGCHILD30 QR & Complete 5 Permissions',
     instruction:
-      'Ensure Firebase Anonymous Sign-In is enabled in Firebase Console. Click "Pair Child Phone" to issue a 15-minute single-use FGCHILD21 QR (zero Guardian credentials). Scan on Phone B and verify the session flips to CLAIMED.'
+      'Choose Child Device Mode on Phone B and scan Phone A\'s FGCHILD30 QR. Confirm Child claims the session using its own isolated Anonymous UID (zero Guardian tokens) and receives the Guardian ECDSA P-256 public key. Grant Usage Access, Overlay, Local VPN, Notifications, and Battery Exemption.',
   },
   {
-    id: 'step_perms',
-    phase: '04. Permissions & Bypass',
-    title: 'Complete 5 OS Permissions and Verify Private DNS Detection on Phone B',
+    id: 'step_offline_resync',
+    phase: '04. P0-2 Offline Reconnection & Two-Way Resync',
+    title: 'Toggle Airplane Mode / Wi-Fi Off -> Edit Rules -> Reconnect & Verify Automatic Convergence',
     instruction:
-      'Grant Usage Access, Overlay, Local VPN Shield, Notifications, and Battery Optimization exemption. Confirm the Provisioning Mode displays truthfully ("Standard Companion" unless provisioned via ADB Device Owner) and check Private DNS warning status.'
+      'Turn Airplane Mode ON on Phone A or Phone B. Confirm Sync Diagnostics flips truthfully to Offline. Edit a daily limit or toggle Instant Lock on Phone A, and trigger a blocked domain or extra-time request on Phone B. Turn Airplane Mode OFF: both phones must automatically transition Reconnecting -> Syncing -> In Sync and converge within seconds without manual re-pairing.',
   },
   {
-    id: 'step_security',
-    phase: '05. Policy History, PIN Lockout & Revoke',
-    title: 'Test Policy Rollback, 5-Attempt PIN Lockout, and Instant Synchronous Revocation',
+    id: 'step_ecdsa_privacy_ip',
+    phase: '05. ECDSA Integrity, Privacy Export/Delete & IP Notice',
+    title: 'Verify ECDSA P-256 Policy Signing, Privacy JSON Export, PIN-Gated Role Switch & Copyright',
     instruction:
-      'Edit a rule and restore a prior version in Policy History; confirm Child enforces the new monotonic version. Enter 5 wrong PINs on Phone B to verify the 5-minute monotonic lockout. Finally test Revoke / Unpair from Web or Parent APK.'
-  }
+      'Verify Settings shows ECDSA P-256 policy verification and "Copyright © 2026 Gunjan Bhatjiwale. All rights reserved." Test Privacy JSON Export (zero secrets in payload), 5-attempt PIN lockout on Child role switch/unpair, and verifiable Family Deletion.',
+  },
 ];
 
-const CHECKLIST_STORAGE_KEY = 'familyguard_physical_test_checklist_v21';
+const CHECKLIST_STORAGE_KEY = 'familyguard_physical_test_checklist_v30';
 const DPM_COMMAND =
-  'adb shell dpm set-device-owner com.familyguard.child/.receiver.FamilyGuardAdminReceiver';
+  'adb shell dpm set-device-owner com.familyguard.app/.child.receiver.FamilyGuardAdminReceiver';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -107,7 +115,7 @@ function formatUtcTimestamp(iso: string): string {
     month: 'short',
     day: '2-digit',
     hour: '2-digit',
-    minute: '2-digit'
+    minute: '2-digit',
   });
 }
 
@@ -185,11 +193,16 @@ export const MobileApkDownloadsConsole: React.FC = () => {
       {/* Header Summary Band */}
       <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
         <div className="space-y-2 max-w-3xl">
-          <h2 className="text-xl font-bold tracking-tight text-white">
-            FamilyGuard v2.1 Release-Signed Hybrid APKs
-          </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-xl font-bold tracking-tight text-white">
+              FamilyGuard™ v3.0 P0 — Unified Release-Signed Android APK
+            </h2>
+            <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+              Single APK · Parent &amp; Child Modes
+            </span>
+          </div>
           <p className="text-sm text-slate-300 leading-relaxed">
-            Private release-signed Android APKs featuring AndroidKeyStore AES-256-GCM secret storage, isolated single-use Child cloud pairing, AES-256-GCM encrypted LAN fallback (port 8765), PBKDF2-HMAC-SHA256 Guardian PIN lockout, Private DNS bypass detection, and transactional policy rollback.
+            One private release-signed Android APK (<span className="font-mono text-indigo-300">com.familyguard.app</span>) installed on both Parent and Child phones with strict encrypted role isolation, in-app Guardian auth &amp; 256-bit <span className="font-mono">FGCHILD30</span> QR pairing, hardware-backed ECDSA P-256 policy signing, automatic offline reconnection &amp; two-way resync, and Firebase Starter Tier zero-cost operation.
           </p>
           {manifest && (
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 font-mono tabular-nums pt-1">
@@ -220,21 +233,14 @@ export const MobileApkDownloadsConsole: React.FC = () => {
         </div>
       </section>
 
-      {/* APK Download Cards */}
+      {/* APK Download Card(s) */}
       {loading ? (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {[0, 1].map((idx) => (
-            <div
-              key={idx}
-              className="h-64 rounded-xl bg-slate-900 border border-slate-800 p-6 flex flex-col justify-between animate-pulse"
-            >
-              <div className="space-y-3">
-                <div className="h-5 w-48 bg-slate-800 rounded" />
-                <div className="h-4 w-72 bg-slate-800 rounded" />
-              </div>
-              <div className="h-10 w-full bg-slate-800 rounded-lg" />
-            </div>
-          ))}
+        <div className="h-64 rounded-xl bg-slate-900 border border-slate-800 p-6 flex flex-col justify-between animate-pulse">
+          <div className="space-y-3">
+            <div className="h-5 w-64 bg-slate-800 rounded" />
+            <div className="h-4 w-96 bg-slate-800 rounded" />
+          </div>
+          <div className="h-10 w-full bg-slate-800 rounded-lg" />
         </div>
       ) : loadError || !manifest || manifest.artifacts.length === 0 ? (
         <div className="rounded-xl bg-slate-900 border border-slate-800 p-8 text-center space-y-4">
@@ -242,9 +248,9 @@ export const MobileApkDownloadsConsole: React.FC = () => {
             <Smartphone className="w-5 h-5" />
           </div>
           <div className="space-y-1 max-w-lg mx-auto">
-            <h3 className="text-base font-semibold text-white">APK Artifacts Not Found</h3>
+            <h3 className="text-base font-semibold text-white">Unified v3.0 APK Build Pending</h3>
             <p className="text-xs text-slate-400">
-              {loadError || 'No release-signed APK builds have been published to the public downloads folder yet.'}
+              {loadError || 'No release-signed unified APK build has been published to /downloads yet.'}
             </p>
           </div>
           <button
@@ -257,9 +263,8 @@ export const MobileApkDownloadsConsole: React.FC = () => {
           </button>
         </div>
       ) : (
-        <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <section className="grid grid-cols-1 gap-6">
           {manifest.artifacts.map((apk) => {
-            const isParent = apk.id === 'parent';
             const certSha = apk.signingCertSha256 || manifest.signingCertSha256 || '';
             const fullUrl =
               typeof window !== 'undefined' ? `${window.location.origin}${apk.downloadPath}` : apk.downloadPath;
@@ -270,20 +275,16 @@ export const MobileApkDownloadsConsole: React.FC = () => {
                 className="rounded-xl bg-slate-900 border border-slate-800 p-6 flex flex-col justify-between gap-6"
               >
                 <div className="space-y-4">
-                  <div className="flex items-start justify-between gap-4">
+                  <div className="flex flex-wrap items-start justify-between gap-4">
                     <div className="space-y-1 min-w-0">
                       <div className="flex items-center gap-2 text-xs text-slate-400 font-medium">
-                        {isParent ? (
-                          <Smartphone className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                        ) : (
-                          <Shield className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                        )}
+                        <Shield className="w-4 h-4 text-emerald-400 shrink-0" />
                         <span>{apk.targetPhone}</span>
                         <span aria-hidden="true">·</span>
                         <span className="text-emerald-300 font-mono">{apk.buildType}</span>
                       </div>
-                      <h3 className="text-lg font-bold text-white truncate">{apk.appName}</h3>
-                      <p className="text-xs font-mono text-slate-400 truncate">{apk.applicationId}</p>
+                      <h3 className="text-lg font-bold text-white">{apk.appName}</h3>
+                      <p className="text-xs font-mono text-indigo-300">{apk.applicationId}</p>
                     </div>
 
                     <div className="text-right shrink-0">
@@ -291,7 +292,7 @@ export const MobileApkDownloadsConsole: React.FC = () => {
                         {formatBytes(apk.sizeBytes)}
                       </div>
                       <div className="text-xs font-mono tabular-nums text-emerald-400">
-                        v{apk.versionName} ({apk.versionCode})
+                        v{apk.versionName} (versionCode {apk.versionCode})
                       </div>
                     </div>
                   </div>
@@ -302,12 +303,18 @@ export const MobileApkDownloadsConsole: React.FC = () => {
                       <span>Android {apk.minSdk}+ (Target API {apk.targetSdk})</span>
                       <span aria-hidden="true">·</span>
                       <span>{apk.sizeBytes.toLocaleString()} bytes</span>
+                      {manifest.copyright && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-slate-400">{manifest.copyright}</span>
+                        </>
+                      )}
                     </div>
 
                     <div className="flex items-center justify-between gap-3 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
                       <div className="min-w-0">
                         <span className="text-slate-400 mr-2">APK SHA-256</span>
-                        <span className="font-mono tabular-nums text-slate-200 truncate inline-block align-bottom max-w-[240px] sm:max-w-[320px]">
+                        <span className="font-mono tabular-nums text-slate-200 break-all">
                           {apk.sha256}
                         </span>
                       </div>
@@ -335,7 +342,7 @@ export const MobileApkDownloadsConsole: React.FC = () => {
                         <div className="min-w-0 flex items-center gap-1.5">
                           <KeyRound className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
                           <span className="text-slate-400 shrink-0">Cert SHA-256</span>
-                          <span className="font-mono tabular-nums text-indigo-200 truncate inline-block max-w-[200px] sm:max-w-[280px]">
+                          <span className="font-mono tabular-nums text-indigo-200 break-all">
                             {certSha}
                           </span>
                         </div>
@@ -359,7 +366,21 @@ export const MobileApkDownloadsConsole: React.FC = () => {
                       </div>
                     )}
 
-                    <p className="text-xs text-slate-400 leading-relaxed">
+                    {manifest.p0GatesPassed && manifest.p0GatesPassed.length > 0 && (
+                      <div className="pt-2 grid grid-cols-1 md:grid-cols-2 gap-2">
+                        {manifest.p0GatesPassed.map((gate, i) => (
+                          <div
+                            key={i}
+                            className="flex items-center gap-2 text-xs text-emerald-300 bg-emerald-950/30 border border-emerald-500/20 rounded-lg px-3 py-2"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>{gate}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <p className="text-xs text-slate-400 leading-relaxed pt-1">
                       Permissions: {apk.keyPermissions.join(' · ')}
                     </p>
                   </div>
@@ -370,11 +391,7 @@ export const MobileApkDownloadsConsole: React.FC = () => {
                   <a
                     href={apk.downloadPath}
                     download={apk.fileName}
-                    className={`flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 ${
-                      isParent
-                        ? 'bg-indigo-600 hover:bg-indigo-500'
-                        : 'bg-emerald-600 hover:bg-emerald-500'
-                    }`}
+                    className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
                   >
                     <Download className="w-4 h-4" />
                     <span>Download {apk.fileName}</span>
@@ -409,23 +426,23 @@ export const MobileApkDownloadsConsole: React.FC = () => {
         <div className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-3 text-xs">
           <div className="flex items-center gap-2 text-sm font-bold text-white">
             <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-            <span>Upgrade &amp; Signing Continuity Notes</span>
+            <span>Rev 1.1 Unified Single-APK &amp; Role Isolation</span>
           </div>
           <p className="text-slate-300 leading-relaxed">
-            <strong>Migrating from v2.0 debug builds:</strong> Because v2.1 switches from the default Android debug key to a dedicated private release signing certificate, uninstall the v2.0 debug APK once on each phone before installing v2.1.0. All subsequent v2.1+ release builds signed with the same private keystore will upgrade in-place while preserving AndroidKeyStore secrets.
+            <strong>Replacing dual v2.x APKs:</strong> FamilyGuard™ v3.0 consolidates Parent and Child apps into a single signed package (<span className="font-mono text-indigo-300">com.familyguard.app</span>). Uninstall legacy <span className="font-mono">com.familyguard.parent</span> / <span className="font-mono">com.familyguard.child</span> packages once before installing v3.0.
           </p>
           <p className="text-slate-400 leading-relaxed">
-            <strong>Standard Companion honesty:</strong> Without Device Owner provisioning, Android allows the device user to disable VPN or uninstall apps via OS Settings; FamilyGuard detects permission revocation, Private DNS bypass, and missing heartbeats and logs tamper alerts to your Parent console.
+            <strong>Strict Mode Isolation:</strong> Parent Mode stores credentials in <span className="font-mono">fg_v30_parent_store</span> with hardware-backed ECDSA P-256 signing keys. Child Mode uses <span className="font-mono">fg_v30_child_store</span>, zero Guardian tokens, and requires verified Guardian PIN before switching roles or unpairing.
           </p>
         </div>
 
         <div className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-3 text-xs">
           <div className="flex items-center gap-2 text-sm font-bold text-white">
             <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
-            <span>Optional Managed Device Owner Provisioning</span>
+            <span>Optional Managed Device Owner Provisioning (v3.0)</span>
           </div>
           <p className="text-slate-300 leading-relaxed">
-            On a freshly factory-reset child Android device (with no Google/OEM accounts added yet), you may optionally enable OS-level app suspension and uninstall protection via ADB:
+            On a freshly factory-reset child Android device (with no Google/OEM accounts added yet), optionally activate OS-level app suspension and uninstall lock via ADB:
           </p>
           <div className="flex items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2.5">
             <code className="font-mono text-[11px] text-emerald-300 overflow-x-auto whitespace-nowrap">
@@ -450,7 +467,7 @@ export const MobileApkDownloadsConsole: React.FC = () => {
             </button>
           </div>
           <p className="text-slate-400 leading-relaxed">
-            Once provisioned, FamilyGuard Child v2.1 automatically verifies <span className="font-mono text-slate-300">isDeviceOwnerApp()</span> and updates the UI status to <strong>Managed Device Owner</strong>.
+            Once provisioned, Child Mode automatically verifies <span className="font-mono text-slate-300">isDeviceOwnerApp()</span> and reports <strong>Managed Device Owner</strong>.
           </p>
         </div>
       </section>
@@ -461,13 +478,13 @@ export const MobileApkDownloadsConsole: React.FC = () => {
           <div className="space-y-1">
             <div className="flex items-center gap-2 text-xs text-slate-400 font-medium">
               <Wifi className="w-3.5 h-3.5 text-indigo-400" />
-              <span>Two-Phone v2.1 Security &amp; Sync Verification</span>
+              <span>Two-Phone v3.0 P0 Acceptance Verification</span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums text-slate-300">
                 {completedCount} / {PHYSICAL_TEST_STEPS.length} Completed
               </span>
             </div>
-            <h3 className="text-base font-bold text-white">Physical Mobile Test Runbook</h3>
+            <h3 className="text-base font-bold text-white">Physical Mobile Test Runbook (P0 Gate Sign-Off)</h3>
           </div>
 
           <button

@@ -1,3 +1,7 @@
+/*
+ * Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.
+ * FamilyGuard™ v3.0 — Unified Single-APK Gradle Settings.
+ */
 pluginManagement {
     repositories {
         google()
@@ -14,7 +18,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "FamilyGuardAndroid"
+rootProject.name = "FamilyGuard"
+
 include(":core-model")
-include(":app-parent")
-include(":app-child")
+include(":app")

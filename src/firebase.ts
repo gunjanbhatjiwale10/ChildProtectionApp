@@ -1,7 +1,19 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import {
+  createUserWithEmailAndPassword,
+  getAuth,
+  GoogleAuthProvider,
+  sendEmailVerification,
+  signInWithEmailAndPassword,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+
+export {
+  createUserWithEmailAndPassword,
+  sendEmailVerification,
+  signInWithEmailAndPassword,
+};
 
 const app = initializeApp(firebaseConfig);
 
@@ -124,8 +136,27 @@ export function generateSixDigitCode(): string {
 }
 
 /**
- * Proof-of-secret hash stored in /families/{fid}/pairingSessions/{sid}.claimCodeHash.
- * Byte-for-byte identical to Android OfflineCryptoHelper.computePairingClaimHash().
+ * Generates a 256-bit (64 lowercase hex char) single-use pairing secret (Rev 1.2 FGCHILD30).
+ */
+export function generatePairingSecret256Hex(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+/**
+ * Rev 1.2 proof-of-secret hash for FGCHILD30 single-use pairing sessions.
+ * Byte-for-byte identical to Android OfflineCryptoHelper.computeV30PairingClaimHash().
+ */
+export async function computeV30PairingClaimHash(
+  sessionId: string,
+  secret256Hex: string
+): Promise<string> {
+  return sha256Hex(`FG30_PAIR:${sessionId.trim()}:${secret256Hex.trim().toLowerCase()}`);
+}
+
+/**
+ * Legacy v2.1 proof-of-secret hash for FGCHILD21 pairing sessions.
  */
 export async function computePairingClaimHash(
   sessionId: string,

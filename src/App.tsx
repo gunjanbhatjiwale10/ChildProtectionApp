@@ -88,6 +88,7 @@ export default function App() {
   const [screenFilterApp, setScreenFilterApp] = useState<'ALL' | 'Parent' | 'Child'>('ALL');
   const [activeSeqDiagram, setActiveSeqDiagram] = useState<'pairing' | 'events' | 'policy' | 'extra_time'>('pairing');
   const [activeSchemaTab, setActiveSchemaTab] = useState<'families' | 'devices' | 'policy' | 'events' | 'audit'>('devices');
+  const [showAboutIpModal, setShowAboutIpModal] = useState(false);
 
   const filteredRequirements = REQUIREMENTS.filter((req) => {
     const matchesSearch =
@@ -120,12 +121,12 @@ export default function App() {
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-base font-bold tracking-tight text-white">FamilyGuard Platform Workbench</h1>
+              <h1 className="text-base font-bold tracking-tight text-white">FamilyGuard™ Platform Console</h1>
               <span className="px-2 py-0.5 text-xs font-semibold uppercase tracking-wider rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                v2.1 Secure Hybrid
+                v3.0 P0
               </span>
             </div>
-            <p className="text-xs text-slate-400">Firebase Auth &amp; Hardened Firestore Sync + Release-Signed Android v2.1 APKs</p>
+            <p className="text-xs text-slate-400">Zero-Cost Starter Tier Hybrid Sync · Unified Single APK · ECDSA P-256 · 256-Bit Pairing</p>
           </div>
         </div>
 
@@ -133,23 +134,23 @@ export default function App() {
         <nav className="flex items-center gap-1 overflow-x-auto py-1 scrollbar-none">
           {[
             { id: 'live_cloud', label: 'Live Cloud Console', icon: Cloud, badge: 'Live' },
-            { id: 'mobile_apks', label: 'Mobile APKs', icon: Download, badge: 'v2.1 Release' },
+            { id: 'mobile_apks', label: 'Unified APK', icon: Download, badge: 'v3.0 P0' },
             { id: 'release_hardening', label: 'Hardening & Release', icon: Award, badge: 'M7 Live' },
             { id: 'web_protection', label: 'Web Protection & POC', icon: Globe, badge: 'M6 Live' },
             { id: 'requests_engine', label: 'Requests & Approvals', icon: MessageSquare, badge: 'M5 Live' },
             { id: 'policy_engine', label: 'Policy & Rules Engine', icon: Sliders, badge: 'M4 Live' },
             { id: 'device_management', label: 'Device & Pairing Engine', icon: Smartphone, badge: 'M3 Live' },
-            { id: 'backend_console', label: 'Backend API Engine', icon: Server, badge: 'M2 Live' },
+            { id: 'backend_console', label: 'Backend API (Legacy Ref)', icon: Server, badge: 'ADR-001 Ref' },
             { id: 'parent_shell', label: 'Parent App Shell', icon: Smartphone, badge: '38 Screens' },
             { id: 'child_shell', label: 'Child App Shell', icon: Shield, badge: '11 Screens' },
-            { id: 'test_runner', label: 'Test Suites', icon: Activity, badge: '100 Tests (100%)' },
+            { id: 'test_runner', label: 'Test Suites', icon: Activity, badge: '100 Tests' },
             { id: 'design_system', label: 'Design Tokens', icon: Palette },
             { id: 'overview', label: 'Architecture', icon: Compass },
             { id: 'rtm', label: 'RTM (36 FRs)', icon: FileText },
             { id: 'screens', label: '49 Screens Spec', icon: Eye },
             { id: 'feasibility', label: 'Android Feasibility', icon: AlertOctagon },
             { id: 'filtering_poc', label: 'VPN vs DNS POC', icon: Wifi },
-            { id: 'database', label: 'Database DDL', icon: Database },
+            { id: 'database', label: 'Database DDL (Legacy Ref)', icon: Database },
             { id: 'api_contracts', label: 'OpenAPI Spec', icon: Terminal },
             { id: 'security_privacy', label: 'Security & DPDP', icon: Lock },
             { id: 'milestones', label: 'Roadmap & Gates', icon: Calendar },
@@ -210,8 +211,15 @@ export default function App() {
         {/* TAB: DEVICE MANAGEMENT & PAIRING (M3) */}
         {activeTab === 'device_management' && <DeviceManagementConsole />}
 
-        {/* TAB: BACKEND CONSOLE (M2) */}
-        {activeTab === 'backend_console' && <BackendConsole />}
+        {/* TAB: BACKEND CONSOLE (LEGACY REFERENCE PER ADR-001) */}
+        {activeTab === 'backend_console' && (
+          <div className="space-y-4">
+            <div className="rounded-xl bg-amber-950/30 border border-amber-500/30 px-4 py-3 text-xs text-amber-200">
+              <strong>ADR-001 Notice (Legacy / Reference Only):</strong> FamilyGuard™ v3.0 uses Firebase Auth + Cloud Firestore (Zero-Cost Starter Tier) and Encrypted LAN as the sole authoritative backend. This Spring Boot simulator is retained strictly for architectural reference.
+            </div>
+            <BackendConsole />
+          </div>
+        )}
 
         {/* TAB: PARENT APP SHELL */}
         {activeTab === 'parent_shell' && <ParentAppShell />}
@@ -575,10 +583,10 @@ export default function App() {
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 text-white font-bold text-base">
                   <Database className="w-5 h-5 text-indigo-400" />
-                  <span>PostgreSQL 16 Relational Schema & Flyway Migration V1</span>
+                  <span>PostgreSQL 16 Relational Schema (Legacy / Non-Authoritative Reference — ADR-001)</span>
                 </div>
-                <span className="text-xs font-mono px-2 py-1 rounded bg-slate-800 text-slate-300">
-                  Strict Family Tenant Boundary
+                <span className="text-xs font-mono px-2 py-1 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                  Reference Only · Firestore is Authoritative
                 </span>
               </div>
               <p className="text-xs text-slate-300">
@@ -879,18 +887,68 @@ CREATE INDEX idx_audit_family ON audit_records(family_id, created_at DESC);`}
         )}
       </main>
 
-      {/* Footer Status Bar */}
+      {/* Rev 1.3 IP & Copyright Footer */}
       <footer className="border-t border-slate-800 bg-slate-900/60 px-6 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
-        <div className="flex items-center gap-2">
-          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-          <span>Milestone 7 Verified: 100/100 Tests Passed across All Milestones (14 Release + 14 Web POC + 13 Requests + 17 Policy + 13 Pairing + 13 Backend + 16 UI)</span>
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="font-semibold text-slate-200">
+            Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.
+          </span>
+          <span aria-hidden="true" className="text-slate-600">·</span>
+          <span>FamilyGuard™ v3.0 P0 (Zero-Cost Starter Tier)</span>
         </div>
-        <div className="flex items-center gap-4">
-          <span className="text-slate-500">DPDP Act: <code className="text-slate-300">Sec 12 Erasure & Sec 11 Portability</code></span>
-          <span className="text-slate-500">Google Play: <code className="text-slate-300">VpnService & QUERY_ALL_PACKAGES</code></span>
-          <span className="text-slate-500">OWASP Mobile: <code className="text-slate-300">100% PASS (Zero Findings)</code></span>
+        <div className="flex flex-wrap items-center gap-4">
+          <span className="text-slate-500">DPDP / GDPR: <code className="text-slate-300">FG30-FR-030 Export &amp; Erasure</code></span>
+          <button
+            type="button"
+            onClick={() => setShowAboutIpModal(true)}
+            className="text-indigo-300 hover:text-indigo-200 underline underline-offset-2 cursor-pointer"
+          >
+            About &amp; IP Protection Notices
+          </button>
         </div>
       </footer>
+
+      {showAboutIpModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-white">
+                About FamilyGuard™ v3.0 P0 · IP &amp; Legal Notices
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAboutIpModal(false)}
+                className="text-slate-400 hover:text-white text-xs cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+            <div className="space-y-3 text-xs text-slate-300 leading-relaxed">
+              <p className="font-semibold text-white">
+                Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.
+              </p>
+              <p>
+                <strong>Trademark Notice:</strong> FamilyGuard™ is an unregistered trademark claimed by Gunjan Bhatjiwale. All original source code, architecture, unified APK workflows, cryptographic policy schemas, and UI assets are proprietary works of Gunjan Bhatjiwale unless otherwise attributed.
+              </p>
+              <p>
+                <strong>Zero-Cost Starter Tier Disclosure:</strong> FamilyGuard™ v3.0 operates exclusively on Firebase Authentication and Cloud Firestore Starter Tier free quotas plus local encrypted LAN sync, without Cloud Functions or paid third-party services.
+              </p>
+              <p className="text-slate-400">
+                <strong>Third-Party Open-Source Notices:</strong> Built with React, Vite, Tailwind CSS, Lucide Icons, Firebase JS SDK, Android Jetpack Compose, AndroidX CameraX, and ZXing (Apache 2.0 / MIT). All third-party trademarks belong to their respective owners. See <span className="font-mono">/docs/SBOM_DEPENDENCY_REGISTER.md</span> and <span className="font-mono">/docs/IP_ASSET_REGISTER.md</span>.
+              </p>
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowAboutIpModal(false)}
+                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
