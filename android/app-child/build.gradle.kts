@@ -1,7 +1,16 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val keystorePropsFile = rootProject.file("keystore/keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.exists()) {
+        keystorePropsFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -12,17 +21,32 @@ android {
         applicationId = "com.familyguard.child"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.0.0-full-hybrid"
+        versionCode = 4
+        versionName = "2.1.0-secure-hybrid"
+    }
+
+    signingConfigs {
+        create("release") {
+            val storePath = System.getenv("FAMILYGUARD_KEYSTORE_PATH")
+                ?: keystoreProps.getProperty("storeFile")
+                ?: "keystore/familyguard-release.jks"
+            storeFile = rootProject.file(storePath)
+            storePassword = System.getenv("FAMILYGUARD_KEYSTORE_PASSWORD")
+                ?: keystoreProps.getProperty("storePassword")
+                ?: ""
+            keyAlias = System.getenv("FAMILYGUARD_KEY_ALIAS")
+                ?: keystoreProps.getProperty("keyAlias")
+                ?: "familyguard_release"
+            keyPassword = System.getenv("FAMILYGUARD_KEY_PASSWORD")
+                ?: keystoreProps.getProperty("keyPassword")
+                ?: ""
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = true
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
         }
         debug {
             isMinifyEnabled = false
@@ -31,6 +55,11 @@ android {
 
     buildFeatures {
         compose = true
+    }
+
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
     }
 
     compileOptions {

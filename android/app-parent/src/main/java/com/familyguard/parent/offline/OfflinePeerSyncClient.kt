@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.util.Log
+import com.familyguard.core.offline.LanCryptoEnvelope
 import com.familyguard.core.offline.OfflineChildTelemetry
 import com.familyguard.core.offline.OfflineCryptoHelper
 import com.familyguard.core.offline.OfflinePolicySnapshot
@@ -32,12 +33,17 @@ data class PeerPingResult(
     val paired: Boolean = false,
     val childName: String = "",
     val policyVersion: Int = 0,
+    val receivedPolicyVersion: Int = 0,
+    val enforcedPolicyVersion: Int = 0,
+    val provisioningMode: String = "STANDARD_COMPANION",
     val error: String? = null
 )
 
 data class PolicyPushResult(
     val success: Boolean,
     val appliedVersion: Int = 0,
+    val receivedVersion: Int = 0,
+    val enforcedVersion: Int = 0,
     val message: String
 )
 
@@ -48,9 +54,8 @@ data class TelemetryFetchResult(
 )
 
 /**
- * Direct LAN / Hotspot HTTP + HMAC-SHA256 peer client for the Parent APK.
- * Discovers Child phones on the same Wi-Fi/hotspot via NsdManager (_familyguard._tcp.)
- * and communicates directly over port 8765 without any backend server.
+ * Hardened Local LAN / Hotspot AES-256-GCM AEAD + Nonce Replay Protected peer client (v2.1).
+ * Discovers Child phones via NsdManager (_familyguard._tcp.) and encrypts all payloads on port 8765.
  */
 class OfflinePeerSyncClient(context: Context) {
 
@@ -181,11 +186,15 @@ class OfflinePeerSyncClient(context: Context) {
             conn.disconnect()
             if (code == 200) {
                 val obj = JSONObject(body)
+                val ver = obj.optInt("policyVersion", 0)
                 PeerPingResult(
                     success = true,
                     paired = obj.optBoolean("paired", false),
                     childName = obj.optString("childName", "Child Phone"),
-                    policyVersion = obj.optInt("policyVersion", 0)
+                    policyVersion = ver,
+                    receivedPolicyVersion = obj.optInt("receivedPolicyVersion", ver),
+                    enforcedPolicyVersion = obj.optInt("enforcedPolicyVersion", ver),
+                    provisioningMode = obj.optString("provisioningMode", "STANDARD_COMPANION")
                 )
             } else {
                 PeerPingResult(false, error = "HTTP $code: $body")
@@ -199,83 +208,75 @@ class OfflinePeerSyncClient(context: Context) {
         hostIp: String,
         port: Int,
         policy: OfflinePolicySnapshot,
-        hmacSecretHex: String
+        hmacSecretHex: String,
+        familyId: String = policy.familyId
     ): PolicyPushResult = withContext(Dispatchers.IO) {
         if (hostIp.isBlank()) {
             return@withContext PolicyPushResult(false, message = "No Child IP configured. Connect on Devices tab or use Policy QR.")
         }
         try {
-            val payloadStr = policy.toJsonObject().toString()
-            val signature = OfflineCryptoHelper.signPayload(hmacSecretHex, payloadStr)
-            val url = URL("http://${hostIp.trim()}:$port/policy")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = TIMEOUT_MS
-                readTimeout = TIMEOUT_MS
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("X-FG-Signature", signature)
-            }
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(payloadStr)
-                writer.flush()
-            }
-            val code = conn.responseCode
-            val body = readResponseBody(conn, code)
-            conn.disconnect()
-
+            val signed = policy.signWith(hmacSecretHex, actor = "PARENT_ANDROID")
+            val payloadStr = signed.toJsonObject().toString()
+            val (code, plainResp) = postEncrypted(
+                hostIp = hostIp,
+                port = port,
+                route = "/policy",
+                familyId = familyId,
+                hmacSecretHex = hmacSecretHex,
+                plainBody = payloadStr
+            )
             when (code) {
                 200 -> {
-                    val obj = JSONObject(body)
-                    val appliedVer = obj.optInt("appliedVersion", policy.version)
+                    val obj = JSONObject(plainResp)
+                    val appliedVer = obj.optInt("appliedVersion", signed.version)
+                    val recVer = obj.optInt("receivedPolicyVersion", appliedVer)
+                    val enfVer = obj.optInt("enforcedPolicyVersion", appliedVer)
                     PolicyPushResult(
                         success = true,
                         appliedVersion = appliedVer,
-                        message = "Policy v$appliedVer acknowledged & enforced on Child phone"
+                        receivedVersion = recVer,
+                        enforcedVersion = enfVer,
+                        message = "Encrypted LAN Sync OK · Received v$recVer / Enforced v$enfVer"
                     )
                 }
-                401 -> PolicyPushResult(false, message = "HMAC mismatch — ensure Child paired with the latest Parent code/QR")
+                401 -> PolicyPushResult(false, message = "LAN AEAD key mismatch or replay rejected — re-pair Child device")
                 409 -> PolicyPushResult(false, message = "Child phone is not paired yet")
-                else -> PolicyPushResult(false, message = "Sync rejected (HTTP $code): $body")
+                else -> PolicyPushResult(false, message = "Sync rejected (HTTP $code): ${plainResp.take(100)}")
             }
         } catch (e: Exception) {
-            PolicyPushResult(false, message = "LAN unreachable (${e.message}). You can also use 'Show Policy QR'.")
+            PolicyPushResult(false, message = "LAN unreachable (${e.message}). Cloud publish & Policy QR remain available.")
         }
     }
 
     suspend fun fetchTelemetryFromChild(
         hostIp: String,
         port: Int,
-        hmacSecretHex: String
+        hmacSecretHex: String,
+        familyId: String
     ): TelemetryFetchResult = withContext(Dispatchers.IO) {
         if (hostIp.isBlank()) {
             return@withContext TelemetryFetchResult(false, message = "No Child IP set yet.")
         }
         try {
-            val ts = System.currentTimeMillis().toString()
-            val signature = OfflineCryptoHelper.signPayload(hmacSecretHex, ts)
-            val url = URL("http://${hostIp.trim()}:$port/telemetry")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = TIMEOUT_MS
-                readTimeout = TIMEOUT_MS
-                setRequestProperty("X-FG-Timestamp", ts)
-                setRequestProperty("X-FG-Signature", signature)
-            }
-            val code = conn.responseCode
-            val body = readResponseBody(conn, code)
-            conn.disconnect()
-
+            val reqBody = JSONObject().put("action", "FETCH_TELEMETRY").put("ts", System.currentTimeMillis()).toString()
+            val (code, plainResp) = postEncrypted(
+                hostIp = hostIp,
+                port = port,
+                route = "/telemetry",
+                familyId = familyId,
+                hmacSecretHex = hmacSecretHex,
+                plainBody = reqBody
+            )
             when (code) {
                 200 -> {
-                    val telemetry = OfflineChildTelemetry.fromJsonObject(JSONObject(body))
+                    val telemetry = OfflineChildTelemetry.fromJsonObject(JSONObject(plainResp))
                     TelemetryFetchResult(
                         success = true,
                         telemetry = telemetry,
-                        message = "Synced live usage & DNS events from ${telemetry.childName}"
+                        message = "Encrypted LAN telemetry synced from ${telemetry.childName}"
                     )
                 }
-                401 -> TelemetryFetchResult(false, message = "HMAC mismatch on Child telemetry endpoint")
+                401 -> TelemetryFetchResult(false, message = "LAN encryption key mismatch on Child telemetry endpoint")
                 409 -> TelemetryFetchResult(false, message = "Child device is unpaired")
                 else -> TelemetryFetchResult(false, message = "Telemetry failed (HTTP $code)")
             }
@@ -291,7 +292,8 @@ class OfflinePeerSyncClient(context: Context) {
         approved: Boolean,
         packageName: String?,
         minutesGranted: Int,
-        hmacSecretHex: String
+        hmacSecretHex: String,
+        familyId: String
     ): PolicyPushResult = withContext(Dispatchers.IO) {
         if (hostIp.isBlank()) {
             return@withContext PolicyPushResult(false, message = "No Child IP configured.")
@@ -303,31 +305,21 @@ class OfflinePeerSyncClient(context: Context) {
                 if (packageName != null) put("packageName", packageName)
                 put("minutesGranted", minutesGranted)
             }.toString()
-            val signature = OfflineCryptoHelper.signPayload(hmacSecretHex, payloadStr)
-            val url = URL("http://${hostIp.trim()}:$port/extra-time/decision")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = TIMEOUT_MS
-                readTimeout = TIMEOUT_MS
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("X-FG-Signature", signature)
-            }
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(payloadStr)
-                writer.flush()
-            }
-            val code = conn.responseCode
-            val body = readResponseBody(conn, code)
-            conn.disconnect()
-
+            val (code, plainResp) = postEncrypted(
+                hostIp = hostIp,
+                port = port,
+                route = "/extra-time/decision",
+                familyId = familyId,
+                hmacSecretHex = hmacSecretHex,
+                plainBody = payloadStr
+            )
             if (code == 200) {
                 PolicyPushResult(
                     success = true,
-                    message = if (approved) "Extra time (+$minutesGranted min) sent to Child phone" else "Request rejection sent to Child"
+                    message = if (approved) "Extra time (+$minutesGranted min) sent over AES-GCM LAN" else "Request rejection sent to Child"
                 )
             } else {
-                PolicyPushResult(false, message = "Decision failed (HTTP $code): $body")
+                PolicyPushResult(false, message = "Decision failed (HTTP $code): ${plainResp.take(100)}")
             }
         } catch (e: Exception) {
             PolicyPushResult(false, message = "LAN unreachable (${e.message})")
@@ -337,7 +329,8 @@ class OfflinePeerSyncClient(context: Context) {
     suspend fun revokeChildDevice(
         hostIp: String,
         port: Int,
-        hmacSecretHex: String
+        hmacSecretHex: String,
+        familyId: String
     ): PolicyPushResult = withContext(Dispatchers.IO) {
         if (hostIp.isBlank()) {
             return@withContext PolicyPushResult(false, message = "No Child IP configured.")
@@ -347,31 +340,66 @@ class OfflinePeerSyncClient(context: Context) {
                 put("action", "REVOKE")
                 put("ts", System.currentTimeMillis())
             }.toString()
-            val signature = OfflineCryptoHelper.signPayload(hmacSecretHex, payloadStr)
-            val url = URL("http://${hostIp.trim()}:$port/revoke")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = TIMEOUT_MS
-                readTimeout = TIMEOUT_MS
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("X-FG-Signature", signature)
-            }
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(payloadStr)
-                writer.flush()
-            }
-            val code = conn.responseCode
-            val body = readResponseBody(conn, code)
-            conn.disconnect()
+            val (code, plainResp) = postEncrypted(
+                hostIp = hostIp,
+                port = port,
+                route = "/revoke",
+                familyId = familyId,
+                hmacSecretHex = hmacSecretHex,
+                plainBody = payloadStr
+            )
             if (code == 200) {
-                PolicyPushResult(true, message = "Child device remotely unpaired over LAN")
+                PolicyPushResult(true, message = "Child device remotely unpaired over encrypted LAN")
             } else {
-                PolicyPushResult(false, message = "Remote unpair failed (HTTP $code): $body")
+                PolicyPushResult(false, message = "Remote unpair failed (HTTP $code): ${plainResp.take(100)}")
             }
         } catch (e: Exception) {
             PolicyPushResult(false, message = "LAN unreachable (${e.message})")
         }
+    }
+
+    private fun postEncrypted(
+        hostIp: String,
+        port: Int,
+        route: String,
+        familyId: String,
+        hmacSecretHex: String,
+        plainBody: String
+    ): Pair<Int, String> {
+        val envelope = LanCryptoEnvelope.encrypt(
+            hmacSecretHex = hmacSecretHex,
+            familyId = familyId,
+            route = route,
+            plaintext = plainBody
+        )
+        val url = URL("http://${hostIp.trim()}:$port$route")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = TIMEOUT_MS
+            readTimeout = TIMEOUT_MS
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty(LanCryptoEnvelope.HEADER_PROTOCOL, LanCryptoEnvelope.PROTOCOL_VERSION)
+        }
+        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+            writer.write(envelope)
+            writer.flush()
+        }
+        val code = conn.responseCode
+        val rawBody = readResponseBody(conn, code)
+        val respEncHeader = conn.getHeaderField(LanCryptoEnvelope.HEADER_PROTOCOL) ?: ""
+        conn.disconnect()
+
+        if (code == 200 && respEncHeader == LanCryptoEnvelope.PROTOCOL_VERSION) {
+            val dec = LanCryptoEnvelope.decrypt(
+                hmacSecretHex = hmacSecretHex,
+                expectedFamilyId = familyId,
+                expectedRoute = route,
+                envelopeJson = rawBody
+            )
+            return if (dec.success) 200 to dec.payload else 401 to """{"error":"RESPONSE_DECRYPT_FAILED"}"""
+        }
+        return code to rawBody
     }
 
     private fun readResponseBody(conn: HttpURLConnection, code: Int): String {

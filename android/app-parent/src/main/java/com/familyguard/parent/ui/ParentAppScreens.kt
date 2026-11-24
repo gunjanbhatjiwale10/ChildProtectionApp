@@ -37,9 +37,11 @@ import com.familyguard.core.components.EmptyStateView
 import com.familyguard.core.components.MetricCard
 import com.familyguard.core.components.StatusChip
 import com.familyguard.core.components.UsageProgressBar
+import com.familyguard.core.offline.ChildPairingPayload
 import com.familyguard.core.offline.CloudSyncClient
 import com.familyguard.core.offline.OfflineCryptoHelper
 import com.familyguard.core.offline.OfflineExtraTimeRequest
+import com.familyguard.core.offline.PolicyHistoryEntry
 import com.familyguard.core.offline.QrCodeGenerator
 import com.familyguard.core.theme.FamilyGuardColors
 import com.familyguard.core.theme.FamilyGuardTheme
@@ -88,6 +90,7 @@ fun ParentAppRoot() {
     var currentDestination by remember { mutableStateOf<ParentDestination>(ParentDestination.Home) }
     var isSyncing by remember { mutableStateOf(false) }
     var showPolicyQrDialog by remember { mutableStateOf(false) }
+    var showPolicyHistoryDialog by remember { mutableStateOf(false) }
     var showAddChildDialog by remember { mutableStateOf(false) }
 
     val notifLauncher = rememberLauncherForActivityResult(
@@ -121,41 +124,90 @@ fun ParentAppRoot() {
         }
     }
 
-    // Automatic 25-second background hybrid sync loop (Cloud Firestore + LAN Wi-Fi)
-    LaunchedEffect(uiState.onboardingCompleted, uiState.selectedChildId, uiState.childHostIp, uiState.cloudSession) {
+    suspend fun publishPendingPolicyIfNeeded() {
+        val snapshot = stateStore.state.value
+        val cloud = snapshot.parentCloudSession ?: return
+        val active = snapshot.activeChild
+        if (!active.pendingCloudPublish) return
+        val pubRes = CloudSyncClient.publishChildPolicy(
+            parentSession = cloud,
+            childId = active.childId,
+            displayName = active.displayName,
+            ageBand = active.ageBand,
+            policy = active.policy,
+            summary = active.lastChangeSummary,
+            rollbackFromVersion = active.pendingRollbackFromVersion
+        )
+        val updatedSession = pubRes.refreshedSession
+        if (updatedSession != null) {
+            stateStore.updateParentCloudSession(updatedSession)
+        }
+        if (pubRes.success) {
+            stateStore.markCloudPublishDone(pubRes.message)
+        } else {
+            stateStore.setSyncStatus(pubRes.message, isError = true)
+        }
+    }
+
+    // Automatic 25-second background hybrid sync loop (Renewable Cloud Firestore + AES-GCM LAN Wi-Fi)
+    LaunchedEffect(uiState.onboardingCompleted, uiState.selectedChildId, uiState.childHostIp, uiState.parentCloudSession) {
         if (!uiState.onboardingCompleted) return@LaunchedEffect
         while (isActive) {
             delay(25_000L)
             try {
+                publishPendingPolicyIfNeeded()
                 val snapshot = stateStore.state.value
-                val cloud = snapshot.cloudSession
+                val cloud = snapshot.parentCloudSession
                 if (cloud != null) {
                     val cloudFetch = CloudSyncClient.fetchChildPolicy(cloud)
+                    if (!cloudFetch.refreshedToken.isNullOrBlank()) {
+                        stateStore.updateParentCloudSession(
+                            cloud.copy(
+                                idToken = cloudFetch.refreshedToken!!,
+                                refreshToken = cloudFetch.refreshedRefreshToken?.ifBlank { cloud.refreshToken } ?: cloud.refreshToken,
+                                idTokenExpiresAtMs = if (cloudFetch.refreshedExpiresAtMs > 0L) cloudFetch.refreshedExpiresAtMs else cloud.idTokenExpiresAtMs
+                            )
+                        )
+                    }
                     val fetchedPolicy = cloudFetch.policy
                     if (cloudFetch.success && fetchedPolicy != null) {
                         stateStore.applyCloudPolicyIfNewer(fetchedPolicy, cloudFetch.message)
                     }
+                    val latestCloud = stateStore.state.value.parentCloudSession
+                    if (latestCloud != null) {
+                        val devRes = CloudSyncClient.fetchFamilyDevices(latestCloud)
+                        devRes.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
+                        if (devRes.success) stateStore.setCloudDevices(devRes.devices)
+                    }
                 }
                 val latest = stateStore.state.value
                 if (latest.childHostIp.isNotBlank()) {
-                    if (latest.policy.version > latest.lastAppliedChildVersion) {
+                    if (latest.policy.version > latest.enforcedPolicyVersion) {
                         val pushRes = syncClient.pushPolicyToChild(
                             hostIp = latest.childHostIp,
                             port = latest.childPort,
                             policy = latest.policy,
-                            hmacSecretHex = latest.invite.hmacSecretHex
+                            hmacSecretHex = latest.invite.hmacSecretHex,
+                            familyId = latest.familyId
                         )
                         if (pushRes.success) {
-                            stateStore.markPolicySynced(pushRes.appliedVersion, "Auto-synced v${pushRes.appliedVersion} over LAN")
+                            stateStore.markPolicySynced(
+                                pushRes.appliedVersion,
+                                pushRes.receivedVersion,
+                                pushRes.enforcedVersion,
+                                pushRes.message
+                            )
                         }
                     }
                     val telRes = syncClient.fetchTelemetryFromChild(
                         hostIp = latest.childHostIp,
                         port = latest.childPort,
-                        hmacSecretHex = latest.invite.hmacSecretHex
+                        hmacSecretHex = latest.invite.hmacSecretHex,
+                        familyId = latest.familyId
                     )
-                    if (telRes.success && telRes.telemetry != null) {
-                        stateStore.updateTelemetry(telRes.telemetry, "Auto-synced telemetry (${telRes.telemetry.childName})")
+                    val fetchedTel = telRes.telemetry
+                    if (telRes.success && fetchedTel != null) {
+                        stateStore.updateTelemetry(fetchedTel, "Encrypted LAN synced (${fetchedTel.childName})")
                     }
                 }
             } catch (_: Throwable) {
@@ -167,13 +219,37 @@ fun ParentAppRoot() {
         scope.launch {
             isSyncing = true
             try {
+                if (pushPolicy) {
+                    publishPendingPolicyIfNeeded()
+                }
                 val snapshot = stateStore.state.value
-                val cloud = snapshot.cloudSession
+                val cloud = snapshot.parentCloudSession
                 if (cloud != null) {
                     val cloudRes = CloudSyncClient.fetchChildPolicy(cloud)
+                    if (!cloudRes.refreshedToken.isNullOrBlank()) {
+                        stateStore.updateParentCloudSession(
+                            cloud.copy(
+                                idToken = cloudRes.refreshedToken!!,
+                                refreshToken = cloudRes.refreshedRefreshToken?.ifBlank { cloud.refreshToken } ?: cloud.refreshToken,
+                                idTokenExpiresAtMs = if (cloudRes.refreshedExpiresAtMs > 0L) cloudRes.refreshedExpiresAtMs else cloud.idTokenExpiresAtMs
+                            )
+                        )
+                    }
                     val fetchedPolicy = cloudRes.policy
                     if (cloudRes.success && fetchedPolicy != null) {
                         stateStore.applyCloudPolicyIfNewer(fetchedPolicy, cloudRes.message)
+                    }
+                    val freshCloud = stateStore.state.value.parentCloudSession
+                    if (freshCloud != null) {
+                        val devRes = CloudSyncClient.fetchFamilyDevices(freshCloud)
+                        devRes.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
+                        if (devRes.success) stateStore.setCloudDevices(devRes.devices)
+
+                        val histRes = CloudSyncClient.fetchPolicyHistory(freshCloud, stateStore.state.value.childId)
+                        histRes.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
+                        if (histRes.success && histRes.history.isNotEmpty()) {
+                            stateStore.setPolicyHistory(histRes.history)
+                        }
                     }
                 }
 
@@ -182,7 +258,7 @@ fun ParentAppRoot() {
                 val port = latest.childPort
                 if (host.isBlank()) {
                     if (cloud == null) {
-                        stateStore.setSyncStatus("Connect Child phone on the Devices tab first (or link Cloud / use Policy QR).", isError = true)
+                        stateStore.setSyncStatus("Connect Child phone on Devices tab first (or link Cloud / use Policy QR).", isError = true)
                     }
                     return@launch
                 }
@@ -192,10 +268,16 @@ fun ParentAppRoot() {
                         hostIp = host,
                         port = port,
                         policy = latest.policy,
-                        hmacSecretHex = latest.invite.hmacSecretHex
+                        hmacSecretHex = latest.invite.hmacSecretHex,
+                        familyId = latest.familyId
                     )
                     if (pushRes.success) {
-                        stateStore.markPolicySynced(pushRes.appliedVersion, pushRes.message)
+                        stateStore.markPolicySynced(
+                            pushRes.appliedVersion,
+                            pushRes.receivedVersion,
+                            pushRes.enforcedVersion,
+                            pushRes.message
+                        )
                     } else {
                         stateStore.setSyncStatus(pushRes.message, isError = true)
                     }
@@ -204,13 +286,43 @@ fun ParentAppRoot() {
                     val telRes = syncClient.fetchTelemetryFromChild(
                         hostIp = host,
                         port = port,
-                        hmacSecretHex = latest.invite.hmacSecretHex
+                        hmacSecretHex = latest.invite.hmacSecretHex,
+                        familyId = latest.familyId
                     )
-                    if (telRes.success && telRes.telemetry != null) {
-                        stateStore.updateTelemetry(telRes.telemetry, telRes.message)
+                    val fetchedTel = telRes.telemetry
+                    if (telRes.success && fetchedTel != null) {
+                        stateStore.updateTelemetry(fetchedTel, telRes.message)
                     } else if (!pushPolicy) {
                         stateStore.setSyncStatus(telRes.message, isError = true)
                     }
+                }
+            } finally {
+                isSyncing = false
+            }
+        }
+    }
+
+    fun issueCloudChildPairingSession() {
+        val cloud = stateStore.state.value.parentCloudSession
+        if (cloud == null) {
+            stateStore.setSyncStatus("Link your Guardian Web Cloud token (FGPARENT2:) first to issue a 15-min cloud Child pairing QR.", isError = true)
+            return
+        }
+        scope.launch {
+            isSyncing = true
+            try {
+                val res = CloudSyncClient.createPairingSession(
+                    parentSession = cloud,
+                    childId = stateStore.state.value.childId,
+                    childName = stateStore.state.value.childName
+                )
+                res.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
+                val payload = res.payload
+                if (res.success && payload != null) {
+                    stateStore.setActiveChildPairingPayload(payload)
+                    stateStore.setSyncStatus(res.message)
+                } else {
+                    stateStore.setSyncStatus(res.message, isError = true)
                 }
             } finally {
                 isSyncing = false
@@ -229,27 +341,36 @@ fun ParentAppRoot() {
                     return@launch
                 }
                 if (!ping.paired) {
-                    stateStore.setSyncStatus("Reached ${ping.childName} at $host:$port — pair the Child phone using QR or 6-digit PIN first.", isError = true)
+                    stateStore.setSyncStatus("Reached ${ping.childName} at $host:$port — pair the Child phone using QR or 6-digit code first.", isError = true)
                     return@launch
                 }
+                val latest = stateStore.state.value
                 val pushRes = syncClient.pushPolicyToChild(
                     hostIp = host,
                     port = port,
-                    policy = stateStore.state.value.policy,
-                    hmacSecretHex = stateStore.state.value.invite.hmacSecretHex
+                    policy = latest.policy,
+                    hmacSecretHex = latest.invite.hmacSecretHex,
+                    familyId = latest.familyId
                 )
                 if (pushRes.success) {
-                    stateStore.markPolicySynced(pushRes.appliedVersion, pushRes.message)
+                    stateStore.markPolicySynced(
+                        pushRes.appliedVersion,
+                        pushRes.receivedVersion,
+                        pushRes.enforcedVersion,
+                        pushRes.message
+                    )
                 } else {
                     stateStore.setSyncStatus(pushRes.message, isError = true)
                 }
                 val telRes = syncClient.fetchTelemetryFromChild(
                     hostIp = host,
                     port = port,
-                    hmacSecretHex = stateStore.state.value.invite.hmacSecretHex
+                    hmacSecretHex = latest.invite.hmacSecretHex,
+                    familyId = latest.familyId
                 )
-                if (telRes.success && telRes.telemetry != null) {
-                    stateStore.updateTelemetry(telRes.telemetry, telRes.message)
+                val fetchedTel = telRes.telemetry
+                if (telRes.success && fetchedTel != null) {
+                    stateStore.updateTelemetry(fetchedTel, telRes.message)
                 }
             } finally {
                 isSyncing = false
@@ -260,20 +381,33 @@ fun ParentAppRoot() {
     fun revokeChildNow() {
         val snapshot = stateStore.state.value
         val host = snapshot.childHostIp
+        val cloud = snapshot.parentCloudSession
+        val cloudDev = snapshot.activeCloudDevice
         scope.launch {
             isSyncing = true
             try {
+                var cloudMsg = ""
+                if (cloud != null && cloudDev != null) {
+                    val revRes = CloudSyncClient.revokeDeviceInCloud(
+                        parentSession = cloud,
+                        deviceId = cloudDev.deviceId,
+                        deviceAuthUid = cloudDev.deviceAuthUid
+                    )
+                    cloudMsg = revRes.message
+                }
                 if (host.isNotBlank()) {
                     val res = syncClient.revokeChildDevice(
                         hostIp = host,
                         port = snapshot.childPort,
-                        hmacSecretHex = snapshot.invite.hmacSecretHex
+                        hmacSecretHex = snapshot.invite.hmacSecretHex,
+                        familyId = snapshot.familyId
                     )
-                    stateStore.clearActiveChildDeviceAfterRevoke(
-                        if (res.success) res.message else "Device unlinked locally (${res.message})"
-                    )
+                    val combined = listOf(cloudMsg, res.message).filter { it.isNotBlank() }.joinToString(" · ")
+                    stateStore.clearActiveChildDeviceAfterRevoke(combined.ifBlank { "Device revoked" })
                 } else {
-                    stateStore.clearActiveChildDeviceAfterRevoke("Child device unlinked locally")
+                    stateStore.clearActiveChildDeviceAfterRevoke(
+                        cloudMsg.ifBlank { "Child device unlinked locally" }
+                    )
                 }
             } finally {
                 isSyncing = false
@@ -283,24 +417,27 @@ fun ParentAppRoot() {
 
     fun handleExtraTimeDecision(req: OfflineExtraTimeRequest, approved: Boolean, minutes: Int) {
         stateStore.recordLocalExtraTimeGrant(req, approved, minutes)
-        val host = stateStore.state.value.childHostIp
-        if (host.isNotBlank()) {
-            scope.launch {
-                isSyncing = true
-                try {
+        val latest = stateStore.state.value
+        val host = latest.childHostIp
+        scope.launch {
+            isSyncing = true
+            try {
+                publishPendingPolicyIfNeeded()
+                if (host.isNotBlank()) {
                     val res = syncClient.sendExtraTimeDecision(
                         hostIp = host,
-                        port = stateStore.state.value.childPort,
+                        port = latest.childPort,
                         requestId = req.requestId,
                         approved = approved,
                         packageName = req.packageName,
                         minutesGranted = minutes,
-                        hmacSecretHex = stateStore.state.value.invite.hmacSecretHex
+                        hmacSecretHex = latest.invite.hmacSecretHex,
+                        familyId = latest.familyId
                     )
                     stateStore.setSyncStatus(res.message, isError = !res.success)
-                } finally {
-                    isSyncing = false
                 }
+            } finally {
+                isSyncing = false
             }
         }
     }
@@ -329,7 +466,7 @@ fun ParentAppRoot() {
             containerColor = FamilyGuardColors.NeutralBackground,
             topBar = {
                 ParentTopBar(
-                    title = "FamilyGuard v2 • ${currentDestination.title}",
+                    title = "FamilyGuard v2.1 · ${currentDestination.title}",
                     selectedChildName = uiState.childName,
                     onNotificationClick = { currentDestination = ParentDestination.Requests }
                 )
@@ -347,7 +484,6 @@ fun ParentAppRoot() {
                     .fillMaxSize()
                     .padding(padding)
             ) {
-                // Multi-child quick switcher bar
                 MultiChildSwitcherBar(
                     uiState = uiState,
                     onSelectChild = { stateStore.selectChild(it) },
@@ -362,16 +498,13 @@ fun ParentAppRoot() {
                             onSyncNow = { syncNow(pushPolicy = true, pullTelemetry = true) },
                             onToggleInstantLock = { locked ->
                                 stateStore.toggleInstantLock(locked)
-                                if (stateStore.state.value.childHostIp.isNotBlank()) {
-                                    syncNow(pushPolicy = true, pullTelemetry = true)
-                                }
+                                syncNow(pushPolicy = true, pullTelemetry = true)
                             },
                             onGrantDirectBonus = { mins ->
                                 stateStore.grantDirectBonus(mins)
-                                if (stateStore.state.value.childHostIp.isNotBlank()) {
-                                    syncNow(pushPolicy = true, pullTelemetry = true)
-                                }
+                                syncNow(pushPolicy = true, pullTelemetry = true)
                             },
+                            onOpenPolicyHistory = { showPolicyHistoryDialog = true },
                             onGoToDevices = { currentDestination = ParentDestination.Devices },
                             onGoToRules = { currentDestination = ParentDestination.Rules },
                             onGoToAudit = { currentDestination = ParentDestination.Settings }
@@ -383,6 +516,7 @@ fun ParentAppRoot() {
                             isDiscovering = isDiscovering,
                             isSyncing = isSyncing,
                             onRegenerateInvite = { stateStore.regeneratePairingInvite() },
+                            onIssueCloudChildPairing = { issueCloudChildPairingSession() },
                             onRefreshDiscovery = {
                                 syncClient.stopDiscovery()
                                 syncClient.startDiscovery()
@@ -434,9 +568,7 @@ fun ParentAppRoot() {
                             onUpdateNames = { fam, child -> stateStore.updateProfileNames(fam, child) },
                             onUpdateGuardianPin = { pin ->
                                 stateStore.updateGuardianPin(pin)
-                                if (stateStore.state.value.childHostIp.isNotBlank()) {
-                                    syncNow(pushPolicy = true, pullTelemetry = false)
-                                }
+                                syncNow(pushPolicy = true, pullTelemetry = false)
                             },
                             onRemoveActiveChild = { stateStore.removeChild(uiState.selectedChildId) },
                             onResetFamily = { stateStore.resetFamily() }
@@ -450,6 +582,20 @@ fun ParentAppRoot() {
             SignedPolicyQrDialog(
                 uiState = uiState,
                 onDismiss = { showPolicyQrDialog = false }
+            )
+        }
+
+        if (showPolicyHistoryDialog) {
+            PolicyHistoryDialog(
+                childName = uiState.childName,
+                currentVersion = uiState.policy.version,
+                history = uiState.policyHistory.filter { it.childId == uiState.childId || it.childId.isBlank() },
+                onDismiss = { showPolicyHistoryDialog = false },
+                onRestore = { entry ->
+                    stateStore.rollbackToRevision(entry)
+                    showPolicyHistoryDialog = false
+                    syncNow(pushPolicy = true, pullTelemetry = false)
+                }
             )
         }
 
@@ -602,7 +748,7 @@ private fun GuardianOnboardingScreen(
                         OutlinedTextField(
                             value = cloudTokenInput,
                             onValueChange = { cloudTokenInput = it },
-                            label = { Text("FGCLOUD2 Token (Optional)") },
+                            label = { Text("Guardian FGPARENT2: Token (Optional)") },
                             modifier = Modifier.fillMaxWidth(),
                             maxLines = 2
                         )
@@ -653,7 +799,9 @@ private fun GuardianOnboardingScreen(
                                     guardianPin,
                                     childName,
                                     selectedAgeBand,
-                                    cloudTokenInput.trim().takeIf { it.startsWith("FGCLOUD2:") }
+                                    cloudTokenInput.trim().takeIf {
+                                        it.startsWith("FGPARENT2:") || it.startsWith("FGCLOUD2:")
+                                    }
                                 )
                             },
                             enabled = canProceed,
@@ -790,6 +938,7 @@ private fun ParentHomeScreen(
     onSyncNow: () -> Unit,
     onToggleInstantLock: (Boolean) -> Unit,
     onGrantDirectBonus: (Int) -> Unit,
+    onOpenPolicyHistory: () -> Unit,
     onGoToDevices: () -> Unit,
     onGoToRules: () -> Unit,
     onGoToAudit: () -> Unit
@@ -804,7 +953,66 @@ private fun ParentHomeScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Anti-Tamper Alert Banner (if any critical event recorded)
+        if (uiState.isPrivateDnsRiskActive) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFEF3C7))
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFB45309))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Private DNS Bypass Risk Detected",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFB45309)
+                            )
+                            Text(
+                                text = "Android Private DNS is enabled on ${uiState.childName}'s phone and may bypass local UDP 53 web filtering.",
+                                fontSize = 11.sp,
+                                color = Color(0xFF92400E)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (uiState.isHeartbeatMissing) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.ErrorSurface)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = FamilyGuardColors.ErrorText)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Child Heartbeat Missing (>10 min)",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = FamilyGuardColors.ErrorText
+                            )
+                            Text(
+                                text = "Child device may be offline, powered off, or restricted by OEM battery optimization.",
+                                fontSize = 11.sp,
+                                color = FamilyGuardColors.ErrorText
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (latestCriticalAlert != null) {
             item {
                 Card(
@@ -828,7 +1036,7 @@ private fun ParentHomeScreen(
                                 color = FamilyGuardColors.ErrorText
                             )
                             Text(
-                                text = "${latestCriticalAlert.details} • Tap to view Audit Log",
+                                text = "${latestCriticalAlert.details} · Tap to view Audit Log",
                                 fontSize = 11.sp,
                                 color = FamilyGuardColors.ErrorText
                             )
@@ -838,13 +1046,13 @@ private fun ParentHomeScreen(
             }
         }
 
-        // Sync & Device Health Header Card
+        // Connectivity vs Policy Lifecycle Header Card
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
                 colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
             ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -858,20 +1066,21 @@ private fun ParentHomeScreen(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = buildString {
-                                    append(if (uiState.cloudSession != null) "Hybrid Cloud + LAN Auto-Sync" else "LAN Auto-Sync (25s)")
-                                    append(" • Policy v${policy.version}")
-                                },
+                                text = "Connectivity: ${uiState.connectivityLabel}",
                                 fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = FamilyGuardColors.AccentBlue
+                            )
+                            Text(
+                                text = "Policy Lifecycle: Published v${policy.version} · Received v${uiState.receivedPolicyVersion} · Enforced v${uiState.enforcedPolicyVersion}",
+                                fontSize = 11.sp,
                                 color = FamilyGuardColors.SecondaryText
                             )
-                            if (uiState.childHostIp.isNotBlank()) {
-                                Text(
-                                    text = "LAN Peer: ${uiState.childHostIp}:${uiState.childPort}",
-                                    fontSize = 11.sp,
-                                    color = FamilyGuardColors.MutedText
-                                )
-                            }
+                            Text(
+                                text = "Mode: ${uiState.activeProvisioningMode.replace("_", " ")}",
+                                fontSize = 11.sp,
+                                color = FamilyGuardColors.MutedText
+                            )
                         }
                         StatusChip(status = uiState.enforcementStatus)
                     }
@@ -879,7 +1088,7 @@ private fun ParentHomeScreen(
                     Text(
                         text = uiState.syncStatusMessage,
                         fontSize = 12.sp,
-                        color = FamilyGuardColors.AccentBlue,
+                        color = FamilyGuardColors.SecondaryText,
                         fontWeight = FontWeight.Medium
                     )
 
@@ -901,16 +1110,21 @@ private fun ParentHomeScreen(
                                 Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                             }
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (isSyncing) "Syncing..." else "Sync Now", fontSize = 13.sp)
+                            Text(if (isSyncing) "Syncing..." else "Sync Now", fontSize = 12.sp)
+                        }
+
+                        OutlinedButton(
+                            onClick = onOpenPolicyHistory,
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("History", fontSize = 12.sp)
                         }
 
                         OutlinedButton(
                             onClick = onGoToDevices,
                             shape = RoundedCornerShape(10.dp)
                         ) {
-                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Devices", fontSize = 13.sp)
+                            Text("Devices", fontSize = 12.sp)
                         }
                     }
                 }
@@ -1141,6 +1355,7 @@ private fun ParentDevicesScreen(
     isDiscovering: Boolean,
     isSyncing: Boolean,
     onRegenerateInvite: () -> Unit,
+    onIssueCloudChildPairing: () -> Unit,
     onRefreshDiscovery: () -> Unit,
     onConnectPeer: (hostIp: String, port: Int) -> Unit,
     onRevokeChild: () -> Unit,
@@ -1156,13 +1371,19 @@ private fun ParentDevicesScreen(
     val qrString = remember(uiState.invite) { uiState.invite.toQrString() }
     val qrBitmap = remember(qrString) { QrCodeGenerator.generateQrBitmap(qrString, 560) }
 
+    val cloudChildPair = uiState.activeChildPairingPayload
+    val cloudChildQrStr = remember(cloudChildPair) { cloudChildPair?.toQrString() }
+    val cloudChildQrBmp = remember(cloudChildQrStr) {
+        cloudChildQrStr?.let { QrCodeGenerator.generateQrBitmap(it, 560) }
+    }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Hybrid Cloud Sync Card
+        // Guardian-Only Renewable Cloud Sync Card + 15-Min Child Pairing Session Issuer
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -1170,27 +1391,75 @@ private fun ParentDevicesScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Hybrid Cloud Firestore Sync",
+                        text = "Guardian Cloud Session (Renewable Auth)",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = FamilyGuardColors.PrimaryNavy
                     )
-                    val cloud = uiState.cloudSession
+                    val cloud = uiState.parentCloudSession
                     if (cloud != null) {
                         Text(
-                            text = "CONNECTED • Project ${cloud.projectId} • Family ${cloud.familyName}",
+                            text = "CONNECTED · ${cloud.projectId} · ${cloud.familyName}${if (cloud.refreshToken.isNotBlank()) " · Auto-Refresh Active" else ""}",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = FamilyGuardColors.StatusEnforcedText
                         )
                         Text(
-                            text = "Child policy changes made on the Live Cloud Web Console sync automatically every 25 seconds alongside direct LAN Wi-Fi.",
+                            text = "Policy edits publish directly to Cloud Firestore with immutable revision history and sync over AES-256-GCM LAN.",
                             fontSize = 11.sp,
                             color = FamilyGuardColors.SecondaryText
                         )
+                        Button(
+                            onClick = onIssueCloudChildPairing,
+                            enabled = !isSyncing,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.AccentBlue)
+                        ) {
+                            Text("Generate 15-Min Single-Use Child Pairing QR (FGCHILD21)")
+                        }
+
+                        if (cloudChildPair != null && cloudChildQrBmp != null) {
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Isolated Cloud Child Pairing QR (Expires in 15m)",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = FamilyGuardColors.PrimaryNavy
+                                )
+                                Text(
+                                    text = "Single-use proof-of-secret code: ${cloudChildPair.sixDigitCode} · Zero Guardian credentials included",
+                                    fontSize = 11.sp,
+                                    color = FamilyGuardColors.SecondaryText
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(210.dp)
+                                        .border(2.dp, FamilyGuardColors.AccentBlue, RoundedCornerShape(12.dp))
+                                        .padding(8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Image(
+                                        bitmap = cloudChildQrBmp.asImageBitmap(),
+                                        contentDescription = "Isolated Child Cloud Pairing QR",
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { clipboard.setText(AnnotatedString(cloudChildQrStr!!)) }
+                                ) {
+                                    Text("Copy FGCHILD21 Token", fontSize = 12.sp)
+                                }
+                            }
+                        }
                     } else {
                         Text(
-                            text = "Paste an FGCLOUD2 token from the FamilyGuard Live Cloud Web Console to enable cross-network Firebase sync.",
+                            text = "Paste a Guardian-only FGPARENT2: token from the FamilyGuard Web Console to enable direct cloud publishing and single-use Child pairing.",
                             fontSize = 12.sp,
                             color = FamilyGuardColors.SecondaryText
                         )
@@ -1201,7 +1470,7 @@ private fun ParentDevicesScreen(
                             cloudTokenInput = it
                             cloudTokenError = null
                         },
-                        label = { Text("Paste FGCLOUD2 Token") },
+                        label = { Text("Paste Guardian FGPARENT2: Token") },
                         modifier = Modifier.fillMaxWidth(),
                         maxLines = 2
                     )
@@ -1225,13 +1494,13 @@ private fun ParentDevicesScreen(
                                     cloudTokenInput = ""
                                     cloudTokenError = null
                                 } else {
-                                    cloudTokenError = "Invalid FGCLOUD2 token. Copy the full token from Web Console → Pair Android APKs."
+                                    cloudTokenError = "Invalid token. Copy FGPARENT2: from Web Console → Link Parent Android."
                                 }
                             },
                             enabled = cloudTokenInput.isNotBlank(),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("Link Cloud", fontSize = 12.sp)
+                            Text("Link Guardian Cloud", fontSize = 12.sp)
                         }
                     }
                 }
@@ -2303,16 +2572,17 @@ private fun ParentSettingsScreen(
                         color = FamilyGuardColors.StatusEnforcedText,
                         fontWeight = FontWeight.Medium
                     )
-                    Text("Family ID: ${uiState.familyId} • Children: ${uiState.children.size}", fontSize = 12.sp, color = FamilyGuardColors.SecondaryText)
-                    Text("Policy Version: v${uiState.policy.version} (Child Applied: v${uiState.lastAppliedChildVersion})", fontSize = 12.sp, color = FamilyGuardColors.SecondaryText)
+                    Text("Family ID: ${uiState.familyId} · Children: ${uiState.children.size}", fontSize = 12.sp, color = FamilyGuardColors.SecondaryText)
+                    Text("Policy Lifecycle: Published v${uiState.policy.version} · Received v${uiState.receivedPolicyVersion} · Enforced v${uiState.enforcedPolicyVersion}", fontSize = 12.sp, color = FamilyGuardColors.SecondaryText)
                     Text(
                         text = "SHA-256: ${uiState.policy.checksumSha256().take(24)}...",
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         color = FamilyGuardColors.MutedText
                     )
+                    Text("Keystore Storage: ${if (uiState.keystoreBacked) "AndroidKeyStore AES-256-GCM" else "Local Private"} · LAN: AES-256-GCM + Replay Guard", fontSize = 11.sp, color = FamilyGuardColors.SecondaryText)
                     Text("Child LAN Endpoint: ${uiState.childHostIp.ifBlank { "Not configured" }}:${uiState.childPort}", fontSize = 12.sp, color = FamilyGuardColors.SecondaryText)
-                    Text("Cloud Session: ${uiState.cloudSession?.projectId ?: "Offline LAN Only"}", fontSize = 12.sp, color = FamilyGuardColors.SecondaryText)
+                    Text("Cloud Session: ${uiState.parentCloudSession?.projectId ?: "Offline LAN Only"}", fontSize = 12.sp, color = FamilyGuardColors.SecondaryText)
                 }
             }
         }
@@ -2425,3 +2695,94 @@ private fun SignedPolicyQrDialog(
         }
     }
 }
+
+@Composable
+private fun PolicyHistoryDialog(
+    childName: String,
+    currentVersion: Int,
+    history: List<PolicyHistoryEntry>,
+    onDismiss: () -> Unit,
+    onRestore: (PolicyHistoryEntry) -> Unit
+) {
+    val timeFmt = remember { SimpleDateFormat("dd MMM HH:mm", Locale.getDefault()) }
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite),
+            modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp)
+        ) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Policy History & Rollback ($childName)",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = FamilyGuardColors.PrimaryNavy
+                )
+                Text(
+                    text = "Active version: v$currentVersion. Restoring a prior snapshot publishes a new immutable version (v${currentVersion + 1}).",
+                    fontSize = 11.sp,
+                    color = FamilyGuardColors.SecondaryText
+                )
+                if (history.isEmpty()) {
+                    Text(
+                        text = "No revisions recorded yet. Edit any rule or tap Sync Now to load cloud revision history.",
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.MutedText,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(history.take(15)) { entry ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(FamilyGuardColors.NeutralBackground, RoundedCornerShape(10.dp))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "v${entry.version} · ${entry.publishedByActor}",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = FamilyGuardColors.PrimaryNavy
+                                    )
+                                    Text(
+                                        text = timeFmt.format(Date(entry.createdAtMillis)),
+                                        fontSize = 10.sp,
+                                        color = FamilyGuardColors.MutedText
+                                    )
+                                }
+                                Text(entry.summary, fontSize = 12.sp, color = FamilyGuardColors.BodyText)
+                                Text(
+                                    text = "Daily: ${entry.dailyTotalLimitMinutes}m · Bedtime: ${if (entry.bedtimeEnabled) "${entry.bedtimeWeekdayStart}–${entry.bedtimeWeekdayEnd}" else "Off"} · VPN: ${if (entry.vpnFilterEnabled) "On" else "Off"}",
+                                    fontSize = 11.sp,
+                                    color = FamilyGuardColors.SecondaryText
+                                )
+                                if (entry.version != currentVersion) {
+                                    OutlinedButton(
+                                        onClick = { onRestore(entry) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("Restore v${entry.version} as v${currentVersion + 1}", fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
+                    Text("Close")
+                }
+            }
+        }
+    }
+}
+

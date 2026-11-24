@@ -9,150 +9,773 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 data class CloudPolicyFetchResult(
     val success: Boolean,
     val policy: OfflinePolicySnapshot? = null,
     val guardianPinHash: String? = null,
+    val refreshedToken: String? = null,
+    val refreshedRefreshToken: String? = null,
+    val refreshedExpiresAtMs: Long = 0L,
     val message: String = ""
 )
 
 data class CloudSyncResult(
     val success: Boolean,
+    val statusCode: Int = 0,
+    val revoked: Boolean = false,
+    val refreshedToken: String? = null,
+    val refreshedRefreshToken: String? = null,
+    val refreshedExpiresAtMs: Long = 0L,
+    val message: String = ""
+)
+
+data class AuthTokenResult(
+    val success: Boolean,
+    val uid: String = "",
+    val idToken: String = "",
+    val refreshToken: String = "",
+    val expiresAtMs: Long = 0L,
+    val errorCode: String = "",
+    val message: String = ""
+)
+
+data class PairingSessionIssueResult(
+    val success: Boolean,
+    val payload: ChildPairingPayload? = null,
+    val refreshedSession: ParentCloudSession? = null,
+    val message: String = ""
+)
+
+data class PairingClaimResult(
+    val success: Boolean,
+    val childSession: ChildDeviceCloudSession? = null,
+    val anonymousAuthDisabled: Boolean = false,
+    val message: String = ""
+)
+
+data class PolicyPublishResult(
+    val success: Boolean,
+    val refreshedSession: ParentCloudSession? = null,
+    val message: String = ""
+)
+
+data class PolicyHistoryFetchResult(
+    val success: Boolean,
+    val history: List<PolicyHistoryEntry> = emptyList(),
+    val refreshedSession: ParentCloudSession? = null,
+    val message: String = ""
+)
+
+data class FamilyDevicesFetchResult(
+    val success: Boolean,
+    val devices: List<CloudDeviceStatus> = emptyList(),
+    val refreshedSession: ParentCloudSession? = null,
     val message: String = ""
 )
 
 /**
- * Lightweight HTTPS Firestore REST v1 client used by both Parent and Child v2.0 APKs
- * when a Hybrid CloudSyncSession is linked from the FamilyGuard Web Console.
- * Uses server-validated REQUEST_TIME transforms so all writes pass hardened firestore.rules.
+ * Renewable HTTPS Firebase Auth REST + Firestore REST v1 client for FamilyGuard v2.1.
+ * - Parent Android uses ParentCloudSession (Guardian UID + renewable refresh token) for direct
+ *   cloud policy publishing, immutable policies/ history, 15-min pairing issuance, and revocation.
+ * - Child Android uses ChildDeviceCloudSession (isolated Anonymous deviceAuthUid + renewable
+ *   refresh token) with zero Guardian credentials ever stored on Child.
  */
 object CloudSyncClient {
 
-    private const val TIMEOUT_MS = 6000
+    private const val TIMEOUT_MS = 8000
+    private const val REFRESH_BUFFER_MS = 180_000L
+    const val AGENT_VERSION = "v2.1.0-secure-hybrid"
 
-    private fun docPath(session: CloudSyncSession, relative: String): String {
-        return "projects/${session.projectId}/databases/${session.databaseId}/documents/$relative"
-    }
+    private fun docPath(projectId: String, databaseId: String, relative: String): String =
+        "projects/$projectId/databases/$databaseId/documents/$relative"
 
-    private fun baseUrl(session: CloudSyncSession): String {
-        return "https://firestore.googleapis.com/v1/projects/${session.projectId}/databases/${session.databaseId}/documents"
-    }
+    private fun baseUrl(projectId: String, databaseId: String): String =
+        "https://firestore.googleapis.com/v1/projects/$projectId/databases/$databaseId/documents"
 
-    suspend fun fetchChildPolicy(session: CloudSyncSession): CloudPolicyFetchResult = withContext(Dispatchers.IO) {
+    // -------------------------------------------------------------------------
+    // Firebase Auth REST: Anonymous Sign-In & Renewable Refresh Token Exchange
+    // -------------------------------------------------------------------------
+
+    suspend fun signInAnonymously(apiKey: String): AuthTokenResult = withContext(Dispatchers.IO) {
         try {
-            val childUrl = URL("${baseUrl(session)}/families/${session.familyId}/children/${session.childId}")
-            val (code, body) = executeRequest(childUrl, "GET", session.idToken, null)
-            if (code != 200) {
-                return@withContext CloudPolicyFetchResult(false, message = "Cloud fetch HTTP $code")
-            }
-            val root = JSONObject(body)
-            val fields = root.optJSONObject("fields")
-                ?: return@withContext CloudPolicyFetchResult(false, message = "Empty child policy document")
-
-            // Optionally fetch family doc to refresh guardianPinHash
-            var pinHash = session.guardianPinHash
-            try {
-                val famUrl = URL("${baseUrl(session)}/families/${session.familyId}")
-                val (fCode, fBody) = executeRequest(famUrl, "GET", session.idToken, null)
-                if (fCode == 200) {
-                    val fFields = JSONObject(fBody).optJSONObject("fields")
-                    val fetchedPin = fsString(fFields, "guardianPinHash")
-                    if (fetchedPin != null) pinHash = fetchedPin
-                }
-            } catch (_: Throwable) {
-            }
-
-            val catLimits = mutableMapOf(
-                "GAMES" to 45,
-                "SOCIAL" to 30,
-                "ENTERTAINMENT" to 45,
-                "EDUCATION" to 120
+            val url = URL("https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=$apiKey")
+            val (code, body) = executeRawRequest(
+                url = url,
+                method = "POST",
+                headers = mapOf("Content-Type" to "application/json"),
+                body = "{\"returnSecureToken\":true}"
             )
-            val catMap = fields.optJSONObject("categoryLimits")?.optJSONObject("mapValue")?.optJSONObject("fields")
-            if (catMap != null) {
-                listOf("GAMES", "SOCIAL", "ENTERTAINMENT", "EDUCATION").forEach { key ->
-                    fsInt(catMap, key)?.let { catLimits[key] = it }
-                }
-            }
-
-            val appRules = mutableListOf<OfflineAppRule>()
-            val rulesArr = fields.optJSONObject("appRules")?.optJSONObject("arrayValue")?.optJSONArray("values")
-            if (rulesArr != null) {
-                for (i in 0 until rulesArr.length()) {
-                    val m = rulesArr.optJSONObject(i)?.optJSONObject("mapValue")?.optJSONObject("fields") ?: continue
-                    val pkg = fsString(m, "packageName") ?: continue
-                    appRules.add(
-                        OfflineAppRule(
-                            packageName = pkg,
-                            appName = fsString(m, "appName") ?: pkg,
-                            category = fsString(m, "category") ?: "GENERAL",
-                            dailyLimitMinutes = fsInt(m, "dailyLimitMinutes"),
-                            blocked = fsBool(m, "blocked") ?: false
-                        )
+            val json = runCatching { JSONObject(body) }.getOrNull()
+            if (code in 200..299 && json != null) {
+                val uid = json.optString("localId", "")
+                val idToken = json.optString("idToken", "")
+                val refreshToken = json.optString("refreshToken", "")
+                val expiresIn = json.optString("expiresIn", "3600").toLongOrNull() ?: 3600L
+                if (uid.isNotBlank() && idToken.isNotBlank() && refreshToken.isNotBlank()) {
+                    return@withContext AuthTokenResult(
+                        success = true,
+                        uid = uid,
+                        idToken = idToken,
+                        refreshToken = refreshToken,
+                        expiresAtMs = System.currentTimeMillis() + (expiresIn * 1000L),
+                        message = "Isolated Child device identity provisioned"
                     )
                 }
             }
-
-            val blockedDomains = fsStringList(fields, "blockedDomains")
-            val allowedDomains = fsStringList(fields, "allowedDomains")
-
-            val activeBonusMinutes = fsInt(fields, "activeBonusMinutes") ?: 0
-            val activeBonusExpiresAtMs = fsLong(fields, "activeBonusExpiresAtMs") ?: 0L
-            val grants = if (activeBonusMinutes > 0 && activeBonusExpiresAtMs > System.currentTimeMillis()) {
-                listOf(
-                    OfflineExtraTimeGrant(
-                        grantId = "cloud-bonus-$activeBonusExpiresAtMs",
-                        packageName = null,
-                        minutesGranted = activeBonusMinutes,
-                        grantedAtMillis = activeBonusExpiresAtMs - activeBonusMinutes * 60_000L,
-                        expiresAtMillis = activeBonusExpiresAtMs
-                    )
-                )
+            val errMsg = json?.optJSONObject("error")?.optString("message", "HTTP $code") ?: "HTTP $code"
+            val friendly = if (errMsg.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) ||
+                errMsg.contains("ADMIN_ONLY_OPERATION", ignoreCase = true)
+            ) {
+                "Anonymous Sign-In is disabled in Firebase Console. Enable Authentication -> Sign-in method -> Anonymous for isolated Child cloud pairing, or use encrypted LAN sync."
             } else {
-                emptyList()
+                "Child auth failed: $errMsg"
             }
-
-            val policy = OfflinePolicySnapshot(
-                version = fsInt(fields, "policyVersion") ?: 1,
-                familyId = session.familyId,
-                childId = session.childId,
-                dailyTotalLimitMinutes = fsInt(fields, "dailyTotalLimitMinutes") ?: 120,
-                instantLockActive = fsBool(fields, "instantLockActive") ?: false,
-                instantLockReason = fsString(fields, "instantLockReason")?.takeIf { it.isNotBlank() },
-                bedtimeEnabled = fsBool(fields, "bedtimeEnabled") ?: false,
-                bedtimeWeekdayStart = fsString(fields, "bedtimeWeekdayStart") ?: "21:00",
-                bedtimeWeekdayEnd = fsString(fields, "bedtimeWeekdayEnd") ?: "07:00",
-                bedtimeWeekendStart = fsString(fields, "bedtimeWeekendStart") ?: "22:30",
-                bedtimeWeekendEnd = fsString(fields, "bedtimeWeekendEnd") ?: "08:00",
-                categoryLimits = catLimits,
-                appRules = appRules.ifEmpty { OfflinePolicySnapshot.defaultAppRules() },
-                customBlockedDomains = blockedDomains,
-                customAllowedDomains = allowedDomains,
-                vpnFilterEnabled = fsBool(fields, "vpnFilterEnabled") ?: true,
-                guardianPinHash = pinHash,
-                extraTimeGrants = grants,
-                issuedAtMillis = System.currentTimeMillis()
-            )
-
-            CloudPolicyFetchResult(
-                success = true,
-                policy = policy,
-                guardianPinHash = pinHash,
-                message = "Synced policy v${policy.version} from Cloud Firestore"
-            )
+            AuthTokenResult(false, errorCode = errMsg, message = friendly)
         } catch (t: Throwable) {
-            CloudPolicyFetchResult(false, message = "Cloud unreachable (${t.message ?: "offline"})")
+            AuthTokenResult(false, errorCode = "NETWORK", message = "Cloud unreachable (${t.message ?: "offline"})")
         }
     }
 
-    suspend fun pushChildTelemetry(
-        session: CloudSyncSession,
+    suspend fun refreshFirebaseIdToken(apiKey: String, refreshToken: String): AuthTokenResult =
+        withContext(Dispatchers.IO) {
+            if (apiKey.isBlank() || refreshToken.isBlank()) {
+                return@withContext AuthTokenResult(false, errorCode = "NO_REFRESH_TOKEN", message = "Missing refresh token")
+            }
+            try {
+                val url = URL("https://securetoken.googleapis.com/v1/token?key=$apiKey")
+                val form = "grant_type=refresh_token&refresh_token=${URLEncoder.encode(refreshToken, "UTF-8")}"
+                val (code, body) = executeRawRequest(
+                    url = url,
+                    method = "POST",
+                    headers = mapOf("Content-Type" to "application/x-www-form-urlencoded"),
+                    body = form
+                )
+                val json = runCatching { JSONObject(body) }.getOrNull()
+                if (code in 200..299 && json != null) {
+                    val newToken = json.optString("id_token", "")
+                    val newRefresh = json.optString("refresh_token", refreshToken)
+                    val uid = json.optString("user_id", "")
+                    val expiresIn = json.optString("expires_in", "3600").toLongOrNull() ?: 3600L
+                    if (newToken.isNotBlank()) {
+                        return@withContext AuthTokenResult(
+                            success = true,
+                            uid = uid,
+                            idToken = newToken,
+                            refreshToken = newRefresh,
+                            expiresAtMs = System.currentTimeMillis() + (expiresIn * 1000L),
+                            message = "Token refreshed"
+                        )
+                    }
+                }
+                val errMsg = json?.optJSONObject("error")?.optString("message", "HTTP $code") ?: "HTTP $code"
+                AuthTokenResult(false, errorCode = errMsg, message = "Token refresh failed ($errMsg)")
+            } catch (t: Throwable) {
+                AuthTokenResult(false, errorCode = "NETWORK", message = "Token refresh offline (${t.message})")
+            }
+        }
+
+    suspend fun ensureFreshParentSession(
+        session: ParentCloudSession,
+        forceRefresh: Boolean = false
+    ): ParentCloudSession {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh && session.idToken.isNotBlank() && session.idTokenExpiresAtMs > now + REFRESH_BUFFER_MS) {
+            return session
+        }
+        if (session.apiKey.isBlank() || session.refreshToken.isBlank()) return session
+        val refreshed = refreshFirebaseIdToken(session.apiKey, session.refreshToken)
+        return if (refreshed.success) {
+            session.copy(
+                idToken = refreshed.idToken,
+                refreshToken = refreshed.refreshToken,
+                idTokenExpiresAtMs = refreshed.expiresAtMs
+            )
+        } else {
+            session
+        }
+    }
+
+    suspend fun ensureFreshChildSession(
+        session: ChildDeviceCloudSession,
+        forceRefresh: Boolean = false
+    ): ChildDeviceCloudSession {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh && session.deviceIdToken.isNotBlank() && session.idTokenExpiresAtMs > now + REFRESH_BUFFER_MS) {
+            return session
+        }
+        if (session.apiKey.isBlank() || session.deviceRefreshToken.isBlank()) return session
+        val refreshed = refreshFirebaseIdToken(session.apiKey, session.deviceRefreshToken)
+        return if (refreshed.success) {
+            session.copy(
+                deviceIdToken = refreshed.idToken,
+                deviceRefreshToken = refreshed.refreshToken,
+                idTokenExpiresAtMs = refreshed.expiresAtMs
+            )
+        } else {
+            session
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Parent Android v2.1: Pairing Session Issuance, Direct Cloud Policy Publish,
+    // Transactional Policy History & Synchronous Device Revocation
+    // -------------------------------------------------------------------------
+
+    suspend fun createPairingSession(
+        parentSession: ParentCloudSession,
+        childId: String,
+        childName: String
+    ): PairingSessionIssueResult = withContext(Dispatchers.IO) {
+        try {
+            var active = ensureFreshParentSession(parentSession)
+            val sessionId = "pair_${System.currentTimeMillis().toString(36)}_${OfflineCryptoHelper.generateSecretHex(4)}"
+            val sixDigitCode = OfflineCryptoHelper.generateSixDigitCode()
+            val claimCodeHash = OfflineCryptoHelper.computePairingClaimHash(sessionId, sixDigitCode)
+            val expiresAtMs = System.currentTimeMillis() + 15 * 60_000L
+
+            val fullName = docPath(active.projectId, active.databaseId, "families/${active.familyId}/pairingSessions/$sessionId")
+            val fields = JSONObject()
+                .put("familyId", strVal(active.familyId))
+                .put("ownerUid", strVal(active.ownerUid))
+                .put("childId", strVal(childId))
+                .put("childName", strVal(childName.take(60)))
+                .put("claimCodeHash", strVal(claimCodeHash))
+                .put("claimProof", strVal(""))
+                .put("status", strVal("OPEN"))
+                .put("claimedByDeviceUid", strVal(""))
+                .put("claimedDeviceId", strVal(""))
+                .put("expiresAt", timestampVal(expiresAtMs))
+
+            val commitBody = JSONObject().put(
+                "writes",
+                JSONArray().put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", fullName).put("fields", fields))
+                        .put("currentDocument", JSONObject().put("exists", false))
+                        .put(
+                            "updateTransforms",
+                            JSONArray()
+                                .put(serverTimeTransform("createdAt"))
+                                .put(serverTimeTransform("updatedAt"))
+                        )
+                )
+            ).toString()
+
+            val commitUrl = URL("${baseUrl(active.projectId, active.databaseId)}:commit")
+            var (code, body) = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+            if (code == 401 && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+                code = retry.first
+                body = retry.second
+            }
+            if (code in 200..299) {
+                val payload = ChildPairingPayload(
+                    projectId = active.projectId,
+                    databaseId = active.databaseId,
+                    apiKey = active.apiKey,
+                    familyId = active.familyId,
+                    familyName = active.familyName,
+                    ownerUid = active.ownerUid,
+                    childId = childId,
+                    childName = childName,
+                    sessionId = sessionId,
+                    sixDigitCode = sixDigitCode,
+                    hmacSecretHex = active.hmacSecretHex,
+                    guardianPinHash = active.guardianPinHash,
+                    expiresAtMillis = expiresAtMs
+                )
+                PairingSessionIssueResult(
+                    success = true,
+                    payload = payload,
+                    refreshedSession = active,
+                    message = "15-minute single-use Child pairing session created"
+                )
+            } else {
+                PairingSessionIssueResult(false, refreshedSession = active, message = "Pairing create HTTP $code: ${body.take(140)}")
+            }
+        } catch (t: Throwable) {
+            PairingSessionIssueResult(false, message = "Pairing issue offline (${t.message ?: "network"})")
+        }
+    }
+
+    /**
+     * Atomically updates children/{childId} via updateMask AND appends immutable policies/{childId}_v{N}
+     * in a single Firestore :commit transaction.
+     */
+    suspend fun publishChildPolicy(
+        parentSession: ParentCloudSession,
+        childId: String,
+        displayName: String,
+        ageBand: String,
+        policy: OfflinePolicySnapshot,
+        summary: String,
+        rollbackFromVersion: Int = 0
+    ): PolicyPublishResult = withContext(Dispatchers.IO) {
+        try {
+            var active = ensureFreshParentSession(parentSession)
+            val signed = policy.signWith(active.hmacSecretHex, actor = "PARENT_ANDROID")
+            val childPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}/children/$childId")
+            val policyDocId = "${childId}_v${signed.version}_${System.currentTimeMillis().toString(36)}".take(96)
+            val policyPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}/policies/$policyDocId")
+
+            val catMap = buildCategoryLimitsValue(signed.categoryLimits)
+            val rulesArr = buildAppRulesValue(signed.appRules)
+            val blockedArr = buildStringArrayValue(signed.customBlockedDomains)
+            val allowedArr = buildStringArrayValue(signed.customAllowedDomains)
+
+            val childUpdateFields = JSONObject()
+                .put("displayName", strVal(displayName.take(60)))
+                .put("ageBand", strVal(ageBand))
+                .put("policyVersion", intVal(signed.version.coerceAtLeast(1)))
+                .put("dailyTotalLimitMinutes", intVal(signed.dailyTotalLimitMinutes.coerceIn(15, 720)))
+                .put("instantLockActive", boolVal(signed.instantLockActive))
+                .put("instantLockReason", strVal((signed.instantLockReason ?: "").take(120)))
+                .put("bedtimeEnabled", boolVal(signed.bedtimeEnabled))
+                .put("bedtimeWeekdayStart", strVal(signed.bedtimeWeekdayStart))
+                .put("bedtimeWeekdayEnd", strVal(signed.bedtimeWeekdayEnd))
+                .put("bedtimeWeekendStart", strVal(signed.bedtimeWeekendStart))
+                .put("bedtimeWeekendEnd", strVal(signed.bedtimeWeekendEnd))
+                .put("categoryLimits", catMap)
+                .put("appRules", rulesArr)
+                .put("blockedDomains", blockedArr)
+                .put("allowedDomains", allowedArr)
+                .put("vpnFilterEnabled", boolVal(signed.vpnFilterEnabled))
+                .put("guardianPinHash", strVal(signed.guardianPinHash.ifBlank { active.guardianPinHash }))
+                .put("policyChecksum", strVal(signed.policyChecksum.take(64)))
+                .put("policySignature", strVal(signed.policySignature.take(128)))
+                .put("publishedByActor", strVal("PARENT_ANDROID"))
+
+            val childMaskPaths = JSONArray().apply {
+                listOf(
+                    "displayName", "ageBand", "policyVersion", "dailyTotalLimitMinutes",
+                    "instantLockActive", "instantLockReason",
+                    "bedtimeEnabled", "bedtimeWeekdayStart", "bedtimeWeekdayEnd",
+                    "bedtimeWeekendStart", "bedtimeWeekendEnd",
+                    "categoryLimits", "appRules", "blockedDomains", "allowedDomains",
+                    "vpnFilterEnabled", "guardianPinHash",
+                    "policyChecksum", "policySignature", "publishedByActor"
+                ).forEach { put(it) }
+            }
+
+            val revisionFields = JSONObject()
+                .put("familyId", strVal(active.familyId))
+                .put("ownerUid", strVal(active.ownerUid))
+                .put("childId", strVal(childId))
+                .put("version", intVal(signed.version.coerceAtLeast(1)))
+                .put("summary", strVal(summary.ifBlank { "Policy v${signed.version} published from Parent Android" }.take(200)))
+                .put("publishedByActor", strVal("PARENT_ANDROID"))
+                .put("rollbackFromVersion", intVal(rollbackFromVersion.coerceAtLeast(0)))
+                .put("policyChecksum", strVal(signed.policyChecksum.take(64)))
+                .put("policySignature", strVal(signed.policySignature.take(128)))
+                .put("dailyTotalLimitMinutes", intVal(signed.dailyTotalLimitMinutes.coerceIn(15, 720)))
+                .put("instantLockActive", boolVal(signed.instantLockActive))
+                .put("bedtimeEnabled", boolVal(signed.bedtimeEnabled))
+                .put("bedtimeWeekdayStart", strVal(signed.bedtimeWeekdayStart))
+                .put("bedtimeWeekdayEnd", strVal(signed.bedtimeWeekdayEnd))
+                .put("bedtimeWeekendStart", strVal(signed.bedtimeWeekendStart))
+                .put("bedtimeWeekendEnd", strVal(signed.bedtimeWeekendEnd))
+                .put("categoryLimits", catMap)
+                .put("appRules", rulesArr)
+                .put("blockedDomains", blockedArr)
+                .put("allowedDomains", allowedArr)
+                .put("vpnFilterEnabled", boolVal(signed.vpnFilterEnabled))
+
+            val writes = JSONArray()
+                .put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", childPath).put("fields", childUpdateFields))
+                        .put("updateMask", JSONObject().put("fieldPaths", childMaskPaths))
+                        .put("updateTransforms", JSONArray().put(serverTimeTransform("updatedAt")))
+                )
+                .put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", policyPath).put("fields", revisionFields))
+                        .put("currentDocument", JSONObject().put("exists", false))
+                        .put("updateTransforms", JSONArray().put(serverTimeTransform("createdAt")))
+                )
+
+            val commitUrl = URL("${baseUrl(active.projectId, active.databaseId)}:commit")
+            val commitBody = JSONObject().put("writes", writes).toString()
+            var (code, body) = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+            if (code == 401 && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+                code = retry.first
+                body = retry.second
+            }
+            if (code in 200..299) {
+                PolicyPublishResult(true, refreshedSession = active, message = "Published policy v${signed.version} + revision history to Cloud")
+            } else {
+                PolicyPublishResult(false, refreshedSession = active, message = "Cloud publish HTTP $code: ${body.take(120)}")
+            }
+        } catch (t: Throwable) {
+            PolicyPublishResult(false, message = "Cloud publish queued offline (${t.message ?: "network"})")
+        }
+    }
+
+    suspend fun fetchPolicyHistory(
+        parentSession: ParentCloudSession,
+        childId: String
+    ): PolicyHistoryFetchResult = withContext(Dispatchers.IO) {
+        try {
+            var active = ensureFreshParentSession(parentSession)
+            val url = URL("${baseUrl(active.projectId, active.databaseId)}/families/${active.familyId}/policies?pageSize=35")
+            var (code, body) = executeRequest(url, "GET", active.idToken, null)
+            if (code == 401 && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = executeRequest(url, "GET", active.idToken, null)
+                code = retry.first
+                body = retry.second
+            }
+            if (code != 200) {
+                return@withContext PolicyHistoryFetchResult(false, refreshedSession = active, message = "Policy history HTTP $code")
+            }
+            val docs = JSONObject(body).optJSONArray("documents") ?: JSONArray()
+            val list = mutableListOf<PolicyHistoryEntry>()
+            for (i in 0 until docs.length()) {
+                val doc = docs.optJSONObject(i) ?: continue
+                val fields = doc.optJSONObject("fields") ?: continue
+                val docChildId = fsString(fields, "childId") ?: continue
+                if (childId.isNotBlank() && docChildId != childId) continue
+                val fullName = doc.optString("name", "")
+                val policyId = fullName.substringAfterLast('/')
+                list.add(
+                    PolicyHistoryEntry(
+                        policyId = policyId,
+                        childId = docChildId,
+                        version = fsInt(fields, "version") ?: 1,
+                        summary = fsString(fields, "summary") ?: "Policy revision",
+                        publishedByActor = fsString(fields, "publishedByActor") ?: "WEB_CONSOLE",
+                        rollbackFromVersion = fsInt(fields, "rollbackFromVersion") ?: 0,
+                        dailyTotalLimitMinutes = fsInt(fields, "dailyTotalLimitMinutes") ?: 120,
+                        instantLockActive = fsBool(fields, "instantLockActive") ?: false,
+                        bedtimeEnabled = fsBool(fields, "bedtimeEnabled") ?: false,
+                        bedtimeWeekdayStart = fsString(fields, "bedtimeWeekdayStart") ?: "21:00",
+                        bedtimeWeekdayEnd = fsString(fields, "bedtimeWeekdayEnd") ?: "07:00",
+                        bedtimeWeekendStart = fsString(fields, "bedtimeWeekendStart") ?: "22:30",
+                        bedtimeWeekendEnd = fsString(fields, "bedtimeWeekendEnd") ?: "08:00",
+                        categoryLimits = parseCategoryLimits(fields),
+                        appRules = parseAppRules(fields),
+                        blockedDomains = fsStringList(fields, "blockedDomains"),
+                        allowedDomains = fsStringList(fields, "allowedDomains"),
+                        vpnFilterEnabled = fsBool(fields, "vpnFilterEnabled") ?: true,
+                        policyChecksum = fsString(fields, "policyChecksum") ?: "",
+                        policySignature = fsString(fields, "policySignature") ?: "",
+                        createdAtMillis = fsTimestampMs(fields, "createdAt")
+                    )
+                )
+            }
+            val sorted = list.sortedByDescending { it.version }
+            PolicyHistoryFetchResult(true, history = sorted, refreshedSession = active, message = "Loaded ${sorted.size} policy revisions")
+        } catch (t: Throwable) {
+            PolicyHistoryFetchResult(false, message = "History offline (${t.message ?: "network"})")
+        }
+    }
+
+    suspend fun fetchFamilyDevices(
+        parentSession: ParentCloudSession
+    ): FamilyDevicesFetchResult = withContext(Dispatchers.IO) {
+        try {
+            var active = ensureFreshParentSession(parentSession)
+            val url = URL("${baseUrl(active.projectId, active.databaseId)}/families/${active.familyId}/devices?pageSize=25")
+            var (code, body) = executeRequest(url, "GET", active.idToken, null)
+            if (code == 401 && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = executeRequest(url, "GET", active.idToken, null)
+                code = retry.first
+                body = retry.second
+            }
+            if (code != 200) {
+                return@withContext FamilyDevicesFetchResult(false, refreshedSession = active, message = "Devices HTTP $code")
+            }
+            val docs = JSONObject(body).optJSONArray("documents") ?: JSONArray()
+            val devices = mutableListOf<CloudDeviceStatus>()
+            for (i in 0 until docs.length()) {
+                val doc = docs.optJSONObject(i) ?: continue
+                val fields = doc.optJSONObject("fields") ?: continue
+                val devId = doc.optString("name", "").substringAfterLast('/')
+                val applied = fsInt(fields, "appliedPolicyVersion") ?: 0
+                devices.add(
+                    CloudDeviceStatus(
+                        deviceId = devId,
+                        deviceAuthUid = fsString(fields, "deviceAuthUid") ?: "",
+                        childId = fsString(fields, "childId") ?: "",
+                        deviceName = fsString(fields, "deviceName") ?: devId,
+                        status = fsString(fields, "status") ?: "ACTIVE",
+                        provisioningMode = fsString(fields, "provisioningMode") ?: "STANDARD_COMPANION",
+                        syncTransport = fsString(fields, "syncTransport") ?: "HYBRID",
+                        batteryPercent = fsInt(fields, "batteryPercent") ?: 100,
+                        charging = fsBool(fields, "charging") ?: false,
+                        todayUsedMinutes = fsInt(fields, "todayUsedMinutes") ?: 0,
+                        usageAccessGranted = fsBool(fields, "usageAccessGranted") ?: false,
+                        overlayGranted = fsBool(fields, "overlayGranted") ?: false,
+                        vpnRunning = fsBool(fields, "vpnRunning") ?: false,
+                        batteryUnoptimized = fsBool(fields, "batteryUnoptimized") ?: false,
+                        privateDnsActive = fsBool(fields, "privateDnsActive") ?: false,
+                        privateDnsServer = fsString(fields, "privateDnsServer") ?: "",
+                        receivedPolicyVersion = fsInt(fields, "receivedPolicyVersion") ?: applied,
+                        enforcedPolicyVersion = fsInt(fields, "enforcedPolicyVersion") ?: applied,
+                        lastSeenAtMillis = fsTimestampMs(fields, "lastSeenAt")
+                    )
+                )
+            }
+            FamilyDevicesFetchResult(true, devices = devices, refreshedSession = active, message = "Fetched ${devices.size} devices")
+        } catch (t: Throwable) {
+            FamilyDevicesFetchResult(false, message = "Devices offline (${t.message ?: "network"})")
+        }
+    }
+
+    /**
+     * Synchronously revokes BOTH devices/{deviceId} AND deviceAuth/{deviceAuthUid} in one atomic commit.
+     */
+    suspend fun revokeDeviceInCloud(
+        parentSession: ParentCloudSession,
+        deviceId: String,
+        deviceAuthUid: String
+    ): CloudSyncResult = withContext(Dispatchers.IO) {
+        try {
+            var active = ensureFreshParentSession(parentSession)
+            val safeDev = deviceId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
+            val devPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}/devices/$safeDev")
+
+            val writes = JSONArray().put(
+                JSONObject()
+                    .put("update", JSONObject().put("name", devPath).put("fields", JSONObject().put("status", strVal("REVOKED"))))
+                    .put("updateMask", JSONObject().put("fieldPaths", JSONArray().put("status")))
+                    .put("updateTransforms", JSONArray().put(serverTimeTransform("updatedAt")))
+            )
+            if (deviceAuthUid.isNotBlank()) {
+                val authPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}/deviceAuth/$deviceAuthUid")
+                writes.put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", authPath).put("fields", JSONObject().put("status", strVal("REVOKED"))))
+                        .put("updateMask", JSONObject().put("fieldPaths", JSONArray().put("status")))
+                        .put("updateTransforms", JSONArray().put(serverTimeTransform("updatedAt")))
+                )
+            }
+            val commitUrl = URL("${baseUrl(active.projectId, active.databaseId)}:commit")
+            val commitBody = JSONObject().put("writes", writes).toString()
+            var (code, _) = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+            if (code == 401 && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+                code = retry.first
+            }
+            CloudSyncResult(
+                success = code in 200..299,
+                statusCode = code,
+                refreshedToken = active.idToken,
+                refreshedRefreshToken = active.refreshToken,
+                refreshedExpiresAtMs = active.idTokenExpiresAtMs,
+                message = if (code in 200..299) "Device & Auth binding revoked in Cloud" else "Cloud revoke HTTP $code"
+            )
+        } catch (t: Throwable) {
+            CloudSyncResult(false, message = "Revoke offline (${t.message})")
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Child Android v2.1: Atomic Isolated Pairing Claim & Bound-Device Sync
+    // -------------------------------------------------------------------------
+
+    /**
+     * Claims a 15-minute single-use pairing session using Child's own isolated Anonymous Firebase UID.
+     * Atomically writes pairingSessions/{sid} (CLAIMED + claimProof), deviceAuth/{childUid}, and devices/{devId}.
+     */
+    suspend fun claimPairingSession(
+        payload: ChildPairingPayload,
+        deviceId: String,
+        deviceName: String,
+        osVersion: String,
+        provisioningMode: String = "STANDARD_COMPANION"
+    ): PairingClaimResult = withContext(Dispatchers.IO) {
+        try {
+            val authRes = signInAnonymously(payload.apiKey)
+            if (!authRes.success) {
+                val disabled = authRes.errorCode.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) ||
+                    authRes.errorCode.contains("ADMIN_ONLY_OPERATION", ignoreCase = true)
+                return@withContext PairingClaimResult(
+                    success = false,
+                    anonymousAuthDisabled = disabled,
+                    message = authRes.message
+                )
+            }
+
+            val safeDeviceId = deviceId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
+            val claimProof = OfflineCryptoHelper.computePairingClaimHash(payload.sessionId, payload.sixDigitCode)
+
+            val pairPath = docPath(payload.projectId, payload.databaseId, "families/${payload.familyId}/pairingSessions/${payload.sessionId}")
+            val authPath = docPath(payload.projectId, payload.databaseId, "families/${payload.familyId}/deviceAuth/${authRes.uid}")
+            val devPath = docPath(payload.projectId, payload.databaseId, "families/${payload.familyId}/devices/$safeDeviceId")
+
+            val pairUpdateFields = JSONObject()
+                .put("status", strVal("CLAIMED"))
+                .put("claimProof", strVal(claimProof))
+                .put("claimedByDeviceUid", strVal(authRes.uid))
+                .put("claimedDeviceId", strVal(safeDeviceId))
+
+            val authBindingFields = JSONObject()
+                .put("familyId", strVal(payload.familyId))
+                .put("ownerUid", strVal(payload.ownerUid))
+                .put("childId", strVal(payload.childId))
+                .put("deviceId", strVal(safeDeviceId))
+                .put("deviceAuthUid", strVal(authRes.uid))
+                .put("pairingSessionId", strVal(payload.sessionId))
+                .put("status", strVal("ACTIVE"))
+
+            val deviceFields = JSONObject()
+                .put("familyId", strVal(payload.familyId))
+                .put("ownerUid", strVal(payload.ownerUid))
+                .put("childId", strVal(payload.childId))
+                .put("deviceAuthUid", strVal(authRes.uid))
+                .put("provisioningMode", strVal(provisioningMode))
+                .put("deviceName", strVal(deviceName.take(80)))
+                .put("osVersion", strVal(osVersion.take(40)))
+                .put("agentVersion", strVal(AGENT_VERSION))
+                .put("syncTransport", strVal("HYBRID"))
+                .put("status", strVal("ACTIVE"))
+                .put("batteryPercent", intVal(100))
+                .put("charging", boolVal(false))
+                .put("todayUsedMinutes", intVal(0))
+                .put("usageAccessGranted", boolVal(false))
+                .put("overlayGranted", boolVal(false))
+                .put("vpnRunning", boolVal(false))
+                .put("batteryUnoptimized", boolVal(false))
+                .put("privateDnsActive", boolVal(false))
+                .put("privateDnsServer", strVal(""))
+                .put("appliedPolicyVersion", intVal(0))
+                .put("receivedPolicyVersion", intVal(0))
+                .put("enforcedPolicyVersion", intVal(0))
+                .put("installedApps", JSONObject().put("arrayValue", JSONObject().put("values", JSONArray())))
+
+            val writes = JSONArray()
+                .put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", pairPath).put("fields", pairUpdateFields))
+                        .put(
+                            "updateMask",
+                            JSONObject().put(
+                                "fieldPaths",
+                                JSONArray()
+                                    .put("status")
+                                    .put("claimProof")
+                                    .put("claimedByDeviceUid")
+                                    .put("claimedDeviceId")
+                            )
+                        )
+                        .put("updateTransforms", JSONArray().put(serverTimeTransform("updatedAt")))
+                )
+                .put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", authPath).put("fields", authBindingFields))
+                        .put("currentDocument", JSONObject().put("exists", false))
+                        .put(
+                            "updateTransforms",
+                            JSONArray()
+                                .put(serverTimeTransform("createdAt"))
+                                .put(serverTimeTransform("updatedAt"))
+                        )
+                )
+                .put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", devPath).put("fields", deviceFields))
+                        .put("currentDocument", JSONObject().put("exists", false))
+                        .put(
+                            "updateTransforms",
+                            JSONArray()
+                                .put(serverTimeTransform("lastSeenAt"))
+                                .put(serverTimeTransform("createdAt"))
+                                .put(serverTimeTransform("updatedAt"))
+                        )
+                )
+
+            val commitUrl = URL("${baseUrl(payload.projectId, payload.databaseId)}:commit")
+            val (code, body) = executeRequest(commitUrl, "POST", authRes.idToken, JSONObject().put("writes", writes).toString())
+            if (code in 200..299) {
+                val childSession = ChildDeviceCloudSession(
+                    projectId = payload.projectId,
+                    databaseId = payload.databaseId,
+                    apiKey = payload.apiKey,
+                    familyId = payload.familyId,
+                    familyName = payload.familyName,
+                    ownerUid = payload.ownerUid,
+                    childId = payload.childId,
+                    childName = payload.childName,
+                    deviceId = safeDeviceId,
+                    deviceAuthUid = authRes.uid,
+                    deviceRefreshToken = authRes.refreshToken,
+                    deviceIdToken = authRes.idToken,
+                    idTokenExpiresAtMs = authRes.expiresAtMs,
+                    hmacSecretHex = payload.hmacSecretHex,
+                    guardianPinHash = payload.guardianPinHash
+                )
+                PairingClaimResult(true, childSession = childSession, message = "Child device bound via isolated cloud identity")
+            } else {
+                PairingClaimResult(false, message = "Pairing claim rejected (HTTP $code): session expired, already claimed, or invalid code. ${body.take(120)}")
+            }
+        } catch (t: Throwable) {
+            PairingClaimResult(false, message = "Claim failed (${t.message ?: "offline"})")
+        }
+    }
+
+    /**
+     * Bound Child fetches ONLY its own children/{childId} document (never /families/{fid}).
+     * Automatically refreshes its isolated device ID token if expired or near expiry.
+     */
+    suspend fun fetchChildPolicyForDevice(session: ChildDeviceCloudSession): CloudPolicyFetchResult =
+        withContext(Dispatchers.IO) {
+            try {
+                var active = ensureFreshChildSession(session)
+                val url = URL("${baseUrl(active.projectId, active.databaseId)}/families/${active.familyId}/children/${active.childId}")
+                var (code, body) = executeRequest(url, "GET", active.deviceIdToken, null)
+                if (code == 401 && active.deviceRefreshToken.isNotBlank()) {
+                    active = ensureFreshChildSession(active, forceRefresh = true)
+                    val retry = executeRequest(url, "GET", active.deviceIdToken, null)
+                    code = retry.first
+                    body = retry.second
+                }
+                if (code != 200) {
+                    val msg = if (code == 403) "Device revoked or access denied (HTTP 403)" else "Cloud fetch HTTP $code"
+                    return@withContext CloudPolicyFetchResult(
+                        success = false,
+                        refreshedToken = active.deviceIdToken,
+                        refreshedRefreshToken = active.deviceRefreshToken,
+                        refreshedExpiresAtMs = active.idTokenExpiresAtMs,
+                        message = msg
+                    )
+                }
+                parseChildPolicyDocument(
+                    body = body,
+                    familyId = active.familyId,
+                    childId = active.childId,
+                    fallbackPinHash = active.guardianPinHash,
+                    refreshedToken = active.deviceIdToken,
+                    refreshedRefreshToken = active.deviceRefreshToken,
+                    refreshedExpiresAtMs = active.idTokenExpiresAtMs
+                )
+            } catch (t: Throwable) {
+                CloudPolicyFetchResult(false, message = "Cloud unreachable (${t.message ?: "offline"})")
+            }
+        }
+
+    /**
+     * Bound Child updates its own devices/{deviceId} document via updateMask so createdAt/ownerUid/deviceAuthUid remain intact.
+     */
+    suspend fun pushChildDeviceTelemetry(
+        session: ChildDeviceCloudSession,
         telemetry: OfflineChildTelemetry
     ): CloudSyncResult = withContext(Dispatchers.IO) {
         try {
-            val safeDeviceId = telemetry.deviceId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
-            val fullName = docPath(session, "families/${session.familyId}/devices/$safeDeviceId")
+            var active = ensureFreshChildSession(session)
+            val safeDeviceId = active.deviceId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
+            val fullName = docPath(active.projectId, active.databaseId, "families/${active.familyId}/devices/$safeDeviceId")
             val statusStr = if (telemetry.usageAccessGranted && telemetry.overlayGranted) "ACTIVE" else "DEGRADED"
 
             val installedValues = JSONArray().apply {
@@ -174,64 +797,118 @@ object CloudSyncClient {
             }
 
             val docFields = JSONObject()
-                .put("familyId", strVal(session.familyId))
-                .put("ownerUid", strVal(session.ownerUid))
-                .put("childId", strVal(session.childId))
                 .put("deviceName", strVal(telemetry.deviceName.take(80)))
                 .put("osVersion", strVal("Android ${android.os.Build.VERSION.RELEASE}".take(40)))
-                .put("agentVersion", strVal("v2.0.0-full-hybrid"))
+                .put("agentVersion", strVal(AGENT_VERSION))
+                .put("provisioningMode", strVal(telemetry.provisioningMode))
                 .put("syncTransport", strVal("HYBRID"))
                 .put("status", strVal(statusStr))
                 .put("batteryPercent", intVal(telemetry.batteryPercent.coerceIn(0, 100)))
+                .put("charging", boolVal(telemetry.charging))
                 .put("todayUsedMinutes", intVal(telemetry.todayTotalUsedMinutes.coerceIn(0, 1440)))
                 .put("usageAccessGranted", boolVal(telemetry.usageAccessGranted))
                 .put("overlayGranted", boolVal(telemetry.overlayGranted))
                 .put("vpnRunning", boolVal(telemetry.vpnRunning))
                 .put("batteryUnoptimized", boolVal(telemetry.batteryUnoptimized))
-                .put("appliedPolicyVersion", intVal(telemetry.appliedPolicyVersion.coerceAtLeast(0)))
+                .put("privateDnsActive", boolVal(telemetry.privateDnsActive))
+                .put("privateDnsServer", strVal(telemetry.privateDnsServer.take(120)))
+                .put("appliedPolicyVersion", intVal(telemetry.enforcedPolicyVersion.coerceAtLeast(0)))
+                .put("receivedPolicyVersion", intVal(telemetry.receivedPolicyVersion.coerceAtLeast(0)))
+                .put("enforcedPolicyVersion", intVal(telemetry.enforcedPolicyVersion.coerceAtLeast(0)))
                 .put("installedApps", JSONObject().put("arrayValue", JSONObject().put("values", installedValues)))
 
-            val transforms = JSONArray()
-                .put(serverTimeTransform("lastSeenAt"))
-                .put(serverTimeTransform("updatedAt"))
-                .put(serverTimeTransform("createdAt"))
+            val maskPaths = JSONArray().apply {
+                listOf(
+                    "deviceName", "osVersion", "agentVersion", "provisioningMode", "syncTransport", "status",
+                    "batteryPercent", "charging", "todayUsedMinutes", "usageAccessGranted", "overlayGranted",
+                    "vpnRunning", "batteryUnoptimized", "privateDnsActive", "privateDnsServer",
+                    "appliedPolicyVersion", "receivedPolicyVersion", "enforcedPolicyVersion", "installedApps"
+                ).forEach { put(it) }
+            }
 
             val commitBody = JSONObject().put(
                 "writes",
                 JSONArray().put(
                     JSONObject()
                         .put("update", JSONObject().put("name", fullName).put("fields", docFields))
-                        .put("updateTransforms", transforms)
+                        .put("updateMask", JSONObject().put("fieldPaths", maskPaths))
+                        .put(
+                            "updateTransforms",
+                            JSONArray()
+                                .put(serverTimeTransform("lastSeenAt"))
+                                .put(serverTimeTransform("updatedAt"))
+                        )
                 )
             ).toString()
 
-            val commitUrl = URL("${baseUrl(session)}:commit")
-            val (code, _) = executeRequest(commitUrl, "POST", session.idToken, commitBody)
-            if (code in 200..299) {
-                CloudSyncResult(true, "Telemetry synced to Cloud Firestore")
-            } else {
-                CloudSyncResult(false, "Cloud telemetry HTTP $code")
+            val commitUrl = URL("${baseUrl(active.projectId, active.databaseId)}:commit")
+            var (code, _) = executeRequest(commitUrl, "POST", active.deviceIdToken, commitBody)
+            if (code == 401 && active.deviceRefreshToken.isNotBlank()) {
+                active = ensureFreshChildSession(active, forceRefresh = true)
+                val retry = executeRequest(commitUrl, "POST", active.deviceIdToken, commitBody)
+                code = retry.first
             }
+            CloudSyncResult(
+                success = code in 200..299,
+                statusCode = code,
+                revoked = code == 403,
+                refreshedToken = active.deviceIdToken,
+                refreshedRefreshToken = active.deviceRefreshToken,
+                refreshedExpiresAtMs = active.idTokenExpiresAtMs,
+                message = when {
+                    code in 200..299 -> "Telemetry synced to Cloud Firestore"
+                    code == 403 -> "Device binding revoked (HTTP 403)"
+                    else -> "Cloud telemetry HTTP $code"
+                }
+            )
         } catch (t: Throwable) {
-            CloudSyncResult(false, "Cloud offline (${t.message ?: "network"})")
+            CloudSyncResult(false, message = "Cloud offline (${t.message ?: "network"})")
         }
     }
 
-    suspend fun pushAuditEntry(
-        session: CloudSyncSession,
-        entry: OfflineAuditEntry
+    /**
+     * Idempotent append-only telemetry snapshot in /families/{fid}/telemetry/{eventId}.
+     * HTTP 409 ALREADY_EXISTS is treated as idempotent success.
+     */
+    suspend fun pushTelemetryEvent(
+        session: ChildDeviceCloudSession,
+        eventId: String,
+        dateKey: String,
+        telemetry: OfflineChildTelemetry
     ): CloudSyncResult = withContext(Dispatchers.IO) {
         try {
-            val safeId = entry.id.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
-            val fullName = docPath(session, "families/${session.familyId}/auditLogs/$safeId")
+            var active = ensureFreshChildSession(session)
+            val safeEventId = eventId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
+            val fullName = docPath(active.projectId, active.databaseId, "families/${active.familyId}/telemetry/$safeEventId")
+
+            val topAppsValues = JSONArray().apply {
+                telemetry.topAppsUsage.take(15).forEach { app ->
+                    put(
+                        JSONObject().put(
+                            "mapValue",
+                            JSONObject().put(
+                                "fields",
+                                JSONObject()
+                                    .put("packageName", strVal(app.packageName.take(120)))
+                                    .put("appName", strVal(app.appName.take(80)))
+                                    .put("usedMinutesToday", intVal(app.usedMinutesToday))
+                                    .put("category", strVal(app.category.take(32)))
+                            )
+                        )
+                    )
+                }
+            }
+
             val fields = JSONObject()
-                .put("familyId", strVal(session.familyId))
-                .put("ownerUid", strVal(session.ownerUid))
-                .put("actorType", strVal(entry.actorType))
-                .put("action", strVal(entry.action.take(64)))
-                .put("severity", strVal(entry.severity))
-                .put("target", strVal(entry.target.take(100)))
-                .put("details", strVal(entry.details.take(300)))
+                .put("familyId", strVal(active.familyId))
+                .put("ownerUid", strVal(active.ownerUid))
+                .put("childId", strVal(active.childId))
+                .put("deviceId", strVal(active.deviceId))
+                .put("dateKey", strVal(dateKey.take(10)))
+                .put("todayUsedMinutes", intVal(telemetry.todayTotalUsedMinutes.coerceIn(0, 1440)))
+                .put("dnsBlockedCount", intVal(telemetry.dnsQueriesBlocked.coerceIn(0L, 1_000_000L).toInt()))
+                .put("enforcedPolicyVersion", intVal(telemetry.enforcedPolicyVersion.coerceAtLeast(0)))
+                .put("topApps", JSONObject().put("arrayValue", JSONObject().put("values", topAppsValues)))
 
             val commitBody = JSONObject().put(
                 "writes",
@@ -243,26 +920,88 @@ object CloudSyncClient {
                 )
             ).toString()
 
-            val commitUrl = URL("${baseUrl(session)}:commit")
-            val (code, _) = executeRequest(commitUrl, "POST", session.idToken, commitBody)
-            CloudSyncResult(code in 200..299, "Audit sync HTTP $code")
+            val commitUrl = URL("${baseUrl(active.projectId, active.databaseId)}:commit")
+            var (code, _) = executeRequest(commitUrl, "POST", active.deviceIdToken, commitBody)
+            if (code == 401 && active.deviceRefreshToken.isNotBlank()) {
+                active = ensureFreshChildSession(active, forceRefresh = true)
+                val retry = executeRequest(commitUrl, "POST", active.deviceIdToken, commitBody)
+                code = retry.first
+            }
+            CloudSyncResult(
+                success = code in 200..299 || code == 409,
+                statusCode = code,
+                revoked = code == 403,
+                refreshedToken = active.deviceIdToken,
+                refreshedRefreshToken = active.deviceRefreshToken,
+                refreshedExpiresAtMs = active.idTokenExpiresAtMs,
+                message = if (code == 409) "Telemetry event already deduplicated" else "Telemetry event HTTP $code"
+            )
         } catch (t: Throwable) {
-            CloudSyncResult(false, t.message ?: "audit error")
+            CloudSyncResult(false, message = t.message ?: "telemetry event offline")
         }
     }
 
-    suspend fun pushExtraTimeRequest(
-        session: CloudSyncSession,
+    suspend fun pushChildAuditEntry(
+        session: ChildDeviceCloudSession,
+        entry: OfflineAuditEntry
+    ): CloudSyncResult = withContext(Dispatchers.IO) {
+        try {
+            var active = ensureFreshChildSession(session)
+            val safeId = entry.id.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
+            val fullName = docPath(active.projectId, active.databaseId, "families/${active.familyId}/auditLogs/$safeId")
+            val fields = JSONObject()
+                .put("familyId", strVal(active.familyId))
+                .put("ownerUid", strVal(active.ownerUid))
+                .put("actorType", strVal("CHILD_DEVICE"))
+                .put("action", strVal(entry.action.take(64)))
+                .put("severity", strVal(entry.severity))
+                .put("target", strVal(entry.target.take(100)))
+                .put("details", strVal(entry.details.ifBlank { entry.action }.take(300)))
+
+            val commitBody = JSONObject().put(
+                "writes",
+                JSONArray().put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", fullName).put("fields", fields))
+                        .put("currentDocument", JSONObject().put("exists", false))
+                        .put("updateTransforms", JSONArray().put(serverTimeTransform("createdAt")))
+                )
+            ).toString()
+
+            val commitUrl = URL("${baseUrl(active.projectId, active.databaseId)}:commit")
+            var (code, _) = executeRequest(commitUrl, "POST", active.deviceIdToken, commitBody)
+            if (code == 401 && active.deviceRefreshToken.isNotBlank()) {
+                active = ensureFreshChildSession(active, forceRefresh = true)
+                val retry = executeRequest(commitUrl, "POST", active.deviceIdToken, commitBody)
+                code = retry.first
+            }
+            CloudSyncResult(
+                success = code in 200..299 || code == 409,
+                statusCode = code,
+                revoked = code == 403,
+                refreshedToken = active.deviceIdToken,
+                refreshedRefreshToken = active.deviceRefreshToken,
+                refreshedExpiresAtMs = active.idTokenExpiresAtMs,
+                message = "Audit sync HTTP $code"
+            )
+        } catch (t: Throwable) {
+            CloudSyncResult(false, message = t.message ?: "audit error")
+        }
+    }
+
+    suspend fun pushChildExtraTimeRequest(
+        session: ChildDeviceCloudSession,
         request: OfflineExtraTimeRequest,
         childName: String
     ): CloudSyncResult = withContext(Dispatchers.IO) {
         try {
+            var active = ensureFreshChildSession(session)
             val safeId = request.requestId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
-            val fullName = docPath(session, "families/${session.familyId}/requests/$safeId")
+            val fullName = docPath(active.projectId, active.databaseId, "families/${active.familyId}/requests/$safeId")
             val fields = JSONObject()
-                .put("familyId", strVal(session.familyId))
-                .put("ownerUid", strVal(session.ownerUid))
-                .put("childId", strVal(session.childId))
+                .put("familyId", strVal(active.familyId))
+                .put("ownerUid", strVal(active.ownerUid))
+                .put("childId", strVal(active.childId))
                 .put("childName", strVal(childName.take(60)))
                 .put("packageName", strVal(request.packageName.take(120)))
                 .put("appName", strVal(request.appName.take(80)))
@@ -285,12 +1024,267 @@ object CloudSyncClient {
                 )
             ).toString()
 
-            val commitUrl = URL("${baseUrl(session)}:commit")
-            val (code, _) = executeRequest(commitUrl, "POST", session.idToken, commitBody)
-            CloudSyncResult(code in 200..299, "Request sync HTTP $code")
+            val commitUrl = URL("${baseUrl(active.projectId, active.databaseId)}:commit")
+            var (code, _) = executeRequest(commitUrl, "POST", active.deviceIdToken, commitBody)
+            if (code == 401 && active.deviceRefreshToken.isNotBlank()) {
+                active = ensureFreshChildSession(active, forceRefresh = true)
+                val retry = executeRequest(commitUrl, "POST", active.deviceIdToken, commitBody)
+                code = retry.first
+            }
+            CloudSyncResult(
+                success = code in 200..299 || code == 409,
+                statusCode = code,
+                revoked = code == 403,
+                refreshedToken = active.deviceIdToken,
+                refreshedRefreshToken = active.deviceRefreshToken,
+                refreshedExpiresAtMs = active.idTokenExpiresAtMs,
+                message = "Request sync HTTP $code"
+            )
         } catch (t: Throwable) {
-            CloudSyncResult(false, t.message ?: "request sync error")
+            CloudSyncResult(false, message = t.message ?: "request sync error")
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Legacy v2.0 Overloads (retained for Parent fallback & smooth upgrades)
+    // -------------------------------------------------------------------------
+
+    suspend fun fetchChildPolicy(session: ParentCloudSession): CloudPolicyFetchResult =
+        withContext(Dispatchers.IO) {
+            var active = ensureFreshParentSession(session)
+            val res = fetchChildPolicy(active.toLegacyCloudSession())
+            if (!res.success && res.message.contains("401") && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = fetchChildPolicy(active.toLegacyCloudSession())
+                return@withContext retry.copy(
+                    refreshedToken = active.idToken,
+                    refreshedRefreshToken = active.refreshToken,
+                    refreshedExpiresAtMs = active.idTokenExpiresAtMs
+                )
+            }
+            res.copy(
+                refreshedToken = active.idToken,
+                refreshedRefreshToken = active.refreshToken,
+                refreshedExpiresAtMs = active.idTokenExpiresAtMs
+            )
+        }
+
+    suspend fun fetchChildPolicy(session: CloudSyncSession): CloudPolicyFetchResult = withContext(Dispatchers.IO) {
+        try {
+            val childUrl = URL("${baseUrl(session.projectId, session.databaseId)}/families/${session.familyId}/children/${session.childId}")
+            val (code, body) = executeRequest(childUrl, "GET", session.idToken, null)
+            if (code != 200) {
+                return@withContext CloudPolicyFetchResult(false, message = "Cloud fetch HTTP $code")
+            }
+            var pinHash = session.guardianPinHash
+            try {
+                val famUrl = URL("${baseUrl(session.projectId, session.databaseId)}/families/${session.familyId}")
+                val (fCode, fBody) = executeRequest(famUrl, "GET", session.idToken, null)
+                if (fCode == 200) {
+                    val fFields = JSONObject(fBody).optJSONObject("fields")
+                    val fetchedPin = fsString(fFields, "guardianPinHash")
+                    if (!fetchedPin.isNullOrBlank()) pinHash = fetchedPin
+                }
+            } catch (_: Throwable) {
+            }
+            parseChildPolicyDocument(body, session.familyId, session.childId, pinHash)
+        } catch (t: Throwable) {
+            CloudPolicyFetchResult(false, message = "Cloud unreachable (${t.message ?: "offline"})")
+        }
+    }
+
+    suspend fun pushAuditEntry(
+        session: ParentCloudSession,
+        entry: OfflineAuditEntry
+    ): CloudSyncResult = withContext(Dispatchers.IO) {
+        var active = ensureFreshParentSession(session)
+        val res = pushAuditEntry(active.toLegacyCloudSession(), entry)
+        res.copy(
+            refreshedToken = active.idToken,
+            refreshedRefreshToken = active.refreshToken,
+            refreshedExpiresAtMs = active.idTokenExpiresAtMs
+        )
+    }
+
+    suspend fun pushAuditEntry(
+        session: CloudSyncSession,
+        entry: OfflineAuditEntry
+    ): CloudSyncResult = withContext(Dispatchers.IO) {
+        try {
+            val safeId = entry.id.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
+            val fullName = docPath(session.projectId, session.databaseId, "families/${session.familyId}/auditLogs/$safeId")
+            val fields = JSONObject()
+                .put("familyId", strVal(session.familyId))
+                .put("ownerUid", strVal(session.ownerUid))
+                .put("actorType", strVal(entry.actorType))
+                .put("action", strVal(entry.action.take(64)))
+                .put("severity", strVal(entry.severity))
+                .put("target", strVal(entry.target.take(100)))
+                .put("details", strVal(entry.details.ifBlank { entry.action }.take(300)))
+
+            val commitBody = JSONObject().put(
+                "writes",
+                JSONArray().put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", fullName).put("fields", fields))
+                        .put("currentDocument", JSONObject().put("exists", false))
+                        .put("updateTransforms", JSONArray().put(serverTimeTransform("createdAt")))
+                )
+            ).toString()
+
+            val commitUrl = URL("${baseUrl(session.projectId, session.databaseId)}:commit")
+            val (code, _) = executeRequest(commitUrl, "POST", session.idToken, commitBody)
+            CloudSyncResult(code in 200..299 || code == 409, statusCode = code, message = "Audit sync HTTP $code")
+        } catch (t: Throwable) {
+            CloudSyncResult(false, message = t.message ?: "audit error")
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Parsing & HTTP Helpers
+    // -------------------------------------------------------------------------
+
+    private fun parseChildPolicyDocument(
+        body: String,
+        familyId: String,
+        childId: String,
+        fallbackPinHash: String,
+        refreshedToken: String? = null,
+        refreshedRefreshToken: String? = null,
+        refreshedExpiresAtMs: Long = 0L
+    ): CloudPolicyFetchResult {
+        val root = JSONObject(body)
+        val fields = root.optJSONObject("fields")
+            ?: return CloudPolicyFetchResult(false, message = "Empty child policy document")
+
+        val catLimits = parseCategoryLimits(fields)
+        val appRules = parseAppRules(fields)
+        val blockedDomains = fsStringList(fields, "blockedDomains")
+        val allowedDomains = fsStringList(fields, "allowedDomains")
+
+        val activeBonusMinutes = fsInt(fields, "activeBonusMinutes") ?: 0
+        val activeBonusExpiresAtMs = fsLong(fields, "activeBonusExpiresAtMs") ?: 0L
+        val grants = if (activeBonusMinutes > 0 && activeBonusExpiresAtMs > System.currentTimeMillis()) {
+            listOf(
+                OfflineExtraTimeGrant(
+                    grantId = "cloud-bonus-$activeBonusExpiresAtMs",
+                    packageName = null,
+                    minutesGranted = activeBonusMinutes,
+                    grantedAtMillis = activeBonusExpiresAtMs - activeBonusMinutes * 60_000L,
+                    expiresAtMillis = activeBonusExpiresAtMs
+                )
+            )
+        } else {
+            emptyList()
+        }
+
+        val pinHash = fsString(fields, "guardianPinHash")?.takeIf { it.isNotBlank() } ?: fallbackPinHash
+
+        val policy = OfflinePolicySnapshot(
+            version = fsInt(fields, "policyVersion") ?: 1,
+            familyId = familyId,
+            childId = childId,
+            dailyTotalLimitMinutes = fsInt(fields, "dailyTotalLimitMinutes") ?: 120,
+            instantLockActive = fsBool(fields, "instantLockActive") ?: false,
+            instantLockReason = fsString(fields, "instantLockReason")?.takeIf { it.isNotBlank() },
+            bedtimeEnabled = fsBool(fields, "bedtimeEnabled") ?: false,
+            bedtimeWeekdayStart = fsString(fields, "bedtimeWeekdayStart") ?: "21:00",
+            bedtimeWeekdayEnd = fsString(fields, "bedtimeWeekdayEnd") ?: "07:00",
+            bedtimeWeekendStart = fsString(fields, "bedtimeWeekendStart") ?: "22:30",
+            bedtimeWeekendEnd = fsString(fields, "bedtimeWeekendEnd") ?: "08:00",
+            categoryLimits = catLimits,
+            appRules = appRules.ifEmpty { OfflinePolicySnapshot.defaultAppRules() },
+            customBlockedDomains = blockedDomains,
+            customAllowedDomains = allowedDomains,
+            vpnFilterEnabled = fsBool(fields, "vpnFilterEnabled") ?: true,
+            guardianPinHash = pinHash,
+            extraTimeGrants = grants,
+            issuedAtMillis = System.currentTimeMillis(),
+            policyChecksum = fsString(fields, "policyChecksum") ?: "",
+            policySignature = fsString(fields, "policySignature") ?: "",
+            publishedByActor = fsString(fields, "publishedByActor") ?: "WEB_CONSOLE"
+        )
+
+        return CloudPolicyFetchResult(
+            success = true,
+            policy = policy,
+            guardianPinHash = pinHash,
+            refreshedToken = refreshedToken,
+            refreshedRefreshToken = refreshedRefreshToken,
+            refreshedExpiresAtMs = refreshedExpiresAtMs,
+            message = "Synced policy v${policy.version} from Cloud Firestore"
+        )
+    }
+
+    private fun parseCategoryLimits(fields: JSONObject): Map<String, Int> {
+        val catLimits = mutableMapOf(
+            "GAMES" to 45,
+            "SOCIAL" to 30,
+            "ENTERTAINMENT" to 45,
+            "EDUCATION" to 120
+        )
+        val catMap = fields.optJSONObject("categoryLimits")?.optJSONObject("mapValue")?.optJSONObject("fields")
+        if (catMap != null) {
+            listOf("GAMES", "SOCIAL", "ENTERTAINMENT", "EDUCATION").forEach { key ->
+                fsInt(catMap, key)?.let { catLimits[key] = it }
+            }
+        }
+        return catLimits
+    }
+
+    private fun parseAppRules(fields: JSONObject): List<OfflineAppRule> {
+        val appRules = mutableListOf<OfflineAppRule>()
+        val rulesArr = fields.optJSONObject("appRules")?.optJSONObject("arrayValue")?.optJSONArray("values")
+        if (rulesArr != null) {
+            for (i in 0 until rulesArr.length()) {
+                val m = rulesArr.optJSONObject(i)?.optJSONObject("mapValue")?.optJSONObject("fields") ?: continue
+                val pkg = fsString(m, "packageName") ?: continue
+                appRules.add(
+                    OfflineAppRule(
+                        packageName = pkg,
+                        appName = fsString(m, "appName") ?: pkg,
+                        category = fsString(m, "category") ?: "GENERAL",
+                        dailyLimitMinutes = fsInt(m, "dailyLimitMinutes"),
+                        blocked = fsBool(m, "blocked") ?: false
+                    )
+                )
+            }
+        }
+        return appRules
+    }
+
+    private fun buildCategoryLimitsValue(limits: Map<String, Int>): JSONObject {
+        val fields = JSONObject()
+        listOf("GAMES", "SOCIAL", "ENTERTAINMENT", "EDUCATION").forEach { k ->
+            fields.put(k, intVal((limits[k] ?: 60).coerceIn(0, 720)))
+        }
+        return JSONObject().put("mapValue", JSONObject().put("fields", fields))
+    }
+
+    private fun buildAppRulesValue(rules: List<OfflineAppRule>): JSONObject {
+        val values = JSONArray()
+        rules.take(50).forEach { r ->
+            val fields = JSONObject()
+                .put("packageName", strVal(r.packageName.take(120)))
+                .put("appName", strVal(r.appName.take(80)))
+                .put("category", strVal(r.category.take(32)))
+                .put("blocked", boolVal(r.blocked))
+            if (r.dailyLimitMinutes != null) {
+                fields.put("dailyLimitMinutes", intVal(r.dailyLimitMinutes.coerceIn(0, 720)))
+            } else {
+                fields.put("dailyLimitMinutes", JSONObject().put("nullValue", JSONObject.NULL))
+            }
+            values.put(JSONObject().put("mapValue", JSONObject().put("fields", fields)))
+        }
+        return JSONObject().put("arrayValue", JSONObject().put("values", values))
+    }
+
+    private fun buildStringArrayValue(items: List<String>): JSONObject {
+        val values = JSONArray()
+        items.take(50).forEach { item ->
+            if (item.isNotBlank()) values.put(strVal(item.take(120)))
+        }
+        return JSONObject().put("arrayValue", JSONObject().put("values", values))
     }
 
     private fun executeRequest(
@@ -299,36 +1293,51 @@ object CloudSyncClient {
         bearerToken: String,
         jsonBody: String?
     ): Pair<Int, String> {
+        val headers = mutableMapOf("Authorization" to "Bearer $bearerToken")
+        if (jsonBody != null) headers["Content-Type"] = "application/json"
+        return executeRawRequest(url, method, headers, jsonBody)
+    }
+
+    private fun executeRawRequest(
+        url: URL,
+        method: String,
+        headers: Map<String, String>,
+        body: String?
+    ): Pair<Int, String> {
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = TIMEOUT_MS
             readTimeout = TIMEOUT_MS
-            setRequestProperty("Authorization", "Bearer $bearerToken")
-            if (jsonBody != null) {
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-            }
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+            if (body != null) doOutput = true
         }
-        if (jsonBody != null) {
+        if (body != null) {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(jsonBody)
+                writer.write(body)
                 writer.flush()
             }
         }
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val body = if (stream != null) {
+        val text = if (stream != null) {
             BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
         } else {
             ""
         }
         conn.disconnect()
-        return code to body
+        return code to text
     }
 
     private fun strVal(v: String) = JSONObject().put("stringValue", v)
     private fun intVal(v: Int) = JSONObject().put("integerValue", v.toString())
     private fun boolVal(v: Boolean) = JSONObject().put("booleanValue", v)
+    private fun timestampVal(epochMillis: Long): JSONObject {
+        val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        return JSONObject().put("timestampValue", sdf.format(Date(epochMillis)))
+    }
+
     private fun serverTimeTransform(field: String) = JSONObject()
         .put("fieldPath", field)
         .put("setToServerValue", "REQUEST_TIME")
@@ -346,6 +1355,20 @@ object CloudSyncClient {
 
     private fun fsLong(fields: JSONObject?, key: String): Long? =
         fields?.optJSONObject(key)?.optString("integerValue")?.toLongOrNull()
+
+    private fun fsTimestampMs(fields: JSONObject?, key: String): Long {
+        val raw = fields?.optJSONObject(key)?.optString("timestampValue") ?: return 0L
+        if (raw.isBlank()) return 0L
+        return try {
+            val clean = raw.replace(Regex("\\.\\d+Z$"), "Z")
+            val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            sdf.parse(clean)?.time ?: 0L
+        } catch (_: Throwable) {
+            0L
+        }
+    }
 
     private fun fsStringList(fields: JSONObject?, key: String): List<String> {
         val arr = fields?.optJSONObject(key)?.optJSONObject("arrayValue")?.optJSONArray("values")

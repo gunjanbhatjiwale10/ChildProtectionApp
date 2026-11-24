@@ -1,14 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   CheckSquare,
   Copy,
   Download,
+  KeyRound,
   RefreshCw,
   RotateCcw,
   Shield,
   Smartphone,
   Square,
+  Terminal,
   Wifi
 } from 'lucide-react';
 
@@ -23,6 +26,7 @@ interface ApkArtifactEntry {
   downloadPath: string;
   sizeBytes: number;
   sha256: string;
+  signingCertSha256?: string;
   builtAtIso: string;
   minSdk: number;
   targetSdk: number;
@@ -34,6 +38,8 @@ interface ApkBuildManifest {
   generatedAtIso: string;
   connectivityMode: string;
   gradleVersion: string;
+  firebaseProjectId?: string;
+  signingCertSha256?: string;
   artifacts: ApkArtifactEntry[];
 }
 
@@ -47,42 +53,44 @@ interface ChecklistStep {
 const PHYSICAL_TEST_STEPS: ChecklistStep[] = [
   {
     id: 'step_install',
-    phase: '01. Install v2.0',
-    title: 'Install Parent v2.0 APK on Phone A and Child v2.0 APK on Phone B',
+    phase: '01. Install v2.1',
+    title: 'Install Release-Signed Parent v2.1 APK on Phone A and Child v2.1 APK on Phone B',
     instruction:
-      'Download both v2.0.0-full-hybrid APKs below (they upgrade cleanly over v1.0.1). Complete the Guardian Onboarding, DPDP Act 2023 consent, and 4–6 digit anti-tamper PIN setup on Phone A.'
+      'If upgrading from a v2.0 debug build, uninstall the old debug APK once (different signing key) before installing the v2.1.0-secure-hybrid release-signed APKs. Verify the SHA-256 checksum and signing certificate fingerprint below.'
   },
   {
-    id: 'step_pair',
-    phase: '02. Hybrid Link',
-    title: 'Pair via Cloud Sync QR (Web Console) or Offline LAN Wi-Fi QR / 6-digit PIN',
+    id: 'step_link_parent',
+    phase: '02. Link Parent',
+    title: 'Link Guardian Parent Phone via FGPARENT2 QR (Web Console)',
     instruction:
-      'For remote cellular sync, scan the Cloud Link QR from the Live Cloud Console tab. For offline LAN sync, connect both phones to the same Wi-Fi/hotspot and pair via QR or 6-digit PIN; background auto-sync runs every 25 seconds.'
+      'In the Live Cloud Console tab, click "Link Parent APK" and scan the FGPARENT2 QR inside FamilyGuard Parent v2.1. Confirm your renewable Guardian session is stored in AndroidKeyStore and never scanned on the Child phone.'
+  },
+  {
+    id: 'step_pair_child',
+    phase: '03. Isolate Child',
+    title: 'Pair Child Phone via 15-Min Single-Use FGCHILD21 QR or AES-256-GCM LAN',
+    instruction:
+      'Ensure Firebase Anonymous Sign-In is enabled in Firebase Console. Click "Pair Child Phone" to issue a 15-minute single-use FGCHILD21 QR (zero Guardian credentials). Scan on Phone B and verify the session flips to CLAIMED.'
   },
   {
     id: 'step_perms',
-    phase: '03. OS Permissions',
-    title: 'Grant Usage Access, Overlay, VPN Shield, Notifications, and Battery Exemption on Phone B',
+    phase: '04. Permissions & Bypass',
+    title: 'Complete 5 OS Permissions and Verify Private DNS Detection on Phone B',
     instruction:
-      'Complete the 5-item protection checklist on Phone B (including Exempt from Battery Optimization for MIUI/vivo background reliability).'
+      'Grant Usage Access, Overlay, Local VPN Shield, Notifications, and Battery Optimization exemption. Confirm the Provisioning Mode displays truthfully ("Standard Companion" unless provisioned via ADB Device Owner) and check Private DNS warning status.'
   },
   {
-    id: 'step_limits',
-    phase: '04. Apps, Categories & Bedtime',
-    title: 'Test Real Installed App Picker, Category Quotas, Bedtime Editor, and Direct Bonus Grant',
+    id: 'step_security',
+    phase: '05. Policy History, PIN Lockout & Revoke',
+    title: 'Test Policy Rollback, 5-Attempt PIN Lockout, and Instant Synchronous Revocation',
     instruction:
-      'Pick real installed apps synced from Phone B inside Phone A Rules, set Games/Social category limits and Weekday/Weekend bedtime curfews, and test Instant Lock + spontaneous +15m/+30m bonus grants.'
-  },
-  {
-    id: 'step_tamper',
-    phase: '05. Anti-Tamper PIN & Audit',
-    title: 'Verify Guardian PIN Gate on Child Phone and Immutable Audit Log on Parent',
-    instruction:
-      'Try tapping Unpair, Stop Monitor, or Pause VPN on Phone B — verify the Guardian PIN dialog blocks unauthorized changes and logs failed PIN or permission-revocation alerts to Phone A Audit Log.'
+      'Edit a rule and restore a prior version in Policy History; confirm Child enforces the new monotonic version. Enter 5 wrong PINs on Phone B to verify the 5-minute monotonic lockout. Finally test Revoke / Unpair from Web or Parent APK.'
   }
 ];
 
-const CHECKLIST_STORAGE_KEY = 'familyguard_physical_test_checklist_v2';
+const CHECKLIST_STORAGE_KEY = 'familyguard_physical_test_checklist_v21';
+const DPM_COMMAND =
+  'adb shell dpm set-device-owner com.familyguard.child/.receiver.FamilyGuardAdminReceiver';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -178,16 +186,22 @@ export const MobileApkDownloadsConsole: React.FC = () => {
       <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
         <div className="space-y-2 max-w-3xl">
           <h2 className="text-xl font-bold tracking-tight text-white">
-            FamilyGuard v2.0 Hybrid Cloud &amp; Offline LAN APKs
+            FamilyGuard v2.1 Release-Signed Hybrid APKs
           </h2>
           <p className="text-sm text-slate-300 leading-relaxed">
-            Install the Parent v2.0 APK on Phone A and the Child v2.0 APK on Phone B. Both apps support full-scale multi-child policies, real installed app picking, bedtime curfews, anti-tamper Guardian PIN protection, automatic Firestore Cloud Sync, and offline Wi-Fi LAN + signed QR fallback.
+            Private release-signed Android APKs featuring AndroidKeyStore AES-256-GCM secret storage, isolated single-use Child cloud pairing, AES-256-GCM encrypted LAN fallback (port 8765), PBKDF2-HMAC-SHA256 Guardian PIN lockout, Private DNS bypass detection, and transactional policy rollback.
           </p>
           {manifest && (
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 font-mono tabular-nums pt-1">
               <span>{manifest.connectivityMode}</span>
               <span aria-hidden="true">·</span>
               <span>Gradle {manifest.gradleVersion}</span>
+              {manifest.firebaseProjectId && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>Project {manifest.firebaseProjectId}</span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <span>Built {formatUtcTimestamp(manifest.generatedAtIso)}</span>
             </div>
@@ -230,7 +244,7 @@ export const MobileApkDownloadsConsole: React.FC = () => {
           <div className="space-y-1 max-w-lg mx-auto">
             <h3 className="text-base font-semibold text-white">APK Artifacts Not Found</h3>
             <p className="text-xs text-slate-400">
-              {loadError || 'No debug APK builds have been published to the public downloads folder yet.'}
+              {loadError || 'No release-signed APK builds have been published to the public downloads folder yet.'}
             </p>
           </div>
           <button
@@ -246,6 +260,7 @@ export const MobileApkDownloadsConsole: React.FC = () => {
         <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {manifest.artifacts.map((apk) => {
             const isParent = apk.id === 'parent';
+            const certSha = apk.signingCertSha256 || manifest.signingCertSha256 || '';
             const fullUrl =
               typeof window !== 'undefined' ? `${window.location.origin}${apk.downloadPath}` : apk.downloadPath;
 
@@ -265,7 +280,7 @@ export const MobileApkDownloadsConsole: React.FC = () => {
                         )}
                         <span>{apk.targetPhone}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{apk.buildType}</span>
+                        <span className="text-emerald-300 font-mono">{apk.buildType}</span>
                       </div>
                       <h3 className="text-lg font-bold text-white truncate">{apk.appName}</h3>
                       <p className="text-xs font-mono text-slate-400 truncate">{apk.applicationId}</p>
@@ -276,12 +291,12 @@ export const MobileApkDownloadsConsole: React.FC = () => {
                         {formatBytes(apk.sizeBytes)}
                       </div>
                       <div className="text-xs font-mono tabular-nums text-emerald-400">
-                        v{apk.versionName}
+                        v{apk.versionName} ({apk.versionCode})
                       </div>
                     </div>
                   </div>
 
-                  {/* Metadata Line & Checksum */}
+                  {/* Metadata Line, APK SHA-256 & Signing Certificate Fingerprint */}
                   <div className="pt-3 border-t border-slate-800 space-y-2.5 text-xs">
                     <div className="flex flex-wrap items-center gap-2 text-slate-300 font-mono tabular-nums">
                       <span>Android {apk.minSdk}+ (Target API {apk.targetSdk})</span>
@@ -291,8 +306,8 @@ export const MobileApkDownloadsConsole: React.FC = () => {
 
                     <div className="flex items-center justify-between gap-3 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
                       <div className="min-w-0">
-                        <span className="text-slate-400 mr-2">SHA-256</span>
-                        <span className="font-mono tabular-nums text-slate-200 truncate inline-block align-bottom max-w-[260px] sm:max-w-[340px]">
+                        <span className="text-slate-400 mr-2">APK SHA-256</span>
+                        <span className="font-mono tabular-nums text-slate-200 truncate inline-block align-bottom max-w-[240px] sm:max-w-[320px]">
                           {apk.sha256}
                         </span>
                       </div>
@@ -314,6 +329,35 @@ export const MobileApkDownloadsConsole: React.FC = () => {
                         )}
                       </button>
                     </div>
+
+                    {certSha && (
+                      <div className="flex items-center justify-between gap-3 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+                        <div className="min-w-0 flex items-center gap-1.5">
+                          <KeyRound className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                          <span className="text-slate-400 shrink-0">Cert SHA-256</span>
+                          <span className="font-mono tabular-nums text-indigo-200 truncate inline-block max-w-[200px] sm:max-w-[280px]">
+                            {certSha}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => copyValue(`cert-${apk.id}`, certSha)}
+                          className="inline-flex items-center gap-1 text-xs text-slate-300 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {copiedId === `cert-${apk.id}` ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>Copy</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
 
                     <p className="text-xs text-slate-400 leading-relaxed">
                       Permissions: {apk.keyPermissions.join(' · ')}
@@ -360,13 +404,64 @@ export const MobileApkDownloadsConsole: React.FC = () => {
         </section>
       )}
 
+      {/* Upgrade Safety & Optional Managed Device Owner Provisioning */}
+      <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-3 text-xs">
+          <div className="flex items-center gap-2 text-sm font-bold text-white">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>Upgrade &amp; Signing Continuity Notes</span>
+          </div>
+          <p className="text-slate-300 leading-relaxed">
+            <strong>Migrating from v2.0 debug builds:</strong> Because v2.1 switches from the default Android debug key to a dedicated private release signing certificate, uninstall the v2.0 debug APK once on each phone before installing v2.1.0. All subsequent v2.1+ release builds signed with the same private keystore will upgrade in-place while preserving AndroidKeyStore secrets.
+          </p>
+          <p className="text-slate-400 leading-relaxed">
+            <strong>Standard Companion honesty:</strong> Without Device Owner provisioning, Android allows the device user to disable VPN or uninstall apps via OS Settings; FamilyGuard detects permission revocation, Private DNS bypass, and missing heartbeats and logs tamper alerts to your Parent console.
+          </p>
+        </div>
+
+        <div className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-3 text-xs">
+          <div className="flex items-center gap-2 text-sm font-bold text-white">
+            <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span>Optional Managed Device Owner Provisioning</span>
+          </div>
+          <p className="text-slate-300 leading-relaxed">
+            On a freshly factory-reset child Android device (with no Google/OEM accounts added yet), you may optionally enable OS-level app suspension and uninstall protection via ADB:
+          </p>
+          <div className="flex items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2.5">
+            <code className="font-mono text-[11px] text-emerald-300 overflow-x-auto whitespace-nowrap">
+              {DPM_COMMAND}
+            </code>
+            <button
+              type="button"
+              onClick={() => copyValue('dpm-cmd', DPM_COMMAND)}
+              className="inline-flex items-center gap-1 text-xs text-slate-300 hover:text-white shrink-0 cursor-pointer"
+            >
+              {copiedId === 'dpm-cmd' ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+          </div>
+          <p className="text-slate-400 leading-relaxed">
+            Once provisioned, FamilyGuard Child v2.1 automatically verifies <span className="font-mono text-slate-300">isDeviceOwnerApp()</span> and updates the UI status to <strong>Managed Device Owner</strong>.
+          </p>
+        </div>
+      </section>
+
       {/* Interactive Physical Two-Phone Test Checklist */}
       <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2 text-xs text-slate-400 font-medium">
               <Wifi className="w-3.5 h-3.5 text-indigo-400" />
-              <span>Two-Phone Offline Verification</span>
+              <span>Two-Phone v2.1 Security &amp; Sync Verification</span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums text-slate-300">
                 {completedCount} / {PHYSICAL_TEST_STEPS.length} Completed

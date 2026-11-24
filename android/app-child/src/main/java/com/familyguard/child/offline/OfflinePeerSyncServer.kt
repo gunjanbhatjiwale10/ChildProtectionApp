@@ -4,21 +4,22 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.util.Log
-import com.familyguard.child.pairing.CapabilityNegotiator
+import com.familyguard.child.policy.DeviceOwnerHelper
+import com.familyguard.core.offline.LanCryptoEnvelope
+import com.familyguard.core.offline.LanReplayGuard
 import com.familyguard.core.offline.OfflineChildTelemetry
 import com.familyguard.core.offline.OfflineCryptoHelper
 import com.familyguard.core.offline.OfflinePolicySnapshot
 import org.json.JSONObject
 import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.Executors
 
 /**
- * Lightweight local LAN HTTP/1.1 + HMAC-SHA256 peer sync server running on the Child device.
- * Enables direct two-phone sync over shared Wi-Fi or mobile hotspot without any cloud backend.
+ * Hardened Local LAN HTTP/1.1 + AES-256-GCM AEAD + Nonce Replay Guard peer sync server (v2.1).
+ * Encrypts & authenticates /policy, /telemetry, /extra-time/decision, and /revoke on port 8765.
  */
 class OfflinePeerSyncServer(
     private val context: Context,
@@ -36,6 +37,7 @@ class OfflinePeerSyncServer(
     private val executor = Executors.newFixedThreadPool(4)
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
+    private val replayGuard = LanReplayGuard(maxEntries = 500, maxSkewMs = 60_000L)
 
     fun start() {
         if (running) return
@@ -45,7 +47,7 @@ class OfflinePeerSyncServer(
                 serverSocket = ServerSocket(OfflineCryptoHelper.PEER_SYNC_PORT).apply {
                     reuseAddress = true
                 }
-                Log.i(TAG, "Peer sync server listening on port ${OfflineCryptoHelper.PEER_SYNC_PORT}")
+                Log.i(TAG, "Encrypted LAN peer sync server listening on port ${OfflineCryptoHelper.PEER_SYNC_PORT}")
                 registerNsdService()
                 while (running) {
                     val client = serverSocket?.accept() ?: break
@@ -78,6 +80,8 @@ class OfflinePeerSyncServer(
                 val request = readHttpRequest(input) ?: return
                 val out = client.getOutputStream()
 
+                val encHeader = request.headers[LanCryptoEnvelope.HEADER_PROTOCOL.lowercase()] ?: ""
+                val isAead = encHeader == LanCryptoEnvelope.PROTOCOL_VERSION
                 val signature = request.headers["x-fg-signature"] ?: ""
                 val paired = stateStore.state.value.pairedIdentity
 
@@ -86,12 +90,16 @@ class OfflinePeerSyncServer(
                         val runtime = stateStore.state.value
                         val body = JSONObject().apply {
                             put("status", "OK")
+                            put("protocol", LanCryptoEnvelope.PROTOCOL_VERSION)
                             put("paired", paired != null)
                             put("familyId", paired?.familyId ?: "")
                             put("childName", paired?.childName ?: android.os.Build.MODEL)
                             put("deviceId", paired?.deviceId ?: "")
+                            put("provisioningMode", runtime.provisioningMode)
                             put("port", OfflineCryptoHelper.PEER_SYNC_PORT)
                             put("policyVersion", runtime.policy.version)
+                            put("receivedPolicyVersion", runtime.receivedPolicyVersion)
+                            put("enforcedPolicyVersion", runtime.enforcedPolicyVersion)
                         }.toString()
                         writeResponse(out, 200, "OK", body)
                     }
@@ -101,47 +109,61 @@ class OfflinePeerSyncServer(
                             writeResponse(out, 409, "Conflict", """{"error":"DEVICE_NOT_PAIRED"}""")
                             return
                         }
-                        if (!OfflineCryptoHelper.verifySignature(paired.hmacSecretHex, request.body, signature)) {
-                            writeResponse(out, 401, "Unauthorized", """{"error":"INVALID_HMAC_SIGNATURE"}""")
+                        val plainBody = unwrapRequestBody(paired, "/policy", request.body, isAead, signature)
+                        if (plainBody == null) {
+                            writeResponse(out, 401, "Unauthorized", """{"error":"INVALID_OR_REPLAYED_PACKET"}""")
                             return
                         }
-                        val policy = OfflinePolicySnapshot.fromJsonObject(JSONObject(request.body))
-                        val applied = stateStore.applyPolicy(policy, "LAN Wi-Fi Sync")
+                        val policy = OfflinePolicySnapshot.fromJsonObject(JSONObject(plainBody))
+                        val applied = stateStore.applyPolicy(policy, "AES-GCM LAN Sync")
                         if (applied) {
                             onPolicyApplied(policy)
                         }
+                        val runtime = stateStore.state.value
                         val resp = JSONObject().apply {
                             put("status", "ACKNOWLEDGED")
-                            put("appliedVersion", stateStore.state.value.policy.version)
-                            put("checksumSha256", stateStore.state.value.policy.checksumSha256())
+                            put("appliedVersion", runtime.policy.version)
+                            put("receivedPolicyVersion", runtime.receivedPolicyVersion)
+                            put("enforcedPolicyVersion", runtime.enforcedPolicyVersion)
+                            put("checksumSha256", runtime.policy.checksumSha256())
                         }.toString()
-                        writeResponse(out, 200, "OK", resp)
+                        writeMaybeEncryptedResponse(out, 200, "OK", resp, paired, "/policy", isAead)
                     }
 
-                    request.method == "GET" && request.path == "/telemetry" -> {
+                    (request.method == "GET" || request.method == "POST") && request.path == "/telemetry" -> {
                         if (paired == null) {
                             writeResponse(out, 409, "Conflict", """{"error":"DEVICE_NOT_PAIRED"}""")
                             return
                         }
-                        val tsHeader = request.headers["x-fg-timestamp"] ?: ""
-                        if (!OfflineCryptoHelper.verifySignature(paired.hmacSecretHex, tsHeader, signature)) {
-                            writeResponse(out, 401, "Unauthorized", """{"error":"INVALID_HMAC_SIGNATURE"}""")
+                        val verified = if (isAead) {
+                            unwrapRequestBody(paired, "/telemetry", request.body, true, "") != null
+                        } else {
+                            val tsHeader = request.headers["x-fg-timestamp"] ?: ""
+                            OfflineCryptoHelper.verifySignature(paired.hmacSecretHex, tsHeader, signature)
+                        }
+                        if (!verified) {
+                            writeResponse(out, 401, "Unauthorized", """{"error":"INVALID_OR_REPLAYED_PACKET"}""")
                             return
                         }
                         val runtime = stateStore.state.value
-                        val cap = CapabilityNegotiator(context).probeDeviceCapabilities()
+                        val privateDns = DeviceOwnerHelper.detectPrivateDnsState(context)
                         val telemetry = OfflineChildTelemetry(
                             deviceId = paired.deviceId,
                             deviceName = android.os.Build.MODEL,
                             childName = paired.childName,
-                            provisioningMode = cap.provisioningMode,
-                            appliedPolicyVersion = runtime.policy.version,
+                            provisioningMode = DeviceOwnerHelper.provisioningMode(context),
+                            appliedPolicyVersion = runtime.enforcedPolicyVersion,
+                            receivedPolicyVersion = runtime.receivedPolicyVersion,
+                            enforcedPolicyVersion = runtime.enforcedPolicyVersion,
                             usageAccessGranted = runtime.usageStatsGranted,
                             overlayGranted = runtime.overlayGranted,
                             vpnPrepared = runtime.vpnPrepared,
                             vpnRunning = runtime.vpnRunning,
                             batteryUnoptimized = runtime.batteryUnoptimized,
                             batteryPercent = runtime.batteryPercent,
+                            charging = DeviceOwnerHelper.isBatteryCharging(context),
+                            privateDnsActive = privateDns.active,
+                            privateDnsServer = privateDns.serverName,
                             todayTotalUsedMinutes = runtime.todayTotalUsedMinutes,
                             topAppsUsage = runtime.topAppsUsage,
                             installedApps = runtime.installedApps,
@@ -152,7 +174,15 @@ class OfflinePeerSyncServer(
                             tamperAlerts = runtime.tamperAlerts.take(20),
                             timestampMillis = System.currentTimeMillis()
                         )
-                        writeResponse(out, 200, "OK", telemetry.toJsonObject().toString())
+                        writeMaybeEncryptedResponse(
+                            out,
+                            200,
+                            "OK",
+                            telemetry.toJsonObject().toString(),
+                            paired,
+                            "/telemetry",
+                            isAead
+                        )
                     }
 
                     request.method == "POST" && request.path == "/extra-time/decision" -> {
@@ -160,17 +190,18 @@ class OfflinePeerSyncServer(
                             writeResponse(out, 409, "Conflict", """{"error":"DEVICE_NOT_PAIRED"}""")
                             return
                         }
-                        if (!OfflineCryptoHelper.verifySignature(paired.hmacSecretHex, request.body, signature)) {
-                            writeResponse(out, 401, "Unauthorized", """{"error":"INVALID_HMAC_SIGNATURE"}""")
+                        val plainBody = unwrapRequestBody(paired, "/extra-time/decision", request.body, isAead, signature)
+                        if (plainBody == null) {
+                            writeResponse(out, 401, "Unauthorized", """{"error":"INVALID_OR_REPLAYED_PACKET"}""")
                             return
                         }
-                        val obj = JSONObject(request.body)
+                        val obj = JSONObject(plainBody)
                         val requestId = obj.optString("requestId").takeIf { it.isNotBlank() && it != "null" }
                         val approved = obj.optBoolean("approved", false)
                         val pkgName = obj.optString("packageName").takeIf { it.isNotBlank() && it != "null" }
                         val minutes = obj.optInt("minutesGranted", 15)
                         stateStore.applyExtraTimeDecision(requestId, approved, pkgName, minutes)
-                        writeResponse(out, 200, "OK", """{"status":"APPLIED"}""")
+                        writeMaybeEncryptedResponse(out, 200, "OK", """{"status":"APPLIED"}""", paired, "/extra-time/decision", isAead)
                     }
 
                     request.method == "POST" && request.path == "/revoke" -> {
@@ -178,12 +209,13 @@ class OfflinePeerSyncServer(
                             writeResponse(out, 200, "OK", """{"status":"ALREADY_UNPAIRED"}""")
                             return
                         }
-                        if (!OfflineCryptoHelper.verifySignature(paired.hmacSecretHex, request.body, signature)) {
-                            writeResponse(out, 401, "Unauthorized", """{"error":"INVALID_HMAC_SIGNATURE"}""")
+                        val plainBody = unwrapRequestBody(paired, "/revoke", request.body, isAead, signature)
+                        if (plainBody == null) {
+                            writeResponse(out, 401, "Unauthorized", """{"error":"INVALID_OR_REPLAYED_PACKET"}""")
                             return
                         }
-                        stateStore.unpair("Remotely unpaired by Guardian over LAN")
-                        writeResponse(out, 200, "OK", """{"status":"REVOKED"}""")
+                        stateStore.unpair("Remotely unpaired by Guardian over encrypted LAN")
+                        writeMaybeEncryptedResponse(out, 200, "OK", """{"status":"REVOKED"}""", paired, "/revoke", isAead)
                     }
 
                     else -> {
@@ -196,6 +228,58 @@ class OfflinePeerSyncServer(
         }
     }
 
+    private fun unwrapRequestBody(
+        paired: PairedDeviceIdentity,
+        route: String,
+        body: String,
+        isAead: Boolean,
+        legacySignature: String
+    ): String? {
+        return if (isAead) {
+            val dec = LanCryptoEnvelope.decrypt(
+                hmacSecretHex = paired.hmacSecretHex,
+                expectedFamilyId = paired.familyId,
+                expectedRoute = route,
+                envelopeJson = body,
+                replayGuard = replayGuard
+            )
+            if (dec.success) {
+                dec.payload
+            } else {
+                Log.w(TAG, "Rejected LAN AEAD packet on $route: ${dec.errorCode}")
+                null
+            }
+        } else {
+            if (OfflineCryptoHelper.verifySignature(paired.hmacSecretHex, body, legacySignature)) {
+                body
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun writeMaybeEncryptedResponse(
+        out: OutputStream,
+        code: Int,
+        reason: String,
+        plainJson: String,
+        paired: PairedDeviceIdentity,
+        route: String,
+        encrypt: Boolean
+    ) {
+        if (encrypt) {
+            val env = LanCryptoEnvelope.encrypt(
+                hmacSecretHex = paired.hmacSecretHex,
+                familyId = paired.familyId,
+                route = route,
+                plaintext = plainJson
+            )
+            writeResponse(out, code, reason, env, extraHeader = "${LanCryptoEnvelope.HEADER_PROTOCOL}: ${LanCryptoEnvelope.PROTOCOL_VERSION}\r\n")
+        } else {
+            writeResponse(out, code, reason, plainJson)
+        }
+    }
+
     private data class HttpReq(
         val method: String,
         val path: String,
@@ -204,8 +288,6 @@ class OfflinePeerSyncServer(
     )
 
     private fun readHttpRequest(input: BufferedInputStream): HttpReq? {
-        val headerBytes = ByteArrayOutputStream()
-        var prev = -1
         var curr: Int
         var line = StringBuilder()
         var requestLine: String? = null
@@ -216,9 +298,7 @@ class OfflinePeerSyncServer(
             if (curr == -1) return null
             if (curr == '\n'.code) {
                 val cleanLine = line.toString().trimEnd('\r')
-                if (cleanLine.isEmpty()) {
-                    break
-                }
+                if (cleanLine.isEmpty()) break
                 if (requestLine == null) {
                     requestLine = cleanLine
                 } else {
@@ -232,14 +312,13 @@ class OfflinePeerSyncServer(
             } else {
                 line.append(curr.toChar())
             }
-            prev = curr
         }
 
         val parts = (requestLine ?: return null).split(" ")
         if (parts.size < 2) return null
         val method = parts[0].uppercase()
         val path = parts[1].substringBefore("?")
-        val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 512_000) ?: 0
 
         val bodyBytes = ByteArray(contentLength)
         var readTotal = 0
@@ -252,11 +331,18 @@ class OfflinePeerSyncServer(
         return HttpReq(method, path, headers, body)
     }
 
-    private fun writeResponse(out: OutputStream, code: Int, reason: String, jsonBody: String) {
+    private fun writeResponse(
+        out: OutputStream,
+        code: Int,
+        reason: String,
+        jsonBody: String,
+        extraHeader: String = ""
+    ) {
         val bodyBytes = jsonBody.toByteArray(Charsets.UTF_8)
         val headers = buildString {
             append("HTTP/1.1 $code $reason\r\n")
             append("Content-Type: application/json\r\n")
+            if (extraHeader.isNotEmpty()) append(extraHeader)
             append("Content-Length: ${bodyBytes.size}\r\n")
             append("Connection: close\r\n\r\n")
         }

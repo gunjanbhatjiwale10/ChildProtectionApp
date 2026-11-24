@@ -12,8 +12,13 @@ import java.net.NetworkInterface
 import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Mac
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
+/**
+ * Legacy v2.0 CloudSyncSession retained for backward-compatible migration and Parent fallback.
+ */
 data class CloudSyncSession(
     val projectId: String,
     val databaseId: String,
@@ -90,6 +95,377 @@ data class CloudSyncSession(
         }
     }
 }
+
+/**
+ * v2.1 Parent-Only Renewable Cloud Session (QR prefix: FGPARENT2:).
+ * Carries Guardian's renewable Firebase Auth refreshToken + Web API key.
+ * NEVER shared with or persisted on Child devices.
+ */
+data class ParentCloudSession(
+    val projectId: String,
+    val databaseId: String,
+    val apiKey: String,
+    val familyId: String,
+    val familyName: String,
+    val ownerUid: String,
+    val childId: String,
+    val childName: String,
+    val syncCode: String,
+    val hmacSecretHex: String,
+    val guardianPinHash: String = "",
+    val refreshToken: String,
+    val idToken: String,
+    val idTokenExpiresAtMs: Long = System.currentTimeMillis() + 3_300_000L
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("pid", projectId)
+        put("db", databaseId)
+        put("key", apiKey)
+        put("fid", familyId)
+        put("fn", familyName)
+        put("uid", ownerUid)
+        put("cid", childId)
+        put("cn", childName)
+        put("code", syncCode)
+        put("sec", hmacSecretHex)
+        put("pinHash", guardianPinHash)
+        put("rtok", refreshToken)
+        put("tok", idToken)
+        put("exp", idTokenExpiresAtMs)
+    }
+
+    fun toLegacyCloudSession(): CloudSyncSession = CloudSyncSession(
+        projectId = projectId,
+        databaseId = databaseId,
+        familyId = familyId,
+        familyName = familyName,
+        ownerUid = ownerUid,
+        childId = childId,
+        childName = childName,
+        syncCode = syncCode,
+        guardianPinHash = guardianPinHash,
+        idToken = idToken
+    )
+
+    companion object {
+        fun fromQrString(raw: String): ParentCloudSession? {
+            return try {
+                val trimmed = raw.trim()
+                if (!trimmed.startsWith("FGPARENT2:")) return null
+                val obj = JSONObject(trimmed.removePrefix("FGPARENT2:"))
+                fromJson(obj)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        fun fromJson(obj: JSONObject): ParentCloudSession? {
+            return try {
+                val pid = obj.getString("pid")
+                val db = obj.getString("db")
+                val key = obj.optString("key", "")
+                val fid = obj.getString("fid")
+                val uid = obj.getString("uid")
+                val tok = obj.optString("tok", "")
+                val rtok = obj.optString("rtok", "")
+                if (pid.isBlank() || db.isBlank() || fid.isBlank() || uid.isBlank()) return null
+                if (tok.isBlank() && rtok.isBlank()) return null
+                ParentCloudSession(
+                    projectId = pid,
+                    databaseId = db,
+                    apiKey = key,
+                    familyId = fid,
+                    familyName = obj.optString("fn", "FamilyGuard"),
+                    ownerUid = uid,
+                    childId = obj.optString("cid", "child-offline-01"),
+                    childName = obj.optString("cn", "Child"),
+                    syncCode = obj.optString("code", "SYNC00"),
+                    hmacSecretHex = obj.optString("sec", ""),
+                    guardianPinHash = obj.optString("pinHash", ""),
+                    refreshToken = rtok,
+                    idToken = tok,
+                    idTokenExpiresAtMs = obj.optLong("exp", System.currentTimeMillis() + 3_300_000L)
+                )
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+}
+
+/**
+ * v2.1 Single-Use 15-Minute Child Pairing Payload (QR prefix: FGCHILD21:).
+ * Contains ZERO Guardian ID/refresh tokens. Child claims this session via its own
+ * isolated Firebase Auth Anonymous identity and cryptographic claimProof.
+ */
+data class ChildPairingPayload(
+    val projectId: String,
+    val databaseId: String,
+    val apiKey: String,
+    val familyId: String,
+    val familyName: String,
+    val ownerUid: String,
+    val childId: String,
+    val childName: String,
+    val sessionId: String,
+    val sixDigitCode: String,
+    val hmacSecretHex: String,
+    val guardianPinHash: String = "",
+    val expiresAtMillis: Long = System.currentTimeMillis() + 900_000L
+) {
+    fun toQrString(): String {
+        val obj = JSONObject().apply {
+            put("pid", projectId)
+            put("db", databaseId)
+            put("key", apiKey)
+            put("fid", familyId)
+            put("fn", familyName)
+            put("oid", ownerUid)
+            put("cid", childId)
+            put("cn", childName)
+            put("sid", sessionId)
+            put("code", sixDigitCode)
+            put("sec", hmacSecretHex)
+            if (guardianPinHash.isNotBlank()) put("pin", guardianPinHash)
+            put("exp", expiresAtMillis)
+        }
+        return "FGCHILD21:$obj"
+    }
+
+    companion object {
+        fun fromQrString(raw: String): ChildPairingPayload? {
+            return try {
+                val trimmed = raw.trim()
+                if (!trimmed.startsWith("FGCHILD21:")) return null
+                val obj = JSONObject(trimmed.removePrefix("FGCHILD21:"))
+                val pid = obj.getString("pid")
+                val db = obj.getString("db")
+                val key = obj.getString("key")
+                val fid = obj.getString("fid")
+                val oid = obj.getString("oid")
+                val cid = obj.getString("cid")
+                val sid = obj.getString("sid")
+                val code = obj.getString("code")
+                if (pid.isBlank() || db.isBlank() || key.isBlank() || fid.isBlank() ||
+                    oid.isBlank() || cid.isBlank() || sid.isBlank() || code.isBlank()
+                ) {
+                    return null
+                }
+                ChildPairingPayload(
+                    projectId = pid,
+                    databaseId = db,
+                    apiKey = key,
+                    familyId = fid,
+                    familyName = obj.optString("fn", "FamilyGuard"),
+                    ownerUid = oid,
+                    childId = cid,
+                    childName = obj.optString("cn", "Child"),
+                    sessionId = sid,
+                    sixDigitCode = code,
+                    hmacSecretHex = obj.optString("sec", ""),
+                    guardianPinHash = obj.optString("pin", ""),
+                    expiresAtMillis = obj.optLong("exp", System.currentTimeMillis() + 900_000L)
+                )
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+}
+
+/**
+ * Isolated Child Device Cloud Session persisted inside AndroidKeyStore on the Child phone
+ * after completing atomic pairing session claim. Holds ONLY the Child device's own Firebase
+ * Auth UID + renewable refresh token (never Guardian credentials).
+ */
+data class ChildDeviceCloudSession(
+    val projectId: String,
+    val databaseId: String,
+    val apiKey: String,
+    val familyId: String,
+    val familyName: String,
+    val ownerUid: String,
+    val childId: String,
+    val childName: String,
+    val deviceId: String,
+    val deviceAuthUid: String,
+    val deviceRefreshToken: String,
+    val deviceIdToken: String,
+    val idTokenExpiresAtMs: Long,
+    val hmacSecretHex: String,
+    val guardianPinHash: String = ""
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("pid", projectId)
+        put("db", databaseId)
+        put("key", apiKey)
+        put("fid", familyId)
+        put("fn", familyName)
+        put("oid", ownerUid)
+        put("cid", childId)
+        put("cn", childName)
+        put("did", deviceId)
+        put("duid", deviceAuthUid)
+        put("rtok", deviceRefreshToken)
+        put("tok", deviceIdToken)
+        put("exp", idTokenExpiresAtMs)
+        put("sec", hmacSecretHex)
+        put("pin", guardianPinHash)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): ChildDeviceCloudSession? {
+            return try {
+                val pid = obj.getString("pid")
+                val db = obj.getString("db")
+                val key = obj.getString("key")
+                val fid = obj.getString("fid")
+                val oid = obj.getString("oid")
+                val cid = obj.getString("cid")
+                val did = obj.getString("did")
+                val duid = obj.getString("duid")
+                val rtok = obj.getString("rtok")
+                val tok = obj.getString("tok")
+                if (pid.isBlank() || fid.isBlank() || did.isBlank() || duid.isBlank()) return null
+                ChildDeviceCloudSession(
+                    projectId = pid,
+                    databaseId = db,
+                    apiKey = key,
+                    familyId = fid,
+                    familyName = obj.optString("fn", "FamilyGuard"),
+                    ownerUid = oid,
+                    childId = cid,
+                    childName = obj.optString("cn", "Child"),
+                    deviceId = did,
+                    deviceAuthUid = duid,
+                    deviceRefreshToken = rtok,
+                    deviceIdToken = tok,
+                    idTokenExpiresAtMs = obj.optLong("exp", System.currentTimeMillis() + 3_300_000L),
+                    hmacSecretHex = obj.optString("sec", ""),
+                    guardianPinHash = obj.optString("pin", "")
+                )
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+}
+
+/**
+ * Immutable Cloud Policy History Entry for audit and one-click rollback.
+ */
+data class PolicyHistoryEntry(
+    val policyId: String,
+    val childId: String,
+    val version: Int,
+    val summary: String,
+    val publishedByActor: String,
+    val rollbackFromVersion: Int = 0,
+    val dailyTotalLimitMinutes: Int,
+    val instantLockActive: Boolean,
+    val bedtimeEnabled: Boolean,
+    val bedtimeWeekdayStart: String,
+    val bedtimeWeekdayEnd: String,
+    val bedtimeWeekendStart: String,
+    val bedtimeWeekendEnd: String,
+    val categoryLimits: Map<String, Int>,
+    val appRules: List<OfflineAppRule>,
+    val blockedDomains: List<String>,
+    val allowedDomains: List<String>,
+    val vpnFilterEnabled: Boolean,
+    val policyChecksum: String = "",
+    val policySignature: String = "",
+    val createdAtMillis: Long = System.currentTimeMillis()
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("policyId", policyId)
+        put("childId", childId)
+        put("version", version)
+        put("summary", summary)
+        put("publishedByActor", publishedByActor)
+        put("rollbackFromVersion", rollbackFromVersion)
+        put("dailyTotalLimitMinutes", dailyTotalLimitMinutes)
+        put("instantLockActive", instantLockActive)
+        put("bedtimeEnabled", bedtimeEnabled)
+        put("bedtimeWeekdayStart", bedtimeWeekdayStart)
+        put("bedtimeWeekdayEnd", bedtimeWeekdayEnd)
+        put("bedtimeWeekendStart", bedtimeWeekendStart)
+        put("bedtimeWeekendEnd", bedtimeWeekendEnd)
+        put("categoryLimits", JSONObject().apply { categoryLimits.forEach { (k, v) -> put(k, v) } })
+        put("appRules", JSONArray().apply { appRules.forEach { put(it.toJson()) } })
+        put("blockedDomains", JSONArray(blockedDomains))
+        put("allowedDomains", JSONArray(allowedDomains))
+        put("vpnFilterEnabled", vpnFilterEnabled)
+        put("policyChecksum", policyChecksum)
+        put("policySignature", policySignature)
+        put("createdAtMillis", createdAtMillis)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): PolicyHistoryEntry {
+            val rulesArr = obj.optJSONArray("appRules") ?: JSONArray()
+            val rules = buildList {
+                for (i in 0 until rulesArr.length()) add(OfflineAppRule.fromJson(rulesArr.getJSONObject(i)))
+            }
+            val blkArr = obj.optJSONArray("blockedDomains") ?: JSONArray()
+            val blk = buildList { for (i in 0 until blkArr.length()) add(blkArr.getString(i)) }
+            val allowArr = obj.optJSONArray("allowedDomains") ?: JSONArray()
+            val allow = buildList { for (i in 0 until allowArr.length()) add(allowArr.getString(i)) }
+            val catObj = obj.optJSONObject("categoryLimits")
+            val cats = OfflinePolicySnapshot.defaultCategoryLimits().toMutableMap()
+            if (catObj != null) {
+                listOf("GAMES", "SOCIAL", "ENTERTAINMENT", "EDUCATION").forEach { k ->
+                    if (catObj.has(k)) cats[k] = catObj.optInt(k, cats[k] ?: 60)
+                }
+            }
+            return PolicyHistoryEntry(
+                policyId = obj.optString("policyId", "v1"),
+                childId = obj.optString("childId", ""),
+                version = obj.optInt("version", 1),
+                summary = obj.optString("summary", "Policy revision"),
+                publishedByActor = obj.optString("publishedByActor", "WEB_CONSOLE"),
+                rollbackFromVersion = obj.optInt("rollbackFromVersion", 0),
+                dailyTotalLimitMinutes = obj.optInt("dailyTotalLimitMinutes", 120),
+                instantLockActive = obj.optBoolean("instantLockActive", false),
+                bedtimeEnabled = obj.optBoolean("bedtimeEnabled", false),
+                bedtimeWeekdayStart = obj.optString("bedtimeWeekdayStart", "21:00"),
+                bedtimeWeekdayEnd = obj.optString("bedtimeWeekdayEnd", "07:00"),
+                bedtimeWeekendStart = obj.optString("bedtimeWeekendStart", "22:30"),
+                bedtimeWeekendEnd = obj.optString("bedtimeWeekendEnd", "08:00"),
+                categoryLimits = cats,
+                appRules = rules,
+                blockedDomains = blk,
+                allowedDomains = allow,
+                vpnFilterEnabled = obj.optBoolean("vpnFilterEnabled", true),
+                policyChecksum = obj.optString("policyChecksum", ""),
+                policySignature = obj.optString("policySignature", ""),
+                createdAtMillis = obj.optLong("createdAtMillis", System.currentTimeMillis())
+            )
+        }
+    }
+}
+
+data class CloudDeviceStatus(
+    val deviceId: String,
+    val deviceAuthUid: String,
+    val childId: String,
+    val deviceName: String,
+    val status: String,
+    val provisioningMode: String,
+    val syncTransport: String,
+    val batteryPercent: Int,
+    val charging: Boolean,
+    val todayUsedMinutes: Int,
+    val usageAccessGranted: Boolean,
+    val overlayGranted: Boolean,
+    val vpnRunning: Boolean,
+    val batteryUnoptimized: Boolean,
+    val privateDnsActive: Boolean,
+    val privateDnsServer: String,
+    val receivedPolicyVersion: Int,
+    val enforcedPolicyVersion: Int,
+    val lastSeenAtMillis: Long
+)
 
 data class PairingInvitePayload(
     val version: Int = 2,
@@ -287,8 +663,60 @@ data class OfflinePolicySnapshot(
     val guardianPinHash: String = "",
     val remoteRevoked: Boolean = false,
     val extraTimeGrants: List<OfflineExtraTimeGrant> = emptyList(),
-    val issuedAtMillis: Long = System.currentTimeMillis()
+    val issuedAtMillis: Long = System.currentTimeMillis(),
+    val policyChecksum: String = "",
+    val policySignature: String = "",
+    val publishedByActor: String = "SYSTEM"
 ) {
+    /**
+     * Canonical deterministic payload string shared across Web Console, Parent Android, and Child Android
+     * for checksum and HMAC-SHA256 policy signature verification.
+     */
+    fun canonicalPayloadForSigning(): String {
+        val sortedCats = listOf("EDUCATION", "ENTERTAINMENT", "GAMES", "SOCIAL")
+            .joinToString(",") { "$it=${categoryLimits[it] ?: 0}" }
+        val sortedRules = appRules.sortedBy { it.packageName }.joinToString(";") {
+            "${it.packageName}:${it.blocked}:${it.dailyLimitMinutes ?: -1}:${it.category}"
+        }
+        val sortedBlocked = customBlockedDomains.map { it.lowercase().trim() }.sorted().joinToString(",")
+        val sortedAllowed = customAllowedDomains.map { it.lowercase().trim() }.sorted().joinToString(",")
+        return listOf(
+            "v=$version",
+            "fid=$familyId",
+            "cid=$childId",
+            "daily=$dailyTotalLimitMinutes",
+            "lock=$instantLockActive",
+            "bed=$bedtimeEnabled|$bedtimeWeekdayStart-$bedtimeWeekdayEnd|$bedtimeWeekendStart-$bedtimeWeekendEnd",
+            "cats=$sortedCats",
+            "rules=$sortedRules",
+            "blk=$sortedBlocked",
+            "allow=$sortedAllowed",
+            "vpn=$vpnFilterEnabled"
+        ).joinToString("|")
+    }
+
+    fun checksumSha256(): String = OfflineCryptoHelper.sha256Hex(canonicalPayloadForSigning())
+
+    fun signWith(hmacSecretHex: String, actor: String = publishedByActor): OfflinePolicySnapshot {
+        val canonical = canonicalPayloadForSigning()
+        val checksum = OfflineCryptoHelper.sha256Hex(canonical)
+        val sig = if (hmacSecretHex.isNotBlank()) {
+            OfflineCryptoHelper.signPayload(hmacSecretHex, canonical)
+        } else {
+            ""
+        }
+        return copy(
+            policyChecksum = checksum,
+            policySignature = sig,
+            publishedByActor = actor
+        )
+    }
+
+    fun verifySignature(hmacSecretHex: String): Boolean {
+        if (policySignature.isBlank() || hmacSecretHex.isBlank()) return true
+        return OfflineCryptoHelper.verifySignature(hmacSecretHex, canonicalPayloadForSigning(), policySignature)
+    }
+
     fun toJsonObject(): JSONObject = JSONObject().apply {
         put("version", version)
         put("familyId", familyId)
@@ -314,12 +742,14 @@ data class OfflinePolicySnapshot(
         put("remoteRevoked", remoteRevoked)
         put("extraTimeGrants", JSONArray().apply { extraTimeGrants.forEach { put(it.toJson()) } })
         put("issuedAtMillis", issuedAtMillis)
+        put("policyChecksum", policyChecksum)
+        put("policySignature", policySignature)
+        put("publishedByActor", publishedByActor)
     }
 
-    fun checksumSha256(): String = OfflineCryptoHelper.sha256Hex(toJsonObject().toString())
-
     fun toSignedQrString(hmacSecretHex: String): String {
-        val payloadStr = toJsonObject().toString()
+        val signed = if (policySignature.isBlank() && hmacSecretHex.isNotBlank()) signWith(hmacSecretHex) else this
+        val payloadStr = signed.toJsonObject().toString()
         val sig = OfflineCryptoHelper.signPayload(hmacSecretHex, payloadStr)
         val wrapper = JSONObject().apply {
             put("payload", payloadStr)
@@ -403,7 +833,10 @@ data class OfflinePolicySnapshot(
                 guardianPinHash = obj.optString("guardianPinHash", ""),
                 remoteRevoked = obj.optBoolean("remoteRevoked", false),
                 extraTimeGrants = grants,
-                issuedAtMillis = obj.optLong("issuedAtMillis", System.currentTimeMillis())
+                issuedAtMillis = obj.optLong("issuedAtMillis", System.currentTimeMillis()),
+                policyChecksum = obj.optString("policyChecksum", ""),
+                policySignature = obj.optString("policySignature", ""),
+                publishedByActor = obj.optString("publishedByActor", "SYSTEM")
             )
         }
 
@@ -528,7 +961,13 @@ data class OfflineChildTelemetry(
     val dnsBlockedEvents: List<OfflineDnsEvent>,
     val pendingRequests: List<OfflineExtraTimeRequest>,
     val tamperAlerts: List<OfflineAuditEntry> = emptyList(),
-    val timestampMillis: Long
+    val timestampMillis: Long,
+    val receivedPolicyVersion: Int = appliedPolicyVersion,
+    val enforcedPolicyVersion: Int = appliedPolicyVersion,
+    val charging: Boolean = false,
+    val privateDnsActive: Boolean = false,
+    val privateDnsServer: String = "",
+    val eventId: String = ""
 ) {
     fun toJsonObject(): JSONObject = JSONObject().apply {
         put("deviceId", deviceId)
@@ -536,12 +975,17 @@ data class OfflineChildTelemetry(
         put("childName", childName)
         put("provisioningMode", provisioningMode)
         put("appliedPolicyVersion", appliedPolicyVersion)
+        put("receivedPolicyVersion", receivedPolicyVersion)
+        put("enforcedPolicyVersion", enforcedPolicyVersion)
         put("usageAccessGranted", usageAccessGranted)
         put("overlayGranted", overlayGranted)
         put("vpnPrepared", vpnPrepared)
         put("vpnRunning", vpnRunning)
         put("batteryUnoptimized", batteryUnoptimized)
         put("batteryPercent", batteryPercent)
+        put("charging", charging)
+        put("privateDnsActive", privateDnsActive)
+        put("privateDnsServer", privateDnsServer)
         put("todayTotalUsedMinutes", todayTotalUsedMinutes)
         put("topAppsUsage", JSONArray().apply { topAppsUsage.forEach { put(it.toJson()) } })
         put("installedApps", JSONArray().apply { installedApps.take(80).forEach { put(it.toJson()) } })
@@ -551,6 +995,7 @@ data class OfflineChildTelemetry(
         put("pendingRequests", JSONArray().apply { pendingRequests.forEach { put(it.toJson()) } })
         put("tamperAlerts", JSONArray().apply { tamperAlerts.take(20).forEach { put(it.toJson()) } })
         put("timestampMillis", timestampMillis)
+        put("eventId", eventId)
     }
 
     companion object {
@@ -575,18 +1020,24 @@ data class OfflineChildTelemetry(
             val alerts = buildList {
                 for (i in 0 until alertArr.length()) add(OfflineAuditEntry.fromJson(alertArr.getJSONObject(i)))
             }
+            val appliedVer = obj.optInt("appliedPolicyVersion", 0)
             return OfflineChildTelemetry(
                 deviceId = obj.getString("deviceId"),
                 deviceName = obj.getString("deviceName"),
                 childName = obj.getString("childName"),
                 provisioningMode = obj.optString("provisioningMode", "STANDARD_COMPANION"),
-                appliedPolicyVersion = obj.optInt("appliedPolicyVersion", 0),
+                appliedPolicyVersion = appliedVer,
+                receivedPolicyVersion = obj.optInt("receivedPolicyVersion", appliedVer),
+                enforcedPolicyVersion = obj.optInt("enforcedPolicyVersion", appliedVer),
                 usageAccessGranted = obj.optBoolean("usageAccessGranted", false),
                 overlayGranted = obj.optBoolean("overlayGranted", false),
                 vpnPrepared = obj.optBoolean("vpnPrepared", false),
                 vpnRunning = obj.optBoolean("vpnRunning", false),
                 batteryUnoptimized = obj.optBoolean("batteryUnoptimized", false),
                 batteryPercent = obj.optInt("batteryPercent", 100),
+                charging = obj.optBoolean("charging", false),
+                privateDnsActive = obj.optBoolean("privateDnsActive", false),
+                privateDnsServer = obj.optString("privateDnsServer", ""),
                 todayTotalUsedMinutes = obj.optInt("todayTotalUsedMinutes", 0),
                 topAppsUsage = apps,
                 installedApps = inst,
@@ -595,7 +1046,8 @@ data class OfflineChildTelemetry(
                 dnsBlockedEvents = dns,
                 pendingRequests = reqs,
                 tamperAlerts = alerts,
-                timestampMillis = obj.optLong("timestampMillis", System.currentTimeMillis())
+                timestampMillis = obj.optLong("timestampMillis", System.currentTimeMillis()),
+                eventId = obj.optString("eventId", "")
             )
         }
     }
@@ -604,6 +1056,8 @@ data class OfflineChildTelemetry(
 object OfflineCryptoHelper {
     const val PEER_SYNC_PORT = 8765
     const val NSD_SERVICE_TYPE = "_familyguard._tcp."
+    const val PBKDF2_ITERATIONS = 120_000
+    private const val PBKDF2_KEY_BITS = 256
 
     fun generateSecretHex(numBytes: Int = 32): String {
         val bytes = ByteArray(numBytes)
@@ -622,19 +1076,76 @@ object OfflineCryptoHelper {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    fun hashGuardianPin(pin: String): String {
-        val clean = pin.trim()
-        if (clean.isBlank()) return ""
-        return sha256Hex("FG2_PIN:$clean")
+    /**
+     * Proof-of-secret hash stored in /families/{fid}/pairingSessions/{sid}.claimCodeHash.
+     * Child proves knowledge of sixDigitCode by computing identical SHA-256 claimProof.
+     */
+    fun computePairingClaimHash(sessionId: String, sixDigitCode: String): String {
+        return sha256Hex("FG21_PAIR:${sessionId.trim()}:${sixDigitCode.trim()}")
     }
 
-    fun verifyGuardianPin(pin: String, expectedHash: String): Boolean {
-        if (expectedHash.isBlank()) return true
-        val computed = hashGuardianPin(pin)
+    /**
+     * Deterministic idempotent document ID for telemetry snapshots (prevents retry duplicates).
+     */
+    fun deterministicTelemetryEventId(deviceId: String, dateKey: String, bucketIndex: Long): String {
+        val cleanDev = deviceId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(32)
+        val cleanDate = dateKey.replace("-", "")
+        return "tel_${cleanDev}_${cleanDate}_b$bucketIndex"
+    }
+
+    /**
+     * Salted PBKDF2-HMAC-SHA256 Guardian PIN verifier interoperable with Web Crypto API.
+     * Format: pbkdf2_sha256$<iterations>$<32-hex-salt>$<64-hex-derived-key>
+     */
+    fun hashGuardianPin(pin: String, iterations: Int = PBKDF2_ITERATIONS): String {
+        val clean = pin.trim()
+        if (clean.isBlank()) return ""
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val derived = derivePbkdf2(clean, salt, iterations)
+        val saltHex = salt.joinToString("") { "%02x".format(it) }
+        val hashHex = derived.joinToString("") { "%02x".format(it) }
+        return "pbkdf2_sha256\$$iterations\$$saltHex\$$hashHex"
+    }
+
+    /**
+     * Verifies a Guardian PIN against either a v2.1 PBKDF2 verifier or a legacy v2.0 SHA-256 hash.
+     */
+    fun verifyGuardianPin(pin: String, expectedVerifier: String): Boolean {
+        if (expectedVerifier.isBlank()) return true
+        val clean = pin.trim()
+        if (expectedVerifier.startsWith("pbkdf2_sha256$")) {
+            val parts = expectedVerifier.split('$')
+            if (parts.size != 4) return false
+            val iterations = parts[1].toIntOrNull() ?: return false
+            if (iterations < 10_000 || iterations > 600_000) return false
+            val salt = hexToBytes(parts[2]) ?: return false
+            val expectedBytes = hexToBytes(parts[3]) ?: return false
+            val computed = derivePbkdf2(clean, salt, iterations)
+            return MessageDigest.isEqual(computed, expectedBytes)
+        }
+        // Backward-compatible verification for v2.0 64-hex SHA-256 PIN hashes
+        val computedLegacy = sha256Hex("FG2_PIN:$clean")
         return MessageDigest.isEqual(
-            computed.lowercase().toByteArray(Charsets.UTF_8),
-            expectedHash.lowercase().toByteArray(Charsets.UTF_8)
+            computedLegacy.lowercase().toByteArray(Charsets.UTF_8),
+            expectedVerifier.lowercase().toByteArray(Charsets.UTF_8)
         )
+    }
+
+    private fun derivePbkdf2(pin: String, salt: ByteArray, iterations: Int): ByteArray {
+        val spec = PBEKeySpec(pin.toCharArray(), salt, iterations, PBKDF2_KEY_BITS)
+        val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        return skf.generateSecret(spec).encoded
+    }
+
+    private fun hexToBytes(hex: String): ByteArray? {
+        if (hex.length % 2 != 0) return null
+        return try {
+            ByteArray(hex.length / 2) { i ->
+                hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     fun signPayload(secretHex: String, data: String): String {

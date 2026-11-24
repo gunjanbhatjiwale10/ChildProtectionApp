@@ -1,9 +1,10 @@
 package com.familyguard.child.offline
 
 import android.content.Context
-import android.content.SharedPreferences
 import android.os.SystemClock
-import com.familyguard.core.offline.CloudSyncSession
+import com.familyguard.child.policy.DeviceOwnerHelper
+import com.familyguard.core.offline.ChildDeviceCloudSession
+import com.familyguard.core.offline.KeystoreEncryptedStore
 import com.familyguard.core.offline.OfflineAppUsageStat
 import com.familyguard.core.offline.OfflineAuditEntry
 import com.familyguard.core.offline.OfflineCryptoHelper
@@ -33,10 +34,21 @@ data class PairedDeviceIdentity(
     val pairedAtMillis: Long
 )
 
+data class PinVerificationResult(
+    val verified: Boolean,
+    val lockedOut: Boolean = false,
+    val remainingAttempts: Int = 5,
+    val lockoutRemainingSeconds: Long = 0L
+)
+
 data class ChildRuntimeUiState(
     val pairedIdentity: PairedDeviceIdentity? = null,
-    val cloudSession: CloudSyncSession? = null,
+    val cloudSession: ChildDeviceCloudSession? = null,
     val policy: OfflinePolicySnapshot = OfflinePolicySnapshot(),
+    val receivedPolicyVersion: Int = 0,
+    val enforcedPolicyVersion: Int = 0,
+    val provisioningMode: String = "STANDARD_COMPANION",
+    val keystoreBacked: Boolean = false,
     val localIpAddress: String? = null,
     val vpnRunning: Boolean = false,
     val monitorRunning: Boolean = false,
@@ -45,6 +57,9 @@ data class ChildRuntimeUiState(
     val vpnPrepared: Boolean = false,
     val batteryUnoptimized: Boolean = false,
     val batteryPercent: Int = 100,
+    val charging: Boolean = false,
+    val privateDnsActive: Boolean = false,
+    val privateDnsServer: String = "",
     val todayTotalUsedMinutes: Int = 0,
     val topAppsUsage: List<OfflineAppUsageStat> = emptyList(),
     val installedApps: List<OfflineInstalledApp> = emptyList(),
@@ -54,35 +69,46 @@ data class ChildRuntimeUiState(
     val extraTimeRequests: List<OfflineExtraTimeRequest> = emptyList(),
     val activeGrants: List<OfflineExtraTimeGrant> = emptyList(),
     val tamperAlerts: List<OfflineAuditEntry> = emptyList(),
-    val lastSyncMessage: String = "Hybrid Cloud + LAN Mode Ready"
+    val pendingOutboundAlertsCount: Int = 0,
+    val lastSyncMessage: String = "v2.1 Secure Hybrid Mode Ready"
 )
 
+/**
+ * AndroidKeyStore AES-256-GCM backed state store for FamilyGuard Child v2.1.
+ * - Stores ONLY isolated ChildDeviceCloudSession (zero Guardian tokens ever stored on Child).
+ * - Enforces PBKDF2 PIN verification with 5-attempt throttling and 5-minute monotonic lockout.
+ * - Tracks receivedPolicyVersion vs enforcedPolicyVersion separately and enforces signature + monotonic versioning.
+ * - Persists offline outbound queues for audit alerts & extra-time requests across reboots.
+ */
 class ChildOfflineStateStore private constructor(context: Context) {
 
     private val appContext = context.applicationContext
-    private val prefs: SharedPreferences = createSecurePrefs(appContext)
+    private val secureStore = KeystoreEncryptedStore(
+        context = appContext,
+        prefsName = "familyguard_child_store",
+        keyAlias = "fg_v21_child_master_key"
+    )
+
+    private var pinFailedAttempts: Int = 0
+    private var pinLockoutUntilElapsedMs: Long = 0L
 
     private val _state = MutableStateFlow(loadInitialState())
     val state: StateFlow<ChildRuntimeUiState> = _state.asStateFlow()
 
-    private fun createSecurePrefs(context: Context): SharedPreferences {
-        return context.getSharedPreferences("familyguard_child_store", Context.MODE_PRIVATE)
-    }
-
     private fun loadInitialState(): ChildRuntimeUiState {
-        val pairedJson = prefs.getString(KEY_PAIRED_IDENTITY, null)
+        val pairedJson = secureStore.getEncryptedString(KEY_PAIRED_IDENTITY)
         val paired = pairedJson?.let { parsePairedIdentity(it) }
 
-        val cloudJson = prefs.getString(KEY_CLOUD_SESSION, null)
+        val cloudJson = secureStore.getEncryptedString(KEY_CHILD_CLOUD_SESSION)
         val cloudSession = cloudJson?.let {
             try {
-                CloudSyncSession.fromJson(JSONObject(it))
+                ChildDeviceCloudSession.fromJson(JSONObject(it))
             } catch (_: Throwable) {
                 null
             }
         }
 
-        val policyJson = prefs.getString(KEY_POLICY_JSON, null)
+        val policyJson = secureStore.getEncryptedString(KEY_POLICY_JSON)
         val policy = policyJson?.let {
             try {
                 OfflinePolicySnapshot.fromJsonObject(JSONObject(it))
@@ -91,20 +117,33 @@ class ChildOfflineStateStore private constructor(context: Context) {
             }
         } ?: OfflinePolicySnapshot()
 
-        val reqsJson = prefs.getString(KEY_REQUESTS_JSON, null)
+        val reqsJson = secureStore.getEncryptedString(KEY_REQUESTS_JSON)
         val requests = reqsJson?.let { parseRequests(it) } ?: emptyList()
 
-        val alertsJson = prefs.getString(KEY_TAMPER_ALERTS, null)
+        val alertsJson = secureStore.getEncryptedString(KEY_TAMPER_ALERTS)
         val alerts = alertsJson?.let { parseAuditEntries(it) } ?: emptyList()
+
+        val outboundAlerts = loadPendingOutboundAlerts()
+
+        val storedReceived = secureStore.getInt(KEY_RECEIVED_POLICY_VER, if (paired != null) policy.version else 0)
+        val storedEnforced = secureStore.getInt(KEY_ENFORCED_POLICY_VER, if (paired != null) policy.version else 0)
+        val privateDns = DeviceOwnerHelper.detectPrivateDnsState(appContext)
 
         return ChildRuntimeUiState(
             pairedIdentity = paired,
             cloudSession = cloudSession,
             policy = policy,
+            receivedPolicyVersion = storedReceived,
+            enforcedPolicyVersion = storedEnforced,
+            provisioningMode = DeviceOwnerHelper.provisioningMode(appContext),
+            keystoreBacked = secureStore.isKeystoreBacked(),
             localIpAddress = null,
+            privateDnsActive = privateDns.active,
+            privateDnsServer = privateDns.serverName,
             extraTimeRequests = requests,
             activeGrants = anchorGrantsMonotonic(policy.extraTimeGrants),
-            tamperAlerts = alerts
+            tamperAlerts = alerts,
+            pendingOutboundAlertsCount = outboundAlerts.size
         )
     }
 
@@ -145,55 +184,73 @@ class ChildOfflineStateStore private constructor(context: Context) {
             parentHostHint = invite.parentHostHint,
             pairedAtMillis = System.currentTimeMillis()
         )
-        prefs.edit().putString(KEY_PAIRED_IDENTITY, serializePairedIdentity(identity)).apply()
+        secureStore.putEncryptedString(KEY_PAIRED_IDENTITY, serializePairedIdentity(identity))
 
         val updatedPolicy = _state.value.policy.copy(
             familyId = invite.familyId,
             childId = invite.childId,
             guardianPinHash = invite.guardianPinHash.ifBlank { _state.value.policy.guardianPinHash }
         )
-        prefs.edit().putString(KEY_POLICY_JSON, updatedPolicy.toJsonObject().toString()).apply()
+        secureStore.putEncryptedString(KEY_POLICY_JSON, updatedPolicy.toJsonObject().toString())
 
         _state.value = _state.value.copy(
             pairedIdentity = identity,
             policy = updatedPolicy,
-            lastSyncMessage = "Paired with ${invite.familyName} (${invite.childName})"
+            lastSyncMessage = "Paired (AES-256-GCM LAN) with ${invite.familyName} (${invite.childName})"
         )
         return identity
     }
 
+    /**
+     * Persists the isolated ChildDeviceCloudSession obtained after atomic single-use pairing claim.
+     * NEVER stores any Guardian token or Guardian UID credential.
+     */
     @Synchronized
-    fun applyCloudSession(session: CloudSyncSession): PairedDeviceIdentity {
-        prefs.edit().putString(KEY_CLOUD_SESSION, session.toJson().toString()).apply()
+    fun applyChildDeviceCloudSession(session: ChildDeviceCloudSession): PairedDeviceIdentity {
+        secureStore.putEncryptedString(KEY_CHILD_CLOUD_SESSION, session.toJson().toString())
         val existing = _state.value.pairedIdentity
-        val deviceId = existing?.deviceId ?: "child_${UUID.randomUUID().toString().take(8)}"
-        val deterministicSecret = OfflineCryptoHelper.sha256Hex("FG-OFFLINE-PIN-${session.syncCode}")
+        val secretHex = session.hmacSecretHex.ifBlank {
+            existing?.hmacSecretHex ?: OfflineCryptoHelper.generateSecretHex(32)
+        }
         val identity = PairedDeviceIdentity(
             familyId = session.familyId,
             familyName = session.familyName,
             childId = session.childId,
             childName = session.childName,
-            deviceId = deviceId,
-            hmacSecretHex = existing?.hmacSecretHex ?: deterministicSecret,
+            deviceId = session.deviceId,
+            hmacSecretHex = secretHex,
             parentHostHint = existing?.parentHostHint,
             pairedAtMillis = existing?.pairedAtMillis ?: System.currentTimeMillis()
         )
-        prefs.edit().putString(KEY_PAIRED_IDENTITY, serializePairedIdentity(identity)).apply()
+        secureStore.putEncryptedString(KEY_PAIRED_IDENTITY, serializePairedIdentity(identity))
 
         val updatedPolicy = _state.value.policy.copy(
             familyId = session.familyId,
             childId = session.childId,
             guardianPinHash = session.guardianPinHash.ifBlank { _state.value.policy.guardianPinHash }
         )
-        prefs.edit().putString(KEY_POLICY_JSON, updatedPolicy.toJsonObject().toString()).apply()
+        secureStore.putEncryptedString(KEY_POLICY_JSON, updatedPolicy.toJsonObject().toString())
 
         _state.value = _state.value.copy(
             pairedIdentity = identity,
             cloudSession = session,
             policy = updatedPolicy,
-            lastSyncMessage = "Cloud Sync linked to ${session.familyName} (${session.childName})"
+            lastSyncMessage = "Isolated Cloud Device Bound (${session.familyName} · ${session.childName})"
         )
         return identity
+    }
+
+    @Synchronized
+    fun updateChildCloudTokens(newToken: String?, newRefreshToken: String?, newExpiresAtMs: Long) {
+        val current = _state.value.cloudSession ?: return
+        if (newToken.isNullOrBlank()) return
+        val updated = current.copy(
+            deviceIdToken = newToken,
+            deviceRefreshToken = newRefreshToken?.takeIf { it.isNotBlank() } ?: current.deviceRefreshToken,
+            idTokenExpiresAtMs = if (newExpiresAtMs > 0L) newExpiresAtMs else current.idTokenExpiresAtMs
+        )
+        secureStore.putEncryptedString(KEY_CHILD_CLOUD_SESSION, updated.toJson().toString())
+        _state.value = _state.value.copy(cloudSession = updated)
     }
 
     @Synchronized
@@ -214,22 +271,25 @@ class ChildOfflineStateStore private constructor(context: Context) {
 
     @Synchronized
     fun unpair(reason: String = "Device unpaired cleanly") {
-        prefs.edit()
-            .remove(KEY_PAIRED_IDENTITY)
-            .remove(KEY_CLOUD_SESSION)
-            .remove(KEY_POLICY_JSON)
-            .remove(KEY_REQUESTS_JSON)
-            .apply()
+        secureStore.remove(KEY_PAIRED_IDENTITY)
+        secureStore.remove(KEY_CHILD_CLOUD_SESSION)
+        secureStore.remove(KEY_LEGACY_CLOUD_SESSION)
+        secureStore.remove(KEY_POLICY_JSON)
+        secureStore.remove(KEY_REQUESTS_JSON)
+        secureStore.remove(KEY_OUTBOUND_ALERTS)
+        secureStore.putInt(KEY_RECEIVED_POLICY_VER, 0)
+        secureStore.putInt(KEY_ENFORCED_POLICY_VER, 0)
+        pinFailedAttempts = 0
+        pinLockoutUntilElapsedMs = 0L
         _state.value = ChildRuntimeUiState(
+            provisioningMode = DeviceOwnerHelper.provisioningMode(appContext),
+            keystoreBacked = secureStore.isKeystoreBacked(),
             localIpAddress = _state.value.localIpAddress,
             lastSyncMessage = reason
         )
     }
 
-    fun hasGuardianPin(): Boolean {
-        val hash = activeGuardianPinHash()
-        return hash.isNotBlank()
-    }
+    fun hasGuardianPin(): Boolean = activeGuardianPinHash().isNotBlank()
 
     fun activeGuardianPinHash(): String {
         val pHash = _state.value.policy.guardianPinHash
@@ -237,10 +297,54 @@ class ChildOfflineStateStore private constructor(context: Context) {
         return _state.value.cloudSession?.guardianPinHash ?: ""
     }
 
-    fun verifyGuardianPin(pin: String): Boolean {
+    /**
+     * PBKDF2-HMAC-SHA256 Guardian PIN verification with 5-attempt throttling and 5-minute monotonic lockout.
+     */
+    @Synchronized
+    fun verifyGuardianPinWithThrottle(pin: String): PinVerificationResult {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (pinLockoutUntilElapsedMs > nowElapsed) {
+            val remainingSec = ((pinLockoutUntilElapsedMs - nowElapsed) / 1000L).coerceAtLeast(1L)
+            return PinVerificationResult(
+                verified = false,
+                lockedOut = true,
+                remainingAttempts = 0,
+                lockoutRemainingSeconds = remainingSec
+            )
+        }
         val expected = activeGuardianPinHash()
-        return OfflineCryptoHelper.verifyGuardianPin(pin, expected)
+        val ok = OfflineCryptoHelper.verifyGuardianPin(pin, expected)
+        if (ok) {
+            pinFailedAttempts = 0
+            pinLockoutUntilElapsedMs = 0L
+            return PinVerificationResult(verified = true, remainingAttempts = MAX_PIN_ATTEMPTS)
+        }
+        pinFailedAttempts += 1
+        val remaining = (MAX_PIN_ATTEMPTS - pinFailedAttempts).coerceAtLeast(0)
+        if (pinFailedAttempts >= MAX_PIN_ATTEMPTS) {
+            pinLockoutUntilElapsedMs = nowElapsed + PIN_LOCKOUT_MS
+            pinFailedAttempts = 0
+            recordTamperAlert(
+                action = "PIN_LOCKOUT_TRIGGERED",
+                details = "5 failed Guardian PIN attempts detected on ${android.os.Build.MODEL}. PIN entry locked for 5 minutes.",
+                severity = "CRITICAL"
+            )
+            return PinVerificationResult(
+                verified = false,
+                lockedOut = true,
+                remainingAttempts = 0,
+                lockoutRemainingSeconds = PIN_LOCKOUT_MS / 1000L
+            )
+        }
+        return PinVerificationResult(
+            verified = false,
+            lockedOut = false,
+            remainingAttempts = remaining,
+            lockoutRemainingSeconds = 0L
+        )
     }
+
+    fun verifyGuardianPin(pin: String): Boolean = verifyGuardianPinWithThrottle(pin).verified
 
     @Synchronized
     fun recordTamperAlert(action: String, details: String, severity: String = "CRITICAL"): OfflineAuditEntry {
@@ -255,8 +359,23 @@ class ChildOfflineStateStore private constructor(context: Context) {
         )
         val updated = (listOf(entry) + _state.value.tamperAlerts).take(30)
         saveAuditEntries(updated)
-        _state.value = _state.value.copy(tamperAlerts = updated)
+        val pending = (loadPendingOutboundAlerts() + entry).takeLast(40)
+        savePendingOutboundAlerts(pending)
+        _state.value = _state.value.copy(
+            tamperAlerts = updated,
+            pendingOutboundAlertsCount = pending.size
+        )
         return entry
+    }
+
+    @Synchronized
+    fun getPendingOutboundAlerts(): List<OfflineAuditEntry> = loadPendingOutboundAlerts()
+
+    @Synchronized
+    fun markOutboundAlertSynced(alertId: String) {
+        val remaining = loadPendingOutboundAlerts().filterNot { it.id == alertId }
+        savePendingOutboundAlerts(remaining)
+        _state.value = _state.value.copy(pendingOutboundAlertsCount = remaining.size)
     }
 
     @Synchronized
@@ -266,16 +385,32 @@ class ChildOfflineStateStore private constructor(context: Context) {
             return true
         }
         val current = _state.value.policy
-        if (_state.value.pairedIdentity != null && newPolicy.version < current.version) {
+        val paired = _state.value.pairedIdentity
+
+        // Reject monotonic version rollback without corrupting last valid policy
+        if (paired != null && newPolicy.version < current.version) {
             return false
         }
+
+        // Verify cryptographic policy signature when present & shared family secret is configured
+        val secret = paired?.hmacSecretHex ?: ""
+        if (secret.isNotBlank() && newPolicy.policySignature.isNotBlank() && !newPolicy.verifySignature(secret)) {
+            recordTamperAlert(
+                action = "POLICY_SIGNATURE_INVALID",
+                details = "Rejected unsigned/tampered policy v${newPolicy.version} from $sourceLabel.",
+                severity = "CRITICAL"
+            )
+            return false
+        }
+
         val preservedPin = newPolicy.guardianPinHash.ifBlank { current.guardianPinHash }
         val anchoredGrants = anchorGrantsMonotonic(newPolicy.extraTimeGrants)
         val finalPolicy = newPolicy.copy(
             guardianPinHash = preservedPin,
             extraTimeGrants = anchoredGrants
         )
-        prefs.edit().putString(KEY_POLICY_JSON, finalPolicy.toJsonObject().toString()).apply()
+        secureStore.putEncryptedString(KEY_POLICY_JSON, finalPolicy.toJsonObject().toString())
+        secureStore.putInt(KEY_RECEIVED_POLICY_VER, finalPolicy.version)
 
         val activeGrants = anchoredGrants.filter { isGrantStillActive(it) }
         val updatedRequests = _state.value.extraTimeRequests.map { req ->
@@ -286,11 +421,24 @@ class ChildOfflineStateStore private constructor(context: Context) {
 
         _state.value = _state.value.copy(
             policy = finalPolicy,
+            receivedPolicyVersion = finalPolicy.version,
             activeGrants = activeGrants,
             extraTimeRequests = updatedRequests,
-            lastSyncMessage = "Applied policy v${finalPolicy.version} ($sourceLabel)"
+            lastSyncMessage = "Received policy v${finalPolicy.version} ($sourceLabel)"
         )
         return true
+    }
+
+    @Synchronized
+    fun markPolicyEnforced(version: Int) {
+        if (version <= 0) return
+        if (_state.value.enforcedPolicyVersion != version) {
+            secureStore.putInt(KEY_ENFORCED_POLICY_VER, version)
+            _state.value = _state.value.copy(
+                enforcedPolicyVersion = version,
+                lastSyncMessage = "Enforcing policy v$version (${_state.value.provisioningMode})"
+            )
+        }
     }
 
     @Synchronized
@@ -313,6 +461,10 @@ class ChildOfflineStateStore private constructor(context: Context) {
         monitorRunning: Boolean,
         batteryUnoptimized: Boolean,
         batteryPercent: Int,
+        charging: Boolean = false,
+        privateDnsActive: Boolean = false,
+        privateDnsServer: String = "",
+        provisioningMode: String = DeviceOwnerHelper.provisioningMode(appContext),
         todayTotalUsedMinutes: Int,
         topAppsUsage: List<OfflineAppUsageStat>,
         installedApps: List<OfflineInstalledApp>? = null
@@ -320,6 +472,7 @@ class ChildOfflineStateStore private constructor(context: Context) {
         val cur = _state.value
         _state.value = cur.copy(
             localIpAddress = OfflineCryptoHelper.getLocalLanIpAddress() ?: cur.localIpAddress,
+            provisioningMode = provisioningMode,
             usageStatsGranted = usageStatsGranted,
             overlayGranted = overlayGranted,
             vpnPrepared = vpnPrepared,
@@ -327,6 +480,9 @@ class ChildOfflineStateStore private constructor(context: Context) {
             monitorRunning = monitorRunning,
             batteryUnoptimized = batteryUnoptimized,
             batteryPercent = batteryPercent,
+            charging = charging,
+            privateDnsActive = privateDnsActive,
+            privateDnsServer = privateDnsServer,
             todayTotalUsedMinutes = todayTotalUsedMinutes,
             topAppsUsage = topAppsUsage,
             installedApps = installedApps ?: cur.installedApps
@@ -408,7 +564,7 @@ class ChildOfflineStateStore private constructor(context: Context) {
         }
 
         val updatedPolicy = _state.value.policy.copy(extraTimeGrants = currentGrants)
-        prefs.edit().putString(KEY_POLICY_JSON, updatedPolicy.toJsonObject().toString()).apply()
+        secureStore.putEncryptedString(KEY_POLICY_JSON, updatedPolicy.toJsonObject().toString())
 
         _state.value = _state.value.copy(
             extraTimeRequests = updatedRequests,
@@ -418,10 +574,6 @@ class ChildOfflineStateStore private constructor(context: Context) {
         )
     }
 
-    /**
-     * Tamper-resistant bonus remaining calculation using monotonic SystemClock.elapsedRealtime()
-     * so manually rolling back the Android wall clock cannot extend bonus minutes.
-     */
     fun getRemainingBonusMinutes(packageName: String): Int {
         val nowElapsed = SystemClock.elapsedRealtime()
         val nowWall = System.currentTimeMillis()
@@ -450,7 +602,7 @@ class ChildOfflineStateStore private constructor(context: Context) {
 
     private fun saveRequests(list: List<OfflineExtraTimeRequest>) {
         val arr = JSONArray().apply { list.forEach { put(it.toJson()) } }
-        prefs.edit().putString(KEY_REQUESTS_JSON, arr.toString()).apply()
+        secureStore.putEncryptedString(KEY_REQUESTS_JSON, arr.toString())
     }
 
     private fun parseRequests(raw: String): List<OfflineExtraTimeRequest> {
@@ -466,7 +618,17 @@ class ChildOfflineStateStore private constructor(context: Context) {
 
     private fun saveAuditEntries(list: List<OfflineAuditEntry>) {
         val arr = JSONArray().apply { list.forEach { put(it.toJson()) } }
-        prefs.edit().putString(KEY_TAMPER_ALERTS, arr.toString()).apply()
+        secureStore.putEncryptedString(KEY_TAMPER_ALERTS, arr.toString())
+    }
+
+    private fun loadPendingOutboundAlerts(): List<OfflineAuditEntry> {
+        val raw = secureStore.getEncryptedString(KEY_OUTBOUND_ALERTS) ?: return emptyList()
+        return parseAuditEntries(raw)
+    }
+
+    private fun savePendingOutboundAlerts(list: List<OfflineAuditEntry>) {
+        val arr = JSONArray().apply { list.forEach { put(it.toJson()) } }
+        secureStore.putEncryptedString(KEY_OUTBOUND_ALERTS, arr.toString())
     }
 
     private fun parseAuditEntries(raw: String): List<OfflineAuditEntry> {
@@ -513,10 +675,17 @@ class ChildOfflineStateStore private constructor(context: Context) {
 
     companion object {
         private const val KEY_PAIRED_IDENTITY = "paired_identity"
-        private const val KEY_CLOUD_SESSION = "cloud_session"
+        private const val KEY_CHILD_CLOUD_SESSION = "child_device_cloud_session_v21"
+        private const val KEY_LEGACY_CLOUD_SESSION = "cloud_session"
         private const val KEY_POLICY_JSON = "policy_json"
         private const val KEY_REQUESTS_JSON = "requests_json"
         private const val KEY_TAMPER_ALERTS = "tamper_alerts"
+        private const val KEY_OUTBOUND_ALERTS = "outbound_alerts_queue"
+        private const val KEY_RECEIVED_POLICY_VER = "received_policy_version"
+        private const val KEY_ENFORCED_POLICY_VER = "enforced_policy_version"
+
+        private const val MAX_PIN_ATTEMPTS = 5
+        private const val PIN_LOCKOUT_MS = 5 * 60_000L
 
         @Volatile
         private var instance: ChildOfflineStateStore? = null

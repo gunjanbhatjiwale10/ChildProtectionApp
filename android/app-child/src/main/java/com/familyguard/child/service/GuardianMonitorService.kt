@@ -19,6 +19,7 @@ import com.familyguard.child.pairing.CapabilityNegotiator
 import com.familyguard.child.pairing.toVerifiedProfile
 import com.familyguard.child.policy.AppRuleItem
 import com.familyguard.child.policy.CachedPolicy
+import com.familyguard.child.policy.DeviceOwnerHelper
 import com.familyguard.child.policy.EnforcementAction
 import com.familyguard.child.policy.PolicyEnforcer
 import com.familyguard.child.receiver.FamilyGuardAdminReceiver
@@ -26,6 +27,7 @@ import com.familyguard.child.ui.LockOverlayActivity
 import com.familyguard.child.usage.UsageMonitorHelper
 import com.familyguard.core.offline.CloudSyncClient
 import com.familyguard.core.offline.OfflineChildTelemetry
+import com.familyguard.core.offline.OfflineCryptoHelper
 import com.familyguard.core.offline.OfflinePolicySnapshot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,13 +35,17 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
- * Persistent foreground monitoring service on the Child device (v2.0 Hybrid Cloud + LAN):
- * 1. Hosts OfflinePeerSyncServer for direct LAN policy updates from Parent phone.
- * 2. Runs automatic 25-second Cloud Firestore sync when a CloudSyncSession is linked.
- * 3. Polls foreground apps every 2s and enforces Instant Lock, Bedtime, App Rules, and Category Limits.
- * 4. Scans real installed launchable apps and emits tamper alerts if OS permissions are revoked.
+ * Persistent foreground monitoring service on the Child device (v2.1 Secure Hybrid):
+ * 1. Hosts AES-256-GCM encrypted OfflinePeerSyncServer on port 8765 with replay protection.
+ * 2. Syncs every 25s over HTTPS Firestore REST using Child's isolated deviceAuthUid + auto-refresh token.
+ * 3. Detects Private DNS bypass risk, VPN stop, Usage/Overlay revocation, and clock tampering.
+ * 4. Truthfully applies Managed Device Owner suspension when active or Standard Companion Lock Overlay.
+ * 5. Flushes persisted offline outbound audit/request queues and idempotent telemetry snapshots.
  */
 class GuardianMonitorService : Service() {
 
@@ -60,9 +66,11 @@ class GuardianMonitorService : Service() {
 
     private var lastLockLaunchMillis = 0L
     private var lastAppInventoryScanMillis = 0L
+    private var lastTelemetryEventBucket = -1L
     private var prevUsageGranted: Boolean? = null
     private var prevOverlayGranted: Boolean? = null
-    private val syncedAlertIds = mutableSetOf<String>()
+    private var prevVpnRunning: Boolean? = null
+    private var prevPrivateDnsActive: Boolean? = null
     private val syncedRequestIds = mutableSetOf<String>()
 
     override fun onCreate() {
@@ -70,9 +78,24 @@ class GuardianMonitorService : Service() {
         stateStore = ChildOfflineStateStore.getInstance(this)
         usageHelper = UsageMonitorHelper(this)
         syncServer = OfflinePeerSyncServer(this, stateStore) { newPolicy ->
-            applyVpnStateForPolicy(newPolicy)
+            enforceReceivedPolicy(newPolicy)
         }
         createNotificationChannel()
+    }
+
+    private fun enforceReceivedPolicy(newPolicy: OfflinePolicySnapshot) {
+        applyVpnStateForPolicy(newPolicy)
+        applyDeviceOwnerControlsIfActive(newPolicy)
+        stateStore.markPolicyEnforced(newPolicy.version)
+    }
+
+    private fun applyDeviceOwnerControlsIfActive(policy: OfflinePolicySnapshot) {
+        if (!DeviceOwnerHelper.isDeviceOwner(this)) return
+        val admin = ComponentName(this, FamilyGuardAdminReceiver::class.java)
+        DeviceOwnerHelper.applyUninstallProtection(this, admin, blocked = true)
+        val blockedPkgs = policy.appRules.filter { it.blocked }.map { it.packageName }
+        val allowedPkgs = policy.appRules.filter { !it.blocked }.map { it.packageName }
+        DeviceOwnerHelper.applyManagedSuspension(this, admin, blockedPkgs, allowedPkgs)
     }
 
     private fun applyVpnStateForPolicy(newPolicy: OfflinePolicySnapshot) {
@@ -142,31 +165,47 @@ class GuardianMonitorService : Service() {
         val session = current.cloudSession ?: return
         val paired = current.pairedIdentity ?: return
 
-        // 1. Pull latest policy from Firestore
-        val policyRes = CloudSyncClient.fetchChildPolicy(session)
+        // 1. Pull latest signed policy using isolated Child deviceAuthUid + auto-refresh token
+        val policyRes = CloudSyncClient.fetchChildPolicyForDevice(session)
+        if (!policyRes.refreshedToken.isNullOrBlank()) {
+            stateStore.updateChildCloudTokens(
+                policyRes.refreshedToken,
+                policyRes.refreshedRefreshToken,
+                policyRes.refreshedExpiresAtMs
+            )
+        }
         val fetchedPolicy = policyRes.policy
         if (policyRes.success && fetchedPolicy != null) {
             val applied = stateStore.applyPolicy(fetchedPolicy, "Cloud Auto-Sync")
             if (applied) {
-                applyVpnStateForPolicy(fetchedPolicy)
+                enforceReceivedPolicy(fetchedPolicy)
             }
         }
 
-        // 2. Push telemetry + installed apps snapshot to Firestore
-        val cap = CapabilityNegotiator(this).probeDeviceCapabilities()
+        // Refresh session handle in case token was renewed above
+        val activeSession = stateStore.state.value.cloudSession ?: return
         val latestState = stateStore.state.value
+        val privateDns = DeviceOwnerHelper.detectPrivateDnsState(this)
+        val charging = DeviceOwnerHelper.isBatteryCharging(this)
+        val provMode = DeviceOwnerHelper.provisioningMode(this)
+
         val telemetry = OfflineChildTelemetry(
-            deviceId = paired.deviceId,
+            deviceId = activeSession.deviceId,
             deviceName = Build.MODEL,
             childName = paired.childName,
-            provisioningMode = cap.provisioningMode,
-            appliedPolicyVersion = latestState.policy.version,
+            provisioningMode = provMode,
+            appliedPolicyVersion = latestState.enforcedPolicyVersion,
+            receivedPolicyVersion = latestState.receivedPolicyVersion,
+            enforcedPolicyVersion = latestState.enforcedPolicyVersion,
             usageAccessGranted = latestState.usageStatsGranted,
             overlayGranted = latestState.overlayGranted,
             vpnPrepared = latestState.vpnPrepared,
             vpnRunning = latestState.vpnRunning,
             batteryUnoptimized = latestState.batteryUnoptimized,
             batteryPercent = latestState.batteryPercent,
+            charging = charging,
+            privateDnsActive = privateDns.active,
+            privateDnsServer = privateDns.serverName,
             todayTotalUsedMinutes = latestState.todayTotalUsedMinutes,
             topAppsUsage = latestState.topAppsUsage,
             installedApps = latestState.installedApps,
@@ -177,22 +216,53 @@ class GuardianMonitorService : Service() {
             tamperAlerts = latestState.tamperAlerts.take(20),
             timestampMillis = System.currentTimeMillis()
         )
-        val pushRes = CloudSyncClient.pushChildTelemetry(session, telemetry)
+
+        // 2. Push device heartbeat + installed apps + received/enforced versions
+        val pushRes = CloudSyncClient.pushChildDeviceTelemetry(activeSession, telemetry)
+        if (!pushRes.refreshedToken.isNullOrBlank()) {
+            stateStore.updateChildCloudTokens(
+                pushRes.refreshedToken,
+                pushRes.refreshedRefreshToken,
+                pushRes.refreshedExpiresAtMs
+            )
+        }
+        if (pushRes.revoked) {
+            stateStore.unpair("Device binding revoked remotely by Guardian")
+            return
+        }
         if (pushRes.success) {
-            stateStore.updateSyncStatusMessage("Hybrid Cloud Sync active (Policy v${latestState.policy.version})")
+            stateStore.updateSyncStatusMessage(
+                "Cloud Sync OK · Received v${latestState.receivedPolicyVersion} / Enforced v${latestState.enforcedPolicyVersion}"
+            )
         }
 
-        // 3. Push any new pending extra-time requests
-        for (req in latestState.extraTimeRequests.filter { it.status == "PENDING" }) {
-            if (syncedRequestIds.add(req.requestId)) {
-                CloudSyncClient.pushExtraTimeRequest(session, req, paired.childName)
+        // 3. Emit idempotent deduplicated telemetry event every 10 minutes
+        val nowMs = System.currentTimeMillis()
+        val bucket = nowMs / 600_000L
+        if (bucket != lastTelemetryEventBucket) {
+            val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))
+            val eventId = OfflineCryptoHelper.deterministicTelemetryEventId(activeSession.deviceId, dateKey, bucket)
+            val evtRes = CloudSyncClient.pushTelemetryEvent(activeSession, eventId, dateKey, telemetry)
+            if (evtRes.success) {
+                lastTelemetryEventBucket = bucket
             }
         }
 
-        // 4. Push any new tamper alerts to immutable Audit Log
-        for (alert in latestState.tamperAlerts) {
-            if (syncedAlertIds.add(alert.id)) {
-                CloudSyncClient.pushAuditEntry(session, alert)
+        // 4. Flush pending extra-time requests
+        for (req in latestState.extraTimeRequests.filter { it.status == "PENDING" }) {
+            if (!syncedRequestIds.contains(req.requestId)) {
+                val res = CloudSyncClient.pushChildExtraTimeRequest(activeSession, req, paired.childName)
+                if (res.success) {
+                    syncedRequestIds.add(req.requestId)
+                }
+            }
+        }
+
+        // 5. Flush persisted offline outbound tamper/audit alerts queue
+        for (alert in stateStore.getPendingOutboundAlerts()) {
+            val res = CloudSyncClient.pushChildAuditEntry(activeSession, alert)
+            if (res.success) {
+                stateStore.markOutboundAlertSynced(alert.id)
             }
         }
     }
@@ -203,6 +273,9 @@ class GuardianMonitorService : Service() {
         val vpnPrepared = usageHelper.hasVpnPermission()
         val batteryUnoptimized = usageHelper.isBatteryOptimizationIgnored()
         val battery = usageHelper.getBatteryPercent()
+        val charging = DeviceOwnerHelper.isBatteryCharging(this)
+        val privateDns = DeviceOwnerHelper.detectPrivateDnsState(this)
+        val provMode = DeviceOwnerHelper.provisioningMode(this)
         val snapshot = usageHelper.queryTodayUsage()
 
         val now = System.currentTimeMillis()
@@ -214,7 +287,9 @@ class GuardianMonitorService : Service() {
             null
         }
 
-        // Detect permission revocation tampering while paired
+        val currentVpnRunning = stateStore.state.value.vpnRunning
+
+        // Detect permission revocation, VPN drop, and Private DNS bypass risks while paired
         if (stateStore.state.value.pairedIdentity != null) {
             if (prevUsageGranted == true && !usageGranted) {
                 stateStore.recordTamperAlert(
@@ -230,18 +305,39 @@ class GuardianMonitorService : Service() {
                     severity = "CRITICAL"
                 )
             }
+            if (prevVpnRunning == true && !currentVpnRunning && stateStore.state.value.policy.vpnFilterEnabled) {
+                stateStore.recordTamperAlert(
+                    action = "VPN_FILTER_STOPPED",
+                    details = "Local VPN Web Shield stopped unexpectedly on ${Build.MODEL}.",
+                    severity = "CRITICAL"
+                )
+            }
+            if (privateDns.active && prevPrivateDnsActive != true) {
+                val hostDesc = if (privateDns.serverName.isNotBlank()) " (${privateDns.serverName})" else ""
+                stateStore.recordTamperAlert(
+                    action = "PRIVATE_DNS_BYPASS_RISK",
+                    details = "Android Private DNS$hostDesc is enabled on ${Build.MODEL}, which can bypass local UDP 53 DNS filtering.",
+                    severity = "WARNING"
+                )
+            }
         }
         prevUsageGranted = usageGranted
         prevOverlayGranted = overlayGranted
+        prevVpnRunning = currentVpnRunning
+        prevPrivateDnsActive = privateDns.active
 
         stateStore.updateUsageAndPermissions(
             usageStatsGranted = usageGranted,
             overlayGranted = overlayGranted,
             vpnPrepared = vpnPrepared,
-            vpnRunning = stateStore.state.value.vpnRunning,
+            vpnRunning = currentVpnRunning,
             monitorRunning = true,
             batteryUnoptimized = batteryUnoptimized,
             batteryPercent = battery,
+            charging = charging,
+            privateDnsActive = privateDns.active,
+            privateDnsServer = privateDns.serverName,
+            provisioningMode = provMode,
             todayTotalUsedMinutes = snapshot.todayTotalMinutes,
             topAppsUsage = snapshot.topApps,
             installedApps = installedApps
@@ -250,6 +346,11 @@ class GuardianMonitorService : Service() {
         val currentState = stateStore.state.value
         val policy = currentState.policy
         if (currentState.pairedIdentity == null) return
+
+        // Confirm enforcedPolicyVersion once active monitor cycle evaluates received policy
+        if (currentState.receivedPolicyVersion > 0 && currentState.enforcedPolicyVersion < currentState.receivedPolicyVersion) {
+            stateStore.markPolicyEnforced(currentState.receivedPolicyVersion)
+        }
 
         val foregroundPkg = usageHelper.getForegroundPackageName() ?: ""
         val dialerPkg = (getSystemService(TELECOM_SERVICE) as? TelecomManager)?.defaultDialerPackage
@@ -277,7 +378,6 @@ class GuardianMonitorService : Service() {
         val bonusMinutes = stateStore.getRemainingBonusMinutes(foregroundPkg)
         val effectiveUsed = (rawUsed - bonusMinutes).coerceAtLeast(0)
 
-        // Compute category usage totals for category daily quota enforcement
         val fgCategory = policy.appRules.find { it.packageName == foregroundPkg }?.category
             ?.takeIf { it.isNotBlank() && it != "APP" }
             ?: usageHelper.inferAppCategory(foregroundPkg)
@@ -444,7 +544,7 @@ class GuardianMonitorService : Service() {
         }
         return builder
             .setContentTitle("FamilyGuard Child Protection Active")
-            .setContentText("Hybrid Cloud + LAN monitoring active")
+            .setContentText("v2.1 Secure Hybrid Cloud + Encrypted LAN monitoring active")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(pendingIntent)
             .setOngoing(true)

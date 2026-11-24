@@ -16,6 +16,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { QRCodeSVG } from 'qrcode.react';
 import {
@@ -28,6 +29,7 @@ import {
   Copy,
   Gift,
   Globe,
+  History,
   KeyRound,
   Lock,
   LogIn,
@@ -35,6 +37,7 @@ import {
   Moon,
   Plus,
   QrCode,
+  RotateCcw,
   Search,
   Shield,
   ShieldAlert,
@@ -46,20 +49,25 @@ import {
   X,
 } from 'lucide-react';
 import {
+  FIREBASE_API_KEY,
   FIREBASE_DATABASE_ID,
   FIREBASE_PROJECT_ID,
   OperationType,
   auth,
+  computePairingClaimHash,
   db,
+  generateHmacSecretHex,
+  generateSixDigitCode,
   generateSyncCode,
   googleProvider,
   handleFirestoreError,
   hashGuardianPin,
   sanitizeFirestoreId,
+  signPolicySnapshot,
 } from '../firebase';
 
 type AgeBand = 'UNDER_9' | '9_TO_12' | '13_TO_15' | '16_PLUS';
-type ConsoleSection = 'overview' | 'rules' | 'requests' | 'devices' | 'audit';
+type ConsoleSection = 'overview' | 'rules' | 'history' | 'requests' | 'devices' | 'audit';
 
 interface CategoryLimits {
   GAMES: number;
@@ -92,6 +100,7 @@ interface FamilyDoc {
   dpdpConsentVersion: string;
   guardianPinHash: string;
   syncCode: string;
+  hmacSecretHex?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -118,6 +127,52 @@ interface ChildProfileDoc {
   vpnFilterEnabled: boolean;
   activeBonusMinutes: number;
   activeBonusExpiresAtMs: number;
+  guardianPinHash?: string;
+  policyChecksum?: string;
+  policySignature?: string;
+  publishedByActor?: 'WEB_CONSOLE' | 'PARENT_ANDROID' | 'SYSTEM';
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+interface PolicyRevisionDoc {
+  id: string;
+  familyId: string;
+  ownerUid: string;
+  childId: string;
+  version: number;
+  summary: string;
+  publishedByActor: 'WEB_CONSOLE' | 'PARENT_ANDROID' | 'SYSTEM';
+  rollbackFromVersion: number;
+  policyChecksum?: string;
+  policySignature?: string;
+  dailyTotalLimitMinutes: number;
+  instantLockActive: boolean;
+  bedtimeEnabled: boolean;
+  bedtimeWeekdayStart: string;
+  bedtimeWeekdayEnd: string;
+  bedtimeWeekendStart: string;
+  bedtimeWeekendEnd: string;
+  categoryLimits: CategoryLimits;
+  appRules: AppRuleItem[];
+  blockedDomains: string[];
+  allowedDomains: string[];
+  vpnFilterEnabled: boolean;
+  createdAt?: Timestamp;
+}
+
+interface PairingSessionDoc {
+  id: string;
+  familyId: string;
+  ownerUid: string;
+  childId: string;
+  childName: string;
+  claimCodeHash: string;
+  claimProof: string;
+  status: 'OPEN' | 'CLAIMED' | 'EXPIRED';
+  claimedByDeviceUid: string;
+  claimedDeviceId: string;
+  expiresAt?: Timestamp;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -127,18 +182,25 @@ interface ChildDeviceDoc {
   familyId: string;
   ownerUid: string;
   childId: string;
+  deviceAuthUid?: string;
+  provisioningMode?: 'STANDARD_COMPANION' | 'MANAGED_DEVICE_OWNER' | 'INCOMPLETE';
   deviceName: string;
   osVersion: string;
   agentVersion: string;
   syncTransport: 'CLOUD' | 'LAN' | 'HYBRID' | 'OFFLINE';
   status: 'ACTIVE' | 'DEGRADED' | 'REVOKED';
   batteryPercent: number;
+  charging?: boolean;
   todayUsedMinutes: number;
   usageAccessGranted: boolean;
   overlayGranted: boolean;
   vpnRunning: boolean;
   batteryUnoptimized: boolean;
+  privateDnsActive?: boolean;
+  privateDnsServer?: string;
   appliedPolicyVersion: number;
+  receivedPolicyVersion?: number;
+  enforcedPolicyVersion?: number;
   installedApps: InstalledAppItem[];
   lastSeenAt?: Timestamp;
   createdAt?: Timestamp;
@@ -170,6 +232,42 @@ interface AuditLogDoc {
   target: string;
   details: string;
   createdAt?: Timestamp;
+}
+
+const HEARTBEAT_MISSING_MS = 10 * 60_000;
+
+function formatProvisioningMode(mode?: ChildDeviceDoc['provisioningMode']): string {
+  if (mode === 'MANAGED_DEVICE_OWNER') return 'Managed Device Owner';
+  if (mode === 'INCOMPLETE') return 'Setup Incomplete';
+  return 'Standard Companion';
+}
+
+function getConnectivityStatus(dev: ChildDeviceDoc, nowMs: number): {
+  label: string;
+  tone: 'emerald' | 'amber' | 'red';
+  heartbeatMissing: boolean;
+} {
+  if (dev.status === 'REVOKED') {
+    return { label: 'Revoked', tone: 'red', heartbeatMissing: false };
+  }
+  const seenMs = dev.lastSeenAt?.toMillis() ?? 0;
+  if (!seenMs) {
+    return { label: 'Awaiting Heartbeat', tone: 'amber', heartbeatMissing: true };
+  }
+  const ageMs = Math.max(0, nowMs - seenMs);
+  if (ageMs > HEARTBEAT_MISSING_MS) {
+    const mins = Math.round(ageMs / 60_000);
+    return {
+      label: `Heartbeat Missing (${mins}m)`,
+      tone: 'amber',
+      heartbeatMissing: true,
+    };
+  }
+  return {
+    label: dev.syncTransport === 'LAN' ? 'LAN Online' : 'Cloud Online',
+    tone: 'emerald',
+    heartbeatMissing: false,
+  };
 }
 
 const AGE_BAND_PRESETS: Record<
@@ -283,11 +381,14 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   const [familyLoaded, setFamilyLoaded] = useState(false);
   const [children, setChildren] = useState<ChildProfileDoc[]>([]);
   const [devices, setDevices] = useState<ChildDeviceDoc[]>([]);
+  const [policyHistory, setPolicyHistory] = useState<PolicyRevisionDoc[]>([]);
+  const [pairingSessions, setPairingSessions] = useState<PairingSessionDoc[]>([]);
   const [requests, setRequests] = useState<ExtraTimeRequestDoc[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogDoc[]>([]);
 
   const [selectedChildId, setSelectedChildId] = useState<string | null>(null);
   const [activeSection, setActiveSection] = useState<ConsoleSection>('overview');
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   // Onboarding wizard state
   const [dpdpAccepted, setDpdpAccepted] = useState(false);
@@ -303,9 +404,17 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   const [newChildName, setNewChildName] = useState('');
   const [newChildAgeBand, setNewChildAgeBand] = useState<AgeBand>('9_TO_12');
 
-  // Pair Android Phones (Hybrid Cloud QR) Modal
-  const [showPairModal, setShowPairModal] = useState(false);
-  const [cloudPairQrPayload, setCloudPairQrPayload] = useState<string>('');
+  // Separated v2.1 Pairing Modals
+  // 1) Isolated Single-Use 15-Min Child Pairing Session (FGCHILD21: - ZERO Guardian tokens)
+  const [showChildPairModal, setShowChildPairModal] = useState(false);
+  const [activeChildPairPayload, setActiveChildPairPayload] = useState<string>('');
+  const [activeChildPairCode, setActiveChildPairCode] = useState<string>('');
+  const [activeChildPairSessionId, setActiveChildPairSessionId] = useState<string>('');
+  const [activeChildPairExpiresAtMs, setActiveChildPairExpiresAtMs] = useState<number>(0);
+
+  // 2) Guardian-Only Parent Android APK Link Modal (FGPARENT2: - Renewable Guardian refresh token)
+  const [showParentLinkModal, setShowParentLinkModal] = useState(false);
+  const [parentLinkPayload, setParentLinkPayload] = useState<string>('');
   const [copiedPair, setCopiedPair] = useState(false);
 
   // Rules & Search state
@@ -331,6 +440,11 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   };
 
   useEffect(() => {
+    const interval = setInterval(() => setNowMs(Date.now()), showChildPairModal ? 1000 : 30_000);
+    return () => clearInterval(interval);
+  }, [showChildPairModal]);
+
+  useEffect(() => {
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
@@ -339,6 +453,8 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         setFamilyLoaded(false);
         setChildren([]);
         setDevices([]);
+        setPolicyHistory([]);
+        setPairingSessions([]);
         setRequests([]);
         setAuditLogs([]);
       }
@@ -356,7 +472,16 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       (snap) => {
         if (!snap.empty) {
           const docSnap = snap.docs[0];
-          setFamily({ id: docSnap.id, ...(docSnap.data() as Omit<FamilyDoc, 'id'>) });
+          const loaded = { id: docSnap.id, ...(docSnap.data() as Omit<FamilyDoc, 'id'>) };
+          setFamily(loaded);
+          // Seamlessly backfill v2.1 256-bit HMAC/LAN secret for upgraded v2.0 families
+          if (!loaded.hmacSecretHex) {
+            const secret = generateHmacSecretHex();
+            void updateDoc(doc(db, 'families', loaded.id), {
+              hmacSecretHex: secret,
+              updatedAt: serverTimestamp(),
+            }).catch((e) => console.warn('Backfill hmacSecretHex skipped:', e));
+          }
         } else {
           setFamily(null);
         }
@@ -412,6 +537,46 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       (err) => handleFirestoreError(err, OperationType.LIST, devicesPath)
     );
 
+    const policiesPath = `families/${fid}/policies`;
+    const unsubPolicies = onSnapshot(
+      query(
+        collection(db, policiesPath),
+        where('ownerUid', '==', user.uid),
+        where('familyId', '==', fid)
+      ),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<PolicyRevisionDoc, 'id'>),
+          }))
+          .sort((a, b) => b.version - a.version);
+        setPolicyHistory(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, policiesPath)
+    );
+
+    const pairingPath = `families/${fid}/pairingSessions`;
+    const unsubPairing = onSnapshot(
+      query(
+        collection(db, pairingPath),
+        where('ownerUid', '==', user.uid),
+        where('familyId', '==', fid)
+      ),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<PairingSessionDoc, 'id'>),
+          }))
+          .sort(
+            (a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0)
+          );
+        setPairingSessions(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, pairingPath)
+    );
+
     const requestsPath = `families/${fid}/requests`;
     const unsubRequests = onSnapshot(
       query(
@@ -457,6 +622,8 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     return () => {
       unsubChildren();
       unsubDevices();
+      unsubPolicies();
+      unsubPairing();
       unsubRequests();
       unsubAudit();
     };
@@ -465,6 +632,22 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   const selectedChild = useMemo(
     () => children.find((c) => c.id === selectedChildId) || children[0] || null,
     [children, selectedChildId]
+  );
+
+  const selectedChildPolicyHistory = useMemo(
+    () =>
+      selectedChild
+        ? policyHistory.filter((p) => p.childId === selectedChild.id)
+        : [],
+    [policyHistory, selectedChild]
+  );
+
+  const activeChildPairingSession = useMemo(
+    () =>
+      activeChildPairSessionId
+        ? pairingSessions.find((s) => s.id === activeChildPairSessionId) || null
+        : null,
+    [pairingSessions, activeChildPairSessionId]
   );
 
   const selectedChildDevices = useMemo(
@@ -591,7 +774,31 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       const childId = sanitizeFirestoreId(`child_${Date.now()}`);
       const pinHash = await hashGuardianPin(cleanPin);
       const syncCode = generateSyncCode();
+      const hmacSecretHex = generateHmacSecretHex();
       const preset = AGE_BAND_PRESETS[onboardAgeBand];
+      const blockedDomains = ['tiktok.com', 'omegle.com'];
+      const allowedDomains = ['wikipedia.org', 'khanacademy.org', 'duolingo.com'];
+
+      const { policyChecksum, policySignature } = await signPolicySnapshot(
+        {
+          version: 1,
+          familyId: fid,
+          childId,
+          dailyTotalLimitMinutes: preset.dailyLimit,
+          instantLockActive: false,
+          bedtimeEnabled: true,
+          bedtimeWeekdayStart: preset.weekdayStart,
+          bedtimeWeekdayEnd: preset.weekdayEnd,
+          bedtimeWeekendStart: preset.weekendStart,
+          bedtimeWeekendEnd: preset.weekendEnd,
+          categoryLimits: preset.categoryLimits,
+          appRules: DEFAULT_STARTER_APPS,
+          blockedDomains,
+          allowedDomains,
+          vpnFilterEnabled: true,
+        },
+        hmacSecretHex
+      );
 
       const familyPath = `families/${fid}`;
       try {
@@ -600,9 +807,10 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           familyName: (onboardFamilyName.trim() || 'My Family').slice(0, 80),
           guardianDisplayName: (user.displayName || 'Primary Guardian').slice(0, 80),
           dpdpConsentAccepted: true,
-          dpdpConsentVersion: 'DPDP-IN-2023-v2',
+          dpdpConsentVersion: 'DPDP-IN-2023-v2.1',
           guardianPinHash: pinHash,
           syncCode,
+          hmacSecretHex,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -611,8 +819,10 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       }
 
       const childPath = `families/${fid}/children/${childId}`;
+      const policyId = sanitizeFirestoreId(`${childId}_v1_${Date.now()}`);
       try {
-        await setDoc(doc(db, 'families', fid, 'children', childId), {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'families', fid, 'children', childId), {
           familyId: fid,
           ownerUid: user.uid,
           displayName: (onboardChildName.trim() || 'Aarav').slice(0, 60),
@@ -628,14 +838,43 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           bedtimeWeekendEnd: preset.weekendEnd,
           categoryLimits: preset.categoryLimits,
           appRules: DEFAULT_STARTER_APPS,
-          blockedDomains: ['tiktok.com', 'omegle.com'],
-          allowedDomains: ['wikipedia.org', 'khanacademy.org', 'duolingo.com'],
+          blockedDomains,
+          allowedDomains,
           vpnFilterEnabled: true,
           activeBonusMinutes: 0,
           activeBonusExpiresAtMs: 0,
+          guardianPinHash: pinHash,
+          policyChecksum,
+          policySignature,
+          publishedByActor: 'WEB_CONSOLE',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+        batch.set(doc(db, 'families', fid, 'policies', policyId), {
+          familyId: fid,
+          ownerUid: user.uid,
+          childId,
+          version: 1,
+          summary: `Initial DPDP ${onboardAgeBand} policy (${preset.dailyLimit}m/day)`,
+          publishedByActor: 'WEB_CONSOLE',
+          rollbackFromVersion: 0,
+          policyChecksum,
+          policySignature,
+          dailyTotalLimitMinutes: preset.dailyLimit,
+          instantLockActive: false,
+          bedtimeEnabled: true,
+          bedtimeWeekdayStart: preset.weekdayStart,
+          bedtimeWeekdayEnd: preset.weekdayEnd,
+          bedtimeWeekendStart: preset.weekendStart,
+          bedtimeWeekendEnd: preset.weekendEnd,
+          categoryLimits: preset.categoryLimits,
+          appRules: DEFAULT_STARTER_APPS,
+          blockedDomains,
+          allowedDomains,
+          vpnFilterEnabled: true,
+          createdAt: serverTimestamp(),
+        });
+        await batch.commit();
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, childPath);
       }
@@ -646,9 +885,9 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         'FAMILY_ONBOARDED',
         'INFO',
         onboardChildName.trim() || 'Aarav',
-        `DPDP Act 2023 consent accepted, Guardian PIN configured, and initial child profile created (${onboardAgeBand}).`
+        `DPDP Act 2023 consent accepted, PBKDF2-HMAC-SHA256 Guardian PIN configured, and initial signed policy v1 created (${onboardAgeBand}).`
       );
-      showToast('Family workspace created and synced to Firestore.');
+      showToast('Family workspace created with v2.1 cryptographic policy signing.');
     } finally {
       setBusyAction(null);
     }
@@ -661,9 +900,34 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     const childId = sanitizeFirestoreId(`child_${Date.now()}`);
     const preset = AGE_BAND_PRESETS[newChildAgeBand];
     const path = `families/${family.id}/children/${childId}`;
+    const blockedDomains = ['tiktok.com', 'omegle.com'];
+    const allowedDomains = ['wikipedia.org', 'khanacademy.org', 'duolingo.com'];
 
     try {
-      await setDoc(doc(db, 'families', family.id, 'children', childId), {
+      const { policyChecksum, policySignature } = await signPolicySnapshot(
+        {
+          version: 1,
+          familyId: family.id,
+          childId,
+          dailyTotalLimitMinutes: preset.dailyLimit,
+          instantLockActive: false,
+          bedtimeEnabled: true,
+          bedtimeWeekdayStart: preset.weekdayStart,
+          bedtimeWeekdayEnd: preset.weekdayEnd,
+          bedtimeWeekendStart: preset.weekendStart,
+          bedtimeWeekendEnd: preset.weekendEnd,
+          categoryLimits: preset.categoryLimits,
+          appRules: DEFAULT_STARTER_APPS,
+          blockedDomains,
+          allowedDomains,
+          vpnFilterEnabled: true,
+        },
+        family.hmacSecretHex || ''
+      );
+
+      const policyId = sanitizeFirestoreId(`${childId}_v1_${Date.now()}`);
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'families', family.id, 'children', childId), {
         familyId: family.id,
         ownerUid: user.uid,
         displayName: newChildName.trim().slice(0, 60),
@@ -679,21 +943,51 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         bedtimeWeekendEnd: preset.weekendEnd,
         categoryLimits: preset.categoryLimits,
         appRules: DEFAULT_STARTER_APPS,
-        blockedDomains: ['tiktok.com', 'omegle.com'],
-        allowedDomains: ['wikipedia.org', 'khanacademy.org', 'duolingo.com'],
+        blockedDomains,
+        allowedDomains,
         vpnFilterEnabled: true,
         activeBonusMinutes: 0,
         activeBonusExpiresAtMs: 0,
+        guardianPinHash: family.guardianPinHash || '',
+        policyChecksum,
+        policySignature,
+        publishedByActor: 'WEB_CONSOLE',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      batch.set(doc(db, 'families', family.id, 'policies', policyId), {
+        familyId: family.id,
+        ownerUid: user.uid,
+        childId,
+        version: 1,
+        summary: `Initial profile policy (${newChildAgeBand}, ${preset.dailyLimit}m/day)`,
+        publishedByActor: 'WEB_CONSOLE',
+        rollbackFromVersion: 0,
+        policyChecksum,
+        policySignature,
+        dailyTotalLimitMinutes: preset.dailyLimit,
+        instantLockActive: false,
+        bedtimeEnabled: true,
+        bedtimeWeekdayStart: preset.weekdayStart,
+        bedtimeWeekdayEnd: preset.weekdayEnd,
+        bedtimeWeekendStart: preset.weekendStart,
+        bedtimeWeekendEnd: preset.weekendEnd,
+        categoryLimits: preset.categoryLimits,
+        appRules: DEFAULT_STARTER_APPS,
+        blockedDomains,
+        allowedDomains,
+        vpnFilterEnabled: true,
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+
       await appendAudit(
         family.id,
         user.uid,
         'CHILD_PROFILE_CREATED',
         'INFO',
         newChildName.trim(),
-        `Created child profile with age band ${newChildAgeBand} and daily limit ${preset.dailyLimit}m.`
+        `Created child profile with age band ${newChildAgeBand} and signed policy v1 (${preset.dailyLimit}m/day).`
       );
       setSelectedChildId(childId);
       setNewChildName('');
@@ -728,18 +1022,114 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     }
   };
 
+  /**
+   * Atomically signs and publishes a new policy version on children/{cid} AND appends an
+   * immutable revision record under policies/{policyId} for audit and one-click rollback.
+   */
+  const publishSignedPolicyBatch = async (
+    targetChild: ChildProfileDoc,
+    patch: Partial<
+      Pick<
+        ChildProfileDoc,
+        | 'dailyTotalLimitMinutes'
+        | 'instantLockActive'
+        | 'instantLockReason'
+        | 'bedtimeEnabled'
+        | 'bedtimeWeekdayStart'
+        | 'bedtimeWeekdayEnd'
+        | 'bedtimeWeekendStart'
+        | 'bedtimeWeekendEnd'
+        | 'categoryLimits'
+        | 'appRules'
+        | 'blockedDomains'
+        | 'allowedDomains'
+        | 'vpnFilterEnabled'
+      >
+    >,
+    summary: string,
+    rollbackFromVersion = 0
+  ): Promise<number> => {
+    if (!user || !family) throw new Error('Guardian session unavailable');
+    const nextVersion = targetChild.policyVersion + 1;
+    const merged = {
+      dailyTotalLimitMinutes: patch.dailyTotalLimitMinutes ?? targetChild.dailyTotalLimitMinutes,
+      instantLockActive: patch.instantLockActive ?? targetChild.instantLockActive,
+      instantLockReason: patch.instantLockReason ?? targetChild.instantLockReason,
+      bedtimeEnabled: patch.bedtimeEnabled ?? targetChild.bedtimeEnabled,
+      bedtimeWeekdayStart: patch.bedtimeWeekdayStart ?? targetChild.bedtimeWeekdayStart,
+      bedtimeWeekdayEnd: patch.bedtimeWeekdayEnd ?? targetChild.bedtimeWeekdayEnd,
+      bedtimeWeekendStart: patch.bedtimeWeekendStart ?? targetChild.bedtimeWeekendStart,
+      bedtimeWeekendEnd: patch.bedtimeWeekendEnd ?? targetChild.bedtimeWeekendEnd,
+      categoryLimits: patch.categoryLimits ?? targetChild.categoryLimits,
+      appRules: patch.appRules ?? targetChild.appRules,
+      blockedDomains: patch.blockedDomains ?? targetChild.blockedDomains,
+      allowedDomains: patch.allowedDomains ?? targetChild.allowedDomains,
+      vpnFilterEnabled: patch.vpnFilterEnabled ?? targetChild.vpnFilterEnabled,
+    };
+
+    const { policyChecksum, policySignature } = await signPolicySnapshot(
+      {
+        version: nextVersion,
+        familyId: family.id,
+        childId: targetChild.id,
+        ...merged,
+      },
+      family.hmacSecretHex || ''
+    );
+
+    const policyId = sanitizeFirestoreId(`${targetChild.id}_v${nextVersion}_${Date.now()}`);
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'families', family.id, 'children', targetChild.id), {
+      ...patch,
+      policyVersion: nextVersion,
+      guardianPinHash: family.guardianPinHash || targetChild.guardianPinHash || '',
+      policyChecksum,
+      policySignature,
+      publishedByActor: 'WEB_CONSOLE',
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'families', family.id, 'policies', policyId), {
+      familyId: family.id,
+      ownerUid: user.uid,
+      childId: targetChild.id,
+      version: nextVersion,
+      summary: summary.slice(0, 200),
+      publishedByActor: 'WEB_CONSOLE',
+      rollbackFromVersion,
+      policyChecksum,
+      policySignature,
+      dailyTotalLimitMinutes: merged.dailyTotalLimitMinutes,
+      instantLockActive: merged.instantLockActive,
+      bedtimeEnabled: merged.bedtimeEnabled,
+      bedtimeWeekdayStart: merged.bedtimeWeekdayStart,
+      bedtimeWeekdayEnd: merged.bedtimeWeekdayEnd,
+      bedtimeWeekendStart: merged.bedtimeWeekendStart,
+      bedtimeWeekendEnd: merged.bedtimeWeekendEnd,
+      categoryLimits: merged.categoryLimits,
+      appRules: merged.appRules,
+      blockedDomains: merged.blockedDomains,
+      allowedDomains: merged.allowedDomains,
+      vpnFilterEnabled: merged.vpnFilterEnabled,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return nextVersion;
+  };
+
   const handleToggleInstantLock = async () => {
     if (!user || !family || !selectedChild) return;
     const nextLocked = !selectedChild.instantLockActive;
     const path = `families/${family.id}/children/${selectedChild.id}`;
     setBusyAction('lock');
     try {
-      await updateDoc(doc(db, 'families', family.id, 'children', selectedChild.id), {
-        instantLockActive: nextLocked,
-        instantLockReason: nextLocked ? 'Paused remotely by Guardian from Cloud Console' : '',
-        policyVersion: selectedChild.policyVersion + 1,
-        updatedAt: serverTimestamp(),
-      });
+      const nextVer = await publishSignedPolicyBatch(
+        selectedChild,
+        {
+          instantLockActive: nextLocked,
+          instantLockReason: nextLocked ? 'Paused remotely by Guardian from Cloud Console' : '',
+        },
+        nextLocked ? 'Instant Lock enabled from Web Console' : 'Instant Lock cleared from Web Console'
+      );
       await appendAudit(
         family.id,
         user.uid,
@@ -747,13 +1137,13 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         nextLocked ? 'WARNING' : 'INFO',
         selectedChild.displayName,
         nextLocked
-          ? `Instant Lock activated (Policy v${selectedChild.policyVersion + 1}).`
-          : `Instant Lock released (Policy v${selectedChild.policyVersion + 1}).`
+          ? `Instant Lock activated (Signed Policy v${nextVer}).`
+          : `Instant Lock released (Signed Policy v${nextVer}).`
       );
       showToast(
         nextLocked
-          ? `${selectedChild.displayName}'s devices locked immediately.`
-          : `${selectedChild.displayName}'s devices unlocked.`
+          ? `${selectedChild.displayName}'s devices locked (v${nextVer}).`
+          : `${selectedChild.displayName}'s devices unlocked (v${nextVer}).`
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
@@ -766,17 +1156,42 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     if (!user || !family || !selectedChild) return;
     const path = `families/${family.id}/children/${selectedChild.id}`;
     const expiresAtMs = Date.now() + minutes * 60_000;
+    const nextVersion = selectedChild.policyVersion + 1;
     setBusyAction(`bonus_${minutes}`);
     try {
-      await updateDoc(doc(db, 'families', family.id, 'children', selectedChild.id), {
-        activeBonusMinutes: minutes,
-        activeBonusExpiresAtMs: expiresAtMs,
-        policyVersion: selectedChild.policyVersion + 1,
-        updatedAt: serverTimestamp(),
-      });
+      const { policyChecksum, policySignature } = await signPolicySnapshot(
+        {
+          version: nextVersion,
+          familyId: family.id,
+          childId: selectedChild.id,
+          dailyTotalLimitMinutes: selectedChild.dailyTotalLimitMinutes,
+          instantLockActive: selectedChild.instantLockActive,
+          bedtimeEnabled: selectedChild.bedtimeEnabled,
+          bedtimeWeekdayStart: selectedChild.bedtimeWeekdayStart,
+          bedtimeWeekdayEnd: selectedChild.bedtimeWeekdayEnd,
+          bedtimeWeekendStart: selectedChild.bedtimeWeekendStart,
+          bedtimeWeekendEnd: selectedChild.bedtimeWeekendEnd,
+          categoryLimits: selectedChild.categoryLimits,
+          appRules: selectedChild.appRules,
+          blockedDomains: selectedChild.blockedDomains,
+          allowedDomains: selectedChild.allowedDomains,
+          vpnFilterEnabled: selectedChild.vpnFilterEnabled,
+        },
+        family.hmacSecretHex || ''
+      );
 
       const reqId = sanitizeFirestoreId(`grant_${Date.now()}`);
-      await setDoc(doc(db, 'families', family.id, 'requests', reqId), {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'families', family.id, 'children', selectedChild.id), {
+        activeBonusMinutes: minutes,
+        activeBonusExpiresAtMs: expiresAtMs,
+        policyVersion: nextVersion,
+        policyChecksum,
+        policySignature,
+        publishedByActor: 'WEB_CONSOLE',
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'families', family.id, 'requests', reqId), {
         familyId: family.id,
         ownerUid: user.uid,
         childId: selectedChild.id,
@@ -789,6 +1204,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      await batch.commit();
 
       await appendAudit(
         family.id,
@@ -796,7 +1212,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         'DIRECT_BONUS_GRANTED',
         'INFO',
         selectedChild.displayName,
-        `Granted +${minutes}m spontaneous bonus time (Policy v${selectedChild.policyVersion + 1}).`
+        `Granted +${minutes}m spontaneous bonus time (Signed Policy v${nextVersion}).`
       );
       showToast(`Granted +${minutes} minutes bonus to ${selectedChild.displayName}.`);
     } catch (err) {
@@ -828,24 +1244,60 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   ) => {
     if (!user || !family || !selectedChild) return;
     const path = `families/${family.id}/children/${selectedChild.id}`;
-    const nextVersion = selectedChild.policyVersion + 1;
     try {
-      await updateDoc(doc(db, 'families', family.id, 'children', selectedChild.id), {
-        ...patch,
-        policyVersion: nextVersion,
-        updatedAt: serverTimestamp(),
-      });
+      const nextVersion = await publishSignedPolicyBatch(selectedChild, patch, auditDetail);
       await appendAudit(
         family.id,
         user.uid,
         auditAction,
         'INFO',
         selectedChild.displayName,
-        `${auditDetail} (Policy v${nextVersion}).`
+        `${auditDetail} (Signed Policy v${nextVersion}).`
       );
-      showToast(`Policy v${nextVersion} pushed to Cloud Sync.`);
+      showToast(`Signed Policy v${nextVersion} published & recorded in history.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleRollbackPolicy = async (revision: PolicyRevisionDoc) => {
+    if (!user || !family || !selectedChild) return;
+    const path = `families/${family.id}/children/${selectedChild.id}`;
+    setBusyAction(`rollback_${revision.id}`);
+    try {
+      const nextVersion = await publishSignedPolicyBatch(
+        selectedChild,
+        {
+          dailyTotalLimitMinutes: revision.dailyTotalLimitMinutes,
+          instantLockActive: revision.instantLockActive,
+          instantLockReason: revision.instantLockActive ? 'Restored from policy history' : '',
+          bedtimeEnabled: revision.bedtimeEnabled,
+          bedtimeWeekdayStart: revision.bedtimeWeekdayStart,
+          bedtimeWeekdayEnd: revision.bedtimeWeekdayEnd,
+          bedtimeWeekendStart: revision.bedtimeWeekendStart,
+          bedtimeWeekendEnd: revision.bedtimeWeekendEnd,
+          categoryLimits: revision.categoryLimits,
+          appRules: revision.appRules,
+          blockedDomains: revision.blockedDomains,
+          allowedDomains: revision.allowedDomains,
+          vpnFilterEnabled: revision.vpnFilterEnabled,
+        },
+        `Rolled back to Policy v${revision.version} (${revision.summary})`,
+        revision.version
+      );
+      await appendAudit(
+        family.id,
+        user.uid,
+        'POLICY_ROLLED_BACK',
+        'WARNING',
+        selectedChild.displayName,
+        `Restored revision v${revision.version} as new signed Policy v${nextVersion}.`
+      );
+      showToast(`Restored v${revision.version} as signed Policy v${nextVersion}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -883,7 +1335,8 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     const reqPath = `families/${family.id}/requests/${req.id}`;
     setBusyAction(`req_${req.id}`);
     try {
-      await updateDoc(doc(db, 'families', family.id, 'requests', req.id), {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'families', family.id, 'requests', req.id), {
         status: decision,
         updatedAt: serverTimestamp(),
       });
@@ -891,15 +1344,40 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       if (decision === 'APPROVED') {
         const targetChild = children.find((c) => c.id === req.childId);
         if (targetChild) {
-          await updateDoc(doc(db, 'families', family.id, 'children', targetChild.id), {
+          const nextVer = targetChild.policyVersion + 1;
+          const { policyChecksum, policySignature } = await signPolicySnapshot(
+            {
+              version: nextVer,
+              familyId: family.id,
+              childId: targetChild.id,
+              dailyTotalLimitMinutes: targetChild.dailyTotalLimitMinutes,
+              instantLockActive: targetChild.instantLockActive,
+              bedtimeEnabled: targetChild.bedtimeEnabled,
+              bedtimeWeekdayStart: targetChild.bedtimeWeekdayStart,
+              bedtimeWeekdayEnd: targetChild.bedtimeWeekdayEnd,
+              bedtimeWeekendStart: targetChild.bedtimeWeekendStart,
+              bedtimeWeekendEnd: targetChild.bedtimeWeekendEnd,
+              categoryLimits: targetChild.categoryLimits,
+              appRules: targetChild.appRules,
+              blockedDomains: targetChild.blockedDomains,
+              allowedDomains: targetChild.allowedDomains,
+              vpnFilterEnabled: targetChild.vpnFilterEnabled,
+            },
+            family.hmacSecretHex || ''
+          );
+          batch.update(doc(db, 'families', family.id, 'children', targetChild.id), {
             activeBonusMinutes: req.requestedMinutes,
             activeBonusExpiresAtMs: Date.now() + req.requestedMinutes * 60_000,
-            policyVersion: targetChild.policyVersion + 1,
+            policyVersion: nextVer,
+            policyChecksum,
+            policySignature,
+            publishedByActor: 'WEB_CONSOLE',
             updatedAt: serverTimestamp(),
           });
         }
       }
 
+      await batch.commit();
       await appendAudit(
         family.id,
         user.uid,
@@ -921,19 +1399,27 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     const path = `families/${family.id}/devices/${dev.id}`;
     setBusyAction(`revoke_${dev.id}`);
     try {
-      await updateDoc(doc(db, 'families', family.id, 'devices', dev.id), {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'families', family.id, 'devices', dev.id), {
         status: 'REVOKED',
         updatedAt: serverTimestamp(),
       });
+      if (dev.deviceAuthUid) {
+        batch.update(doc(db, 'families', family.id, 'deviceAuth', dev.deviceAuthUid), {
+          status: 'REVOKED',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
       await appendAudit(
         family.id,
         user.uid,
         'DEVICE_REVOKED',
         'CRITICAL',
         dev.deviceName,
-        `Remotely unpaired and revoked device ${dev.deviceName} (${dev.id}).`
+        `Synchronously revoked device ${dev.deviceName} (${dev.id}) and invalidated isolated deviceAuth binding.`
       );
-      showToast(`Device ${dev.deviceName} revoked.`);
+      showToast(`Device ${dev.deviceName} revoked immediately in Cloud.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
     } finally {
@@ -945,10 +1431,18 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     if (!user || !family) return;
     const path = `families/${family.id}/devices/${dev.id}`;
     try {
-      await updateDoc(doc(db, 'families', family.id, 'devices', dev.id), {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'families', family.id, 'devices', dev.id), {
         childId: nextChildId,
         updatedAt: serverTimestamp(),
       });
+      if (dev.deviceAuthUid) {
+        batch.update(doc(db, 'families', family.id, 'deviceAuth', dev.deviceAuthUid), {
+          childId: nextChildId,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
       const childName = children.find((c) => c.id === nextChildId)?.displayName || nextChildId;
       await appendAudit(
         family.id,
@@ -956,7 +1450,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         'DEVICE_REASSIGNED',
         'INFO',
         dev.deviceName,
-        `Assigned ${dev.deviceName} to child profile ${childName}.`
+        `Reassigned ${dev.deviceName} and its deviceAuth scope to ${childName}.`
       );
       showToast(`Reassigned ${dev.deviceName} to ${childName}.`);
     } catch (err) {
@@ -976,20 +1470,31 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     const path = `families/${family.id}`;
     try {
       const hash = await hashGuardianPin(clean);
-      await updateDoc(doc(db, 'families', family.id), {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'families', family.id), {
         guardianPinHash: hash,
         updatedAt: serverTimestamp(),
       });
+      // Sync PBKDF2 PIN verifier onto each child doc so isolated Child devices receive it
+      for (const child of children) {
+        batch.update(doc(db, 'families', family.id, 'children', child.id), {
+          guardianPinHash: hash,
+          policyVersion: child.policyVersion + 1,
+          publishedByActor: 'WEB_CONSOLE',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
       await appendAudit(
         family.id,
         user.uid,
         'GUARDIAN_PIN_UPDATED',
         'WARNING',
         family.familyName,
-        'Updated salted SHA-256 Guardian anti-tamper PIN for child devices.'
+        'Updated salted PBKDF2-HMAC-SHA256 (120k iterations) Guardian anti-tamper PIN across all child profiles.'
       );
       setNewGuardianPin('');
-      showToast('Guardian anti-tamper PIN updated and synced.');
+      showToast('PBKDF2 Guardian PIN updated and synced to Child profiles.');
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
     } finally {
@@ -997,36 +1502,139 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     }
   };
 
-  const handleOpenPairModal = async () => {
+  /**
+   * Generates a 15-minute single-use isolated Child Pairing Session (FGCHILD21:).
+   * Contains ZERO Guardian ID/refresh tokens.
+   */
+  const handleOpenChildPairModal = async () => {
     if (!user || !family || !selectedChild) return;
-    setBusyAction('pair_qr');
+    setBusyAction('child_pair_qr');
     try {
-      const idToken = await user.getIdToken(true);
-      const payloadObj = {
-        v: 2,
+      const secretHex = family.hmacSecretHex || generateHmacSecretHex();
+      if (!family.hmacSecretHex) {
+        await updateDoc(doc(db, 'families', family.id), {
+          hmacSecretHex: secretHex,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      const sessionId = sanitizeFirestoreId(`pair_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+      const sixDigitCode = generateSixDigitCode();
+      const claimCodeHash = await computePairingClaimHash(sessionId, sixDigitCode);
+      const expiresAtMs = Date.now() + 15 * 60_000;
+
+      await setDoc(doc(db, 'families', family.id, 'pairingSessions', sessionId), {
+        familyId: family.id,
+        ownerUid: user.uid,
+        childId: selectedChild.id,
+        childName: selectedChild.displayName.slice(0, 60),
+        claimCodeHash,
+        claimProof: '',
+        status: 'OPEN',
+        claimedByDeviceUid: '',
+        claimedDeviceId: '',
+        expiresAt: Timestamp.fromMillis(expiresAtMs),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      const qrObj: Record<string, unknown> = {
         pid: FIREBASE_PROJECT_ID,
         db: FIREBASE_DATABASE_ID,
+        key: FIREBASE_API_KEY,
+        fid: family.id,
+        fn: family.familyName,
+        oid: user.uid,
+        cid: selectedChild.id,
+        cn: selectedChild.displayName,
+        sid: sessionId,
+        code: sixDigitCode,
+        sec: secretHex,
+        exp: expiresAtMs,
+      };
+      if (family.guardianPinHash) {
+        qrObj.pin = family.guardianPinHash;
+      }
+
+      setActiveChildPairSessionId(sessionId);
+      setActiveChildPairCode(sixDigitCode);
+      setActiveChildPairExpiresAtMs(expiresAtMs);
+      setActiveChildPairPayload(`FGCHILD21:${JSON.stringify(qrObj)}`);
+      setShowChildPairModal(true);
+
+      await appendAudit(
+        family.id,
+        user.uid,
+        'PAIRING_SESSION_ISSUED',
+        'INFO',
+        selectedChild.displayName,
+        `Issued 15-minute single-use isolated Child pairing session (${sessionId}).`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `families/${family.id}/pairingSessions`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleExpireActivePairingSession = async () => {
+    if (!family || !activeChildPairSessionId) return;
+    try {
+      await updateDoc(
+        doc(db, 'families', family.id, 'pairingSessions', activeChildPairSessionId),
+        {
+          status: 'EXPIRED',
+          updatedAt: serverTimestamp(),
+        }
+      );
+      showToast('Pairing session expired.');
+    } catch {
+      // May already be claimed
+    }
+  };
+
+  /**
+   * Generates a Guardian-Only Parent Android APK Link QR (FGPARENT2:) with renewable refresh token.
+   */
+  const handleOpenParentLinkModal = async () => {
+    if (!user || !family || !selectedChild) return;
+    setBusyAction('parent_link_qr');
+    try {
+      const idToken = await user.getIdToken(true);
+      const secretHex = family.hmacSecretHex || generateHmacSecretHex();
+      if (!family.hmacSecretHex) {
+        await updateDoc(doc(db, 'families', family.id), {
+          hmacSecretHex: secretHex,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      const payloadObj = {
+        pid: FIREBASE_PROJECT_ID,
+        db: FIREBASE_DATABASE_ID,
+        key: FIREBASE_API_KEY,
         fid: family.id,
         fn: family.familyName,
         uid: user.uid,
         cid: selectedChild.id,
         cn: selectedChild.displayName,
         code: family.syncCode,
-        pinHash: family.guardianPinHash,
+        sec: secretHex,
+        pinHash: family.guardianPinHash || '',
+        rtok: user.refreshToken || '',
         tok: idToken,
+        exp: Date.now() + 3_300_000,
       };
-      setCloudPairQrPayload(`FGCLOUD2:${JSON.stringify(payloadObj)}`);
-      setShowPairModal(true);
+      setParentLinkPayload(`FGPARENT2:${JSON.stringify(payloadObj)}`);
+      setShowParentLinkModal(true);
     } catch {
-      showToast('Unable to generate Cloud Sync token. Please re-sign in.');
+      showToast('Unable to generate Guardian Parent Link token. Please re-sign in.');
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleCopyPairToken = async () => {
+  const handleCopyToken = async (value: string) => {
     try {
-      await navigator.clipboard.writeText(cloudPairQrPayload);
+      await navigator.clipboard.writeText(value);
       setCopiedPair(true);
       setTimeout(() => setCopiedPair(false), 1800);
     } catch {
@@ -1074,10 +1682,10 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             </div>
             <div className="space-y-2">
               <h2 className="text-xl font-bold text-white tracking-tight">
-                FamilyGuard Live Cloud Console
+                FamilyGuard v2.1 Secure Hybrid Cloud Console
               </h2>
               <p className="text-sm text-slate-300 leading-relaxed">
-                Sign in with your Google Guardian account to manage multiple children, edit weekday and weekend bedtime curfews, set category quotas, approve extra-time requests, and sync live with your v2.0 Android Parent and Child phones over Cloud HTTPS or Offline LAN.
+                Sign in with your Google Guardian account to manage multiple children, publish cryptographically signed policies with one-click rollback, issue 15-minute isolated Child pairing sessions, and sync live with v2.1 Android Parent and Child phones over Cloud HTTPS or AES-256-GCM LAN.
               </p>
             </div>
           </div>
@@ -1324,7 +1932,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           </div>
         </div>
 
-        {/* At most 2 primary action buttons + Sign Out */}
+        {/* Primary Guardian Actions + Sign Out */}
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           {selectedChild && (
             <button
@@ -1353,12 +1961,22 @@ export const LiveCloudFamilyConsole: React.FC = () => {
 
           <button
             type="button"
-            onClick={handleOpenPairModal}
-            disabled={!selectedChild || busyAction === 'pair_qr'}
+            onClick={handleOpenChildPairModal}
+            disabled={!selectedChild || busyAction === 'child_pair_qr'}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <QrCode className="w-3.5 h-3.5" />
-            <span>Pair Android APKs</span>
+            <span>Pair Child Phone</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleOpenParentLinkModal}
+            disabled={!selectedChild || busyAction === 'parent_link_qr'}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Smartphone className="w-3.5 h-3.5 text-indigo-400" />
+            <span>Link Parent APK</span>
           </button>
 
           <button
@@ -1376,8 +1994,13 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       {/* Secondary Section Navigation */}
       <div className="flex items-center gap-2 overflow-x-auto pb-1">
         {[
-          { id: 'overview', label: 'Overview & Bonus', icon: Shield },
+          { id: 'overview', label: 'Overview & Health', icon: Shield },
           { id: 'rules', label: 'Rules, Bedtime & Apps', icon: Sliders },
+          {
+            id: 'history',
+            label: `Policy History (${selectedChildPolicyHistory.length})`,
+            icon: History,
+          },
           {
             id: 'requests',
             label: `Requests${pendingRequestCount > 0 ? ` (${pendingRequestCount})` : ''}`,
@@ -1409,9 +2032,39 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       {/* SECTION: OVERVIEW & SPONTANEOUS BONUS */}
       {activeSection === 'overview' && selectedChild && (
         <div className="space-y-6">
+          {/* Active Risk Banners (Private DNS Bypass / Missing Heartbeat) */}
+          {selectedChildDevices.some((d) => d.privateDnsActive) && (
+            <div className="rounded-xl bg-amber-950/40 border border-amber-500/40 px-5 py-3.5 flex items-start gap-3 text-xs">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-semibold text-amber-200">
+                  Private DNS Bypass Risk Detected on {selectedChild.displayName}&apos;s Device
+                </div>
+                <p className="text-amber-300/80">
+                  Android Private DNS (DoT) bypasses local VpnService DNS inspection. Disable Private DNS in Android Network Settings or enforce Managed Device Owner restrictions.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {selectedChildDevices.some((d) => getConnectivityStatus(d, nowMs).heartbeatMissing) && (
+            <div className="rounded-xl bg-red-950/30 border border-red-500/30 px-5 py-3.5 flex items-start gap-3 text-xs">
+              <ShieldAlert className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-semibold text-red-200">
+                  Missing Device Heartbeat (&gt;10 minutes)
+                </div>
+                <p className="text-red-300/80">
+                  One or more paired devices have not reported telemetry in over 10 minutes. Check battery optimization exemptions (MIUI/vivo) or confirm the phone is online.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Separated Connectivity vs Policy Enforcement KPI Grid */}
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
             <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-1">
-              <div className="text-xs text-slate-400">Enforcement State</div>
+              <div className="text-xs text-slate-400">Policy Enforcement</div>
               <div
                 className={`text-lg font-bold ${
                   selectedChild.instantLockActive ? 'text-red-400' : 'text-emerald-400'
@@ -1420,8 +2073,42 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                 {selectedChild.instantLockActive ? 'Instant Lock Active' : 'Protected & Active'}
               </div>
               <div className="text-xs font-mono tabular-nums text-slate-400">
-                Policy v{selectedChild.policyVersion}
+                Published v{selectedChild.policyVersion} · {selectedChild.publishedByActor || 'WEB_CONSOLE'}
               </div>
+            </div>
+
+            <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-1">
+              <div className="text-xs text-slate-400">Device Connectivity</div>
+              {selectedChildDevices.length === 0 ? (
+                <>
+                  <div className="text-lg font-bold text-slate-300">Unpaired</div>
+                  <div className="text-xs text-slate-400">Issue 15-min Child Pairing QR</div>
+                </>
+              ) : (
+                (() => {
+                  const primary = selectedChildDevices[0];
+                  const conn = getConnectivityStatus(primary, nowMs);
+                  const enforced = primary.enforcedPolicyVersion ?? primary.appliedPolicyVersion;
+                  return (
+                    <>
+                      <div
+                        className={`text-lg font-bold ${
+                          conn.tone === 'emerald'
+                            ? 'text-emerald-400'
+                            : conn.tone === 'amber'
+                            ? 'text-amber-400'
+                            : 'text-red-400'
+                        }`}
+                      >
+                        {conn.label}
+                      </div>
+                      <div className="text-xs font-mono tabular-nums text-slate-400">
+                        Enforced v{enforced} / Pub v{selectedChild.policyVersion}
+                      </div>
+                    </>
+                  );
+                })()
+              )}
             </div>
 
             <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-1">
@@ -1439,24 +2126,12 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-1">
               <div className="text-xs text-slate-400">Active Bonus Window</div>
               <div className="text-lg font-bold font-mono tabular-nums text-indigo-300">
-                {selectedChild.activeBonusExpiresAtMs > Date.now()
+                {selectedChild.activeBonusExpiresAtMs > nowMs
                   ? `+${selectedChild.activeBonusMinutes} min`
                   : 'None active'}
               </div>
               <div className="text-xs text-slate-400">
                 Monotonic timer enforced on device
-              </div>
-            </div>
-
-            <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-1">
-              <div className="text-xs text-slate-400">Linked Child Devices</div>
-              <div className="text-lg font-bold font-mono tabular-nums text-white">
-                {selectedChildDevices.length} active
-              </div>
-              <div className="text-xs text-slate-400">
-                {selectedChildDevices.length > 0
-                  ? `${selectedChildDevices[0].deviceName} (${selectedChildDevices[0].batteryPercent}%)`
-                  : 'Pair a Child APK to see telemetry'}
               </div>
             </div>
           </div>
@@ -1508,62 +2183,79 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             {selectedChildDevices.length === 0 ? (
               <div className="py-6 text-center space-y-3 border-t border-slate-800">
                 <p className="text-xs text-slate-400">
-                  No Android child device has synced to {selectedChild.displayName} yet. Click &quot;Pair Android APKs&quot; above to scan the Hybrid Cloud QR from the v2.0 Child or Parent APK.
+                  No Android child device has synced to {selectedChild.displayName} yet. Issue a 15-minute single-use Child Pairing QR to enroll the device with an isolated Firebase identity.
                 </p>
                 <button
                   type="button"
-                  onClick={handleOpenPairModal}
+                  onClick={handleOpenChildPairModal}
                   className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
                 >
                   <QrCode className="w-3.5 h-3.5" />
-                  <span>Open Pairing QR</span>
+                  <span>Issue Child Pairing QR</span>
                 </button>
               </div>
             ) : (
               <div className="divide-y divide-slate-800 border-t border-slate-800">
-                {selectedChildDevices.map((dev) => (
-                  <div
-                    key={dev.id}
-                    className="py-3.5 flex flex-wrap items-center justify-between gap-4 text-xs"
-                  >
-                    <div className="space-y-0.5">
-                      <div className="font-semibold text-white flex items-center gap-2">
-                        <span>{dev.deviceName}</span>
-                        <span className="font-mono text-[11px] text-slate-400">
-                          {dev.osVersion} · {dev.agentVersion}
+                {selectedChildDevices.map((dev) => {
+                  const conn = getConnectivityStatus(dev, nowMs);
+                  const receivedVer = dev.receivedPolicyVersion ?? dev.appliedPolicyVersion;
+                  const enforcedVer = dev.enforcedPolicyVersion ?? dev.appliedPolicyVersion;
+                  const policySynced = enforcedVer >= selectedChild.policyVersion;
+                  return (
+                    <div
+                      key={dev.id}
+                      className="py-3.5 flex flex-wrap items-center justify-between gap-4 text-xs"
+                    >
+                      <div className="space-y-1">
+                        <div className="font-semibold text-white flex flex-wrap items-center gap-2">
+                          <span>{dev.deviceName}</span>
+                          <span className="font-mono text-[11px] text-slate-400">
+                            {dev.osVersion} · {dev.agentVersion} · {formatProvisioningMode(dev.provisioningMode)}
+                          </span>
+                        </div>
+                        <div className="text-slate-400 font-mono tabular-nums flex flex-wrap items-center gap-2">
+                          <span
+                            className={
+                              conn.tone === 'emerald'
+                                ? 'text-emerald-400'
+                                : conn.tone === 'amber'
+                                ? 'text-amber-400'
+                                : 'text-red-400'
+                            }
+                          >
+                            {conn.label}
+                          </span>
+                          <span>·</span>
+                          <span className={policySynced ? 'text-emerald-300' : 'text-amber-300'}>
+                            Published v{selectedChild.policyVersion} · Recv v{receivedVer} · Enforced v{enforcedVer}
+                          </span>
+                          <span>·</span>
+                          <span>Used {dev.todayUsedMinutes}m</span>
+                          <span>·</span>
+                          <span>Last seen {formatTimestamp(dev.lastSeenAt)}</span>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
+                        <span className="inline-flex items-center gap-1 text-slate-300">
+                          <Battery className="w-3.5 h-3.5 text-emerald-400" />
+                          {dev.batteryPercent}%{dev.charging ? ' ⚡' : ''}
+                        </span>
+                        <span className={dev.usageAccessGranted ? 'text-emerald-400' : 'text-amber-400'}>
+                          Usage: {dev.usageAccessGranted ? 'OK' : 'Missing'}
+                        </span>
+                        <span className={dev.vpnRunning ? 'text-emerald-400' : 'text-amber-400'}>
+                          VPN: {dev.vpnRunning ? 'ON' : 'OFF'}
+                        </span>
+                        <span className={dev.privateDnsActive ? 'text-amber-400 font-semibold' : 'text-slate-400'}>
+                          Private DNS: {dev.privateDnsActive ? dev.privateDnsServer || 'ACTIVE (Bypass Risk)' : 'Off'}
+                        </span>
+                        <span className={dev.batteryUnoptimized ? 'text-emerald-400' : 'text-amber-400'}>
+                          Battery: {dev.batteryUnoptimized ? 'Exempt' : 'Restricted'}
                         </span>
                       </div>
-                      <div className="text-slate-400 font-mono tabular-nums">
-                        Used today: {dev.todayUsedMinutes}m · Policy v{dev.appliedPolicyVersion} · Last seen {formatTimestamp(dev.lastSeenAt)}
-                      </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
-                      <span className="inline-flex items-center gap-1 text-slate-300">
-                        <Battery className="w-3.5 h-3.5 text-emerald-400" />
-                        {dev.batteryPercent}%
-                      </span>
-                      <span
-                        className={
-                          dev.usageAccessGranted ? 'text-emerald-400' : 'text-amber-400'
-                        }
-                      >
-                        Usage: {dev.usageAccessGranted ? 'OK' : 'Missing'}
-                      </span>
-                      <span
-                        className={dev.vpnRunning ? 'text-emerald-400' : 'text-amber-400'}
-                      >
-                        VPN: {dev.vpnRunning ? 'ON' : 'OFF'}
-                      </span>
-                      <span
-                        className={
-                          dev.batteryUnoptimized ? 'text-emerald-400' : 'text-amber-400'
-                        }
-                      >
-                        Battery Opt: {dev.batteryUnoptimized ? 'Exempt' : 'Restricted'}
-                      </span>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
@@ -2004,6 +2696,87 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         </div>
       )}
 
+      {/* SECTION: TRANSACTIONAL POLICY HISTORY & ONE-CLICK ROLLBACK */}
+      {activeSection === 'history' && selectedChild && (
+        <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Immutable Policy History &amp; Rollback — {selectedChild.displayName}
+              </h3>
+              <p className="text-xs text-slate-400">
+                Every policy publish writes an immutable signed snapshot. Restoring any prior revision publishes a new monotonic version (v{selectedChild.policyVersion + 1}) so Child devices never violate anti-rollback checks.
+              </p>
+            </div>
+            <span className="font-mono text-xs tabular-nums text-indigo-300">
+              Current Active: v{selectedChild.policyVersion}
+            </span>
+          </div>
+
+          {selectedChildPolicyHistory.length === 0 ? (
+            <div className="py-8 text-center text-xs text-slate-400 border-t border-slate-800">
+              No immutable policy revisions recorded yet. Edit any daily cap, curfew, or app rule to create the first signed revision entry.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-800 border-t border-slate-800">
+              {selectedChildPolicyHistory.map((rev) => {
+                const isCurrent = rev.version === selectedChild.policyVersion;
+                return (
+                  <div
+                    key={rev.id}
+                    className="py-4 flex flex-wrap items-center justify-between gap-4 text-xs"
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono font-bold text-white">v{rev.version}</span>
+                        <span className="font-mono text-[11px] text-slate-400">
+                          {rev.publishedByActor}
+                        </span>
+                        <span className="text-slate-500">·</span>
+                        <span className="font-mono tabular-nums text-slate-400">
+                          {formatTimestamp(rev.createdAt)}
+                        </span>
+                        {isCurrent && (
+                          <span className="font-mono text-[11px] text-emerald-400 font-semibold">
+                            ACTIVE
+                          </span>
+                        )}
+                        {rev.rollbackFromVersion > 0 && (
+                          <span className="font-mono text-[11px] text-amber-300">
+                            Restored from v{rev.rollbackFromVersion}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-slate-200">{rev.summary}</div>
+                      <div className="font-mono tabular-nums text-[11px] text-slate-400">
+                        Daily {rev.dailyTotalLimitMinutes}m · Lock {rev.instantLockActive ? 'ON' : 'OFF'} · Bedtime{' '}
+                        {rev.bedtimeEnabled ? `${rev.bedtimeWeekdayStart}–${rev.bedtimeWeekdayEnd}` : 'OFF'} ·{' '}
+                        {rev.appRules?.length || 0} app rules · {rev.blockedDomains?.length || 0} blocked domains
+                        {rev.policyChecksum ? ` · SHA ${rev.policyChecksum.slice(0, 12)}` : ''}
+                      </div>
+                    </div>
+
+                    {!isCurrent && (
+                      <button
+                        type="button"
+                        disabled={busyAction === `rollback_${rev.id}`}
+                        onClick={() => handleRollbackPolicy(rev)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white text-xs font-semibold transition-colors cursor-pointer shrink-0"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>
+                          {busyAction === `rollback_${rev.id}` ? 'Restoring...' : 'Restore Revision'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* SECTION: EXTRA-TIME REQUESTS */}
       {activeSection === 'requests' && (
         <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
@@ -2095,75 +2868,92 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={handleOpenPairModal}
+              onClick={handleOpenChildPairModal}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
             >
               <QrCode className="w-3.5 h-3.5" />
-              <span>Pair New Device</span>
+              <span>Pair New Child Device</span>
             </button>
           </div>
 
           {devices.length === 0 ? (
             <div className="py-8 text-center text-xs text-slate-400 border-t border-slate-800">
-              No devices enrolled yet. Open FamilyGuard Child v2.0 on your Android phone and scan the Hybrid Cloud Pairing QR.
+              No devices enrolled yet. Issue a 15-minute single-use Child Pairing QR and scan it in FamilyGuard Child v2.1.
             </div>
           ) : (
             <div className="divide-y divide-slate-800 border-t border-slate-800">
-              {devices.map((dev) => (
-                <div
-                  key={dev.id}
-                  className="py-4 flex flex-wrap items-center justify-between gap-4 text-xs"
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2 font-semibold text-white">
-                      <span>{dev.deviceName}</span>
-                      <span
-                        className={`font-mono text-[10px] ${
-                          dev.status === 'ACTIVE'
-                            ? 'text-emerald-400'
-                            : dev.status === 'DEGRADED'
-                            ? 'text-amber-400'
-                            : 'text-red-400'
-                        }`}
-                      >
-                        {dev.status}
-                      </span>
-                      <span className="font-mono text-[10px] text-slate-400">
-                        {dev.syncTransport}
-                      </span>
+              {devices.map((dev) => {
+                const conn = getConnectivityStatus(dev, nowMs);
+                return (
+                  <div
+                    key={dev.id}
+                    className="py-4 flex flex-wrap items-center justify-between gap-4 text-xs"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 font-semibold text-white">
+                        <span>{dev.deviceName}</span>
+                        <span
+                          className={`font-mono text-[10px] ${
+                            dev.status === 'ACTIVE'
+                              ? 'text-emerald-400'
+                              : dev.status === 'DEGRADED'
+                              ? 'text-amber-400'
+                              : 'text-red-400'
+                          }`}
+                        >
+                          {dev.status}
+                        </span>
+                        <span className="text-slate-500">·</span>
+                        <span
+                          className={`font-mono text-[10px] ${
+                            conn.tone === 'emerald'
+                              ? 'text-emerald-400'
+                              : conn.tone === 'amber'
+                              ? 'text-amber-400'
+                              : 'text-red-400'
+                          }`}
+                        >
+                          {conn.label}
+                        </span>
+                        <span className="text-slate-500">·</span>
+                        <span className="font-mono text-[10px] text-slate-400">
+                          {formatProvisioningMode(dev.provisioningMode)}
+                        </span>
+                      </div>
+                      <div className="font-mono tabular-nums text-slate-400">
+                        {dev.osVersion} · {dev.agentVersion} · Battery {dev.batteryPercent}%{dev.charging ? ' ⚡' : ''} · Enforced v{dev.enforcedPolicyVersion ?? dev.appliedPolicyVersion} · {dev.installedApps?.length || 0} apps
+                        {dev.privateDnsActive ? ` · Private DNS: ${dev.privateDnsServer || 'ON'}` : ''}
+                      </div>
                     </div>
-                    <div className="font-mono tabular-nums text-slate-400">
-                      {dev.osVersion} · {dev.agentVersion} · Battery {dev.batteryPercent}% · {dev.installedApps?.length || 0} installed apps synced
+
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={dev.childId}
+                        disabled={dev.status === 'REVOKED'}
+                        onChange={(e) => void handleReassignDevice(dev, e.target.value)}
+                        className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white disabled:opacity-50"
+                      >
+                        {children.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.displayName}
+                          </option>
+                        ))}
+                      </select>
+
+                      {dev.status !== 'REVOKED' && (
+                        <button
+                          type="button"
+                          disabled={busyAction === `revoke_${dev.id}`}
+                          onClick={() => handleRevokeDevice(dev)}
+                          className="px-3 py-1.5 rounded-lg bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/30 font-semibold cursor-pointer"
+                        >
+                          Revoke / Unpair
+                        </button>
+                      )}
                     </div>
                   </div>
-
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={dev.childId}
-                      disabled={dev.status === 'REVOKED'}
-                      onChange={(e) => void handleReassignDevice(dev, e.target.value)}
-                      className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white disabled:opacity-50"
-                    >
-                      {children.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.displayName}
-                        </option>
-                      ))}
-                    </select>
-
-                    {dev.status !== 'REVOKED' && (
-                      <button
-                        type="button"
-                        disabled={busyAction === `revoke_${dev.id}`}
-                        onClick={() => handleRevokeDevice(dev)}
-                        className="px-3 py-1.5 rounded-lg bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/30 font-semibold cursor-pointer"
-                      >
-                        Revoke / Unpair
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>
@@ -2183,7 +2973,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                 <span>Child Anti-Tamper Guardian PIN</span>
               </div>
               <p className="text-xs text-slate-400">
-                Synced as a salted SHA-256 hash to Child devices. Required on the child&apos;s phone before unpairing, stopping the monitor service, or pausing VPN DNS filtering.
+                Synced as a salted PBKDF2-HMAC-SHA256 (120,000 iterations) verifier to Child profiles. Protected by a 5-attempt / 5-minute monotonic lockout on the child&apos;s phone before unpairing, stopping the monitor service, or pausing VPN DNS filtering.
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -2361,23 +3151,125 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         </div>
       )}
 
-      {/* MODAL: HYBRID CLOUD PAIRING QR FOR ANDROID APKS */}
-      {showPairModal && selectedChild && (
+      {/* MODAL 1: ISOLATED 15-MINUTE SINGLE-USE CHILD PAIRING QR (FGCHILD21:) */}
+      {showChildPairModal && selectedChild && (
         <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-5">
+          <div className="w-full max-w-lg rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-5 max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="text-base font-bold text-white">
-                  Link Android v2.0 APKs to Cloud Sync
+                  Pair Child Phone — 15-Min Single-Use Token
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Target Child: {selectedChild.displayName} · Family Sync Code:{' '}
+                  Target Child: <span className="text-white font-semibold">{selectedChild.displayName}</span> · Zero Guardian Credentials
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowChildPairModal(false)}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {activeChildPairingSession?.status === 'CLAIMED' ? (
+              <div className="rounded-xl bg-emerald-950/40 border border-emerald-500/40 p-5 text-center space-y-2">
+                <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />
+                <div className="text-sm font-bold text-emerald-200">
+                  Child Device Paired &amp; Bound
+                </div>
+                <p className="text-xs text-emerald-300/80 font-mono">
+                  Device ID: {activeChildPairingSession.claimedDeviceId}
+                </p>
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-col items-center gap-3 bg-white p-5 rounded-xl">
+                  <QRCodeSVG value={activeChildPairPayload} size={220} level="L" />
+                  <div className="text-center space-y-0.5">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      6-Digit Proof-of-Secret Code
+                    </div>
+                    <div className="text-2xl font-mono font-bold tracking-[0.25em] text-slate-900 tabular-nums">
+                      {activeChildPairCode}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between text-xs font-mono tabular-nums px-1">
+                  <span className="text-slate-400">
+                    Session: {activeChildPairSessionId.slice(0, 18)}
+                  </span>
+                  <span className="text-amber-300">
+                    {activeChildPairExpiresAtMs > nowMs
+                      ? `Expires in ${Math.floor((activeChildPairExpiresAtMs - nowMs) / 60_000)}m ${String(
+                          Math.floor(((activeChildPairExpiresAtMs - nowMs) % 60_000) / 1000)
+                        ).padStart(2, '0')}s`
+                      : 'Expired'}
+                  </span>
+                </div>
+
+                <div className="rounded-lg bg-slate-950 border border-slate-800 p-3.5 space-y-2 text-xs text-slate-300">
+                  <div className="flex items-center gap-2 text-emerald-300 font-semibold">
+                    <Shield className="w-3.5 h-3.5 shrink-0" />
+                    <span>Isolated Child Device Identity (v2.1)</span>
+                  </div>
+                  <p className="text-slate-400 leading-relaxed">
+                    1. Scan this QR (or paste the <span className="font-mono text-slate-200">FGCHILD21:</span> payload) in <strong>FamilyGuard Child v2.1</strong>. The child phone signs in anonymously with its own isolated Firebase UID and atomically claims this single-use session.
+                  </p>
+                  <p className="text-slate-400 leading-relaxed">
+                    2. Ensure <strong>Anonymous Sign-In</strong> is enabled in Firebase Console (Authentication &rarr; Sign-in method) for project <span className="font-mono text-slate-200">{FIREBASE_PROJECT_ID}</span>.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyToken(activeChildPairPayload)}
+                    className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    {copiedPair ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedPair ? 'FGCHILD21 Token Copied' : 'Copy FGCHILD21 Token'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExpireActivePairingSession}
+                    className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-red-600/80 text-slate-300 hover:text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Expire Now
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowChildPairModal(false)}
+                    className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 2: GUARDIAN-ONLY PARENT ANDROID APK LINK QR (FGPARENT2:) */}
+      {showParentLinkModal && selectedChild && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-5 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-white">
+                  Link Guardian Parent Android APK
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Guardian-Only Renewable Session · Family Sync Code:{' '}
                   <span className="font-mono text-white">{family.syncCode}</span>
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setShowPairModal(false)}
+                onClick={() => setShowParentLinkModal(false)}
                 className="text-slate-400 hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -2385,34 +3277,31 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             </div>
 
             <div className="flex flex-col items-center gap-4 bg-white p-5 rounded-xl">
-              <QRCodeSVG value={cloudPairQrPayload} size={220} level="L" />
+              <QRCodeSVG value={parentLinkPayload} size={220} level="L" />
             </div>
 
-            <div className="rounded-lg bg-slate-950 border border-slate-800 p-3.5 space-y-2 text-xs text-slate-300">
-              <div className="flex items-center gap-2 text-amber-300 font-semibold">
+            <div className="rounded-lg bg-red-950/30 border border-red-500/30 p-3.5 space-y-2 text-xs text-slate-300">
+              <div className="flex items-center gap-2 text-red-300 font-semibold">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                <span>How to Link Your Two Phones</span>
+                <span>Guardian Phone Only — Never Scan on Child Device</span>
               </div>
-              <p className="text-slate-400 leading-relaxed">
-                1. Scan this QR (or paste the Cloud Link Token) in <strong>FamilyGuard Parent v2.0</strong> (Settings &rarr; Cloud Sync) or <strong>FamilyGuard Child v2.0</strong> (Link &rarr; Cloud Link) to enable remote HTTPS Firestore sync across any network.
-              </p>
-              <p className="text-slate-400 leading-relaxed">
-                2. When offline or on the same Wi-Fi hotspot, both Android phones automatically continue syncing directly over LAN port 8765 and signed QR snapshots.
+              <p className="text-slate-300/90 leading-relaxed">
+                This <span className="font-mono text-white">FGPARENT2:</span> QR transfers a renewable Guardian Firebase refresh token into AndroidKeyStore on <strong>FamilyGuard Parent v2.1</strong> so your Parent phone can publish signed policies, issue child pairing QRs, and revoke devices over cellular. FamilyGuard Child v2.1 explicitly rejects Guardian tokens.
               </p>
             </div>
 
             <div className="flex items-center justify-between gap-3">
               <button
                 type="button"
-                onClick={handleCopyPairToken}
+                onClick={() => void handleCopyToken(parentLinkPayload)}
                 className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
               >
                 {copiedPair ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedPair ? 'Cloud Link Token Copied' : 'Copy Cloud Link Token'}</span>
+                <span>{copiedPair ? 'FGPARENT2 Token Copied' : 'Copy FGPARENT2 Token'}</span>
               </button>
               <button
                 type="button"
-                onClick={() => setShowPairModal(false)}
+                onClick={() => setShowParentLinkModal(false)}
                 className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
               >
                 Done
