@@ -8,7 +8,7 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
-    // Global Hardened Primitives (FamilyGuard v3.0 P0)
+    // Global Hardened Primitives (FamilyGuard v3.0 P0 + P1 + P2)
     // ---------------------------------------------------------
     function isSignedIn() {
       return request.auth != null;
@@ -38,6 +38,41 @@ service cloud.firestore {
       return val is string
         && val.size() <= 160
         && val.matches('^([a-f0-9]{64}|pbkdf2_sha256\\$[0-9]{5,6}\\$[a-f0-9]{32}\\$[a-f0-9]{64})?$');
+    }
+
+    function isValidNotificationPrefs(prefs) {
+      return prefs is map
+        && prefs.keys().hasAll([
+          'tamperAlerts',
+          'extraTimeRequests',
+          'heartbeatAlerts',
+          'quietHoursEnabled',
+          'quietStart',
+          'quietEnd',
+          'criticalOverride'
+        ])
+        && prefs.keys().hasOnly([
+          'tamperAlerts',
+          'extraTimeRequests',
+          'heartbeatAlerts',
+          'quietHoursEnabled',
+          'quietStart',
+          'quietEnd',
+          'criticalOverride'
+        ])
+        && prefs.tamperAlerts is bool
+        && prefs.extraTimeRequests is bool
+        && prefs.heartbeatAlerts is bool
+        && prefs.quietHoursEnabled is bool
+        && isValidHhmm(prefs.quietStart)
+        && isValidHhmm(prefs.quietEnd)
+        && prefs.criticalOverride is bool;
+    }
+
+    function isValidScheduleWindows(windows) {
+      return windows is list
+        && windows.size() <= 12
+        && (windows.size() == 0 || windows[0] is map);
     }
 
     function isFamilyOwnerByDoc(familyId) {
@@ -99,6 +134,8 @@ service cloud.firestore {
           'hmacSecretHex',
           'policyPublicKeySpkiB64',
           'schemaVersion',
+          'planTier',
+          'notificationPrefs',
           'createdAt',
           'updatedAt'
         ])
@@ -113,6 +150,8 @@ service cloud.firestore {
         && (!('hmacSecretHex' in data) || (data.hmacSecretHex is string && data.hmacSecretHex.size() <= 64 && data.hmacSecretHex.matches('^([a-f0-9]{64})?$')))
         && (!('policyPublicKeySpkiB64' in data) || (data.policyPublicKeySpkiB64 is string && data.policyPublicKeySpkiB64.size() <= 256))
         && (!('schemaVersion' in data) || (data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 100))
+        && (!('planTier' in data) || (data.planTier is string && data.planTier in ['FREE_STARTER', 'FAMILY_PLUS_PREVIEW']))
+        && (!('notificationPrefs' in data) || isValidNotificationPrefs(data.notificationPrefs))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -247,6 +286,7 @@ service cloud.firestore {
           'bedtimeWeekendEnd',
           'categoryLimits',
           'appRules',
+          'scheduleWindows',
           'blockedDomains',
           'allowedDomains',
           'vpnFilterEnabled',
@@ -277,6 +317,7 @@ service cloud.firestore {
         && isValidCategoryLimits(data.categoryLimits)
         && data.appRules is list && data.appRules.size() <= 50
         && (data.appRules.size() == 0 || data.appRules[0] is map)
+        && (!('scheduleWindows' in data) || isValidScheduleWindows(data.scheduleWindows))
         && data.blockedDomains is list && data.blockedDomains.size() <= 50
         && (data.blockedDomains.size() == 0 || (data.blockedDomains[0] is string && data.blockedDomains[0].size() <= 120))
         && data.allowedDomains is list && data.allowedDomains.size() <= 50
@@ -338,6 +379,7 @@ service cloud.firestore {
           'bedtimeWeekendEnd',
           'categoryLimits',
           'appRules',
+          'scheduleWindows',
           'blockedDomains',
           'allowedDomains',
           'vpnFilterEnabled',
@@ -364,6 +406,7 @@ service cloud.firestore {
         && isValidCategoryLimits(data.categoryLimits)
         && data.appRules is list && data.appRules.size() <= 50
         && (data.appRules.size() == 0 || data.appRules[0] is map)
+        && (!('scheduleWindows' in data) || isValidScheduleWindows(data.scheduleWindows))
         && data.blockedDomains is list && data.blockedDomains.size() <= 50
         && (data.blockedDomains.size() == 0 || (data.blockedDomains[0] is string && data.blockedDomains[0].size() <= 120))
         && data.allowedDomains is list && data.allowedDomains.size() <= 50
@@ -619,6 +662,7 @@ service cloud.firestore {
       allow create: if isVerifiedUser()
         && isValidId(familyId)
         && isValidFamily(incoming())
+        && (!('planTier' in incoming()) || incoming().planTier == 'FREE_STARTER')
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -630,11 +674,12 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['familyName', 'guardianDisplayName', 'guardianPinHash', 'syncCode', 'hmacSecretHex', 'policyPublicKeySpkiB64', 'schemaVersion', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['familyName', 'guardianDisplayName', 'guardianPinHash', 'syncCode', 'hmacSecretHex', 'policyPublicKeySpkiB64', 'schemaVersion', 'notificationPrefs', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['guardianPinHash', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['syncCode', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['hmacSecretHex', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['policyPublicKeySpkiB64', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['notificationPrefs', 'updatedAt'])
         );
 
       // Verifiable family privacy deletion (FG30-FR-030) - Guardian owner only
@@ -800,7 +845,7 @@ service cloud.firestore {
               'displayName', 'ageBand', 'policyVersion', 'dailyTotalLimitMinutes',
               'bedtimeEnabled', 'bedtimeWeekdayStart', 'bedtimeWeekdayEnd',
               'bedtimeWeekendStart', 'bedtimeWeekendEnd', 'categoryLimits',
-              'appRules', 'blockedDomains', 'allowedDomains', 'vpnFilterEnabled',
+              'appRules', 'scheduleWindows', 'blockedDomains', 'allowedDomains', 'vpnFilterEnabled',
               'guardianPinHash', 'policyChecksum', 'policySignature', 'policyAlgorithm',
               'publishedByActor', 'schemaVersion', 'instantLockActive', 'instantLockReason', 'updatedAt'
             ])
@@ -1031,7 +1076,7 @@ service cloud.firestore {
           && isFamilyOwnerByDoc(familyId);
       }
 
-      // Subcollection: Extra-Time Requests
+      // Subcollection: Extra-Time Requests (15-minute approval TTL enforced server-side FR-025)
       match /requests/{requestId} {
         allow get: if isSignedIn()
           && isValidId(familyId)
@@ -1067,7 +1112,11 @@ service cloud.firestore {
           && isValidExtraTimeRequest(incoming(), familyId)
           && existing().ownerUid == request.auth.uid
           && existing().status == 'PENDING'
-          && incoming().status in ['APPROVED', 'DENIED']
+          && (
+            incoming().status == 'DENIED'
+            || (incoming().status == 'APPROVED'
+              && request.time <= existing().createdAt + duration.value(15, 'm'))
+          )
           && incoming().ownerUid == existing().ownerUid
           && incoming().familyId == existing().familyId
           && incoming().createdAt == existing().createdAt

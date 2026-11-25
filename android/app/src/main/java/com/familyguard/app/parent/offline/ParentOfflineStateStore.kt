@@ -6,8 +6,11 @@ import com.familyguard.core.offline.AsymmetricPolicySigner
 import com.familyguard.core.offline.ChildPairingPayload
 import com.familyguard.core.offline.CloudDeviceStatus
 import com.familyguard.core.offline.CloudSyncSession
+import com.familyguard.core.offline.DomainRuleImportExportHelper
+import com.familyguard.core.offline.DomainRuleImportResult
 import com.familyguard.core.offline.DurableOutboxEntry
 import com.familyguard.core.offline.DurableOutboxQueue
+import com.familyguard.core.offline.GuardianNotificationPrefs
 import com.familyguard.core.offline.IpLegalNotice
 import com.familyguard.core.offline.KeystoreEncryptedStore
 import com.familyguard.core.offline.KeystoreOutboxPersistence
@@ -18,6 +21,7 @@ import com.familyguard.core.offline.OfflineCryptoHelper
 import com.familyguard.core.offline.OfflineExtraTimeGrant
 import com.familyguard.core.offline.OfflineExtraTimeRequest
 import com.familyguard.core.offline.OfflinePolicySnapshot
+import com.familyguard.core.offline.OfflineScheduleWindow
 import com.familyguard.core.offline.PairingInvitePayload
 import com.familyguard.core.offline.ParentCloudSession
 import com.familyguard.core.offline.PolicyHistoryEntry
@@ -111,7 +115,9 @@ data class ParentAppUiState(
     val syncDiagnostics: SyncDiagnosticsSnapshot = SyncDiagnosticsSnapshot(),
     val pendingConflictRemotePolicy: OfflinePolicySnapshot? = null,
     val lastSyncedCloudPolicyVersion: Int = 0,
-    val syncStatusMessage: String = "v3.0 P0 Hybrid Ready (Zero-Cost Starter Tier)",
+    val notificationPrefs: GuardianNotificationPrefs = GuardianNotificationPrefs(),
+    val planTier: String = "FREE_STARTER",
+    val syncStatusMessage: String = "v3.0 Hybrid Ready (Zero-Cost Starter Tier)",
     val lastSyncedAtMillis: Long? = null
 ) {
     val activeChild: ManagedChildEntry
@@ -206,6 +212,7 @@ class ParentOfflineStateStore private constructor(context: Context) {
         private const val KEY_SELECTED_CHILD_ID = "selected_child_id"
         private const val KEY_AUDIT_LOGS = "audit_logs_v2"
         private const val KEY_POLICY_HISTORY = "policy_history_v21"
+        private const val KEY_NOTIFICATION_PREFS = "guardian_notification_prefs_v3"
 
         private const val LEGACY_CHILD_ID = "child_id"
         private const val LEGACY_CHILD_NAME = "child_name"
@@ -287,6 +294,14 @@ class ParentOfflineStateStore private constructor(context: Context) {
             } else it
         }
 
+        val savedNotifPrefs = secureStore.getEncryptedString(KEY_NOTIFICATION_PREFS)?.let { raw ->
+            try {
+                GuardianNotificationPrefs.fromJson(JSONObject(raw))
+            } catch (_: Throwable) {
+                GuardianNotificationPrefs()
+            }
+        } ?: GuardianNotificationPrefs()
+
         return ParentAppUiState(
             onboardingCompleted = onboarded,
             dpdpConsentAccepted = dpdpAccepted,
@@ -302,6 +317,8 @@ class ParentOfflineStateStore private constructor(context: Context) {
             policyHistory = history,
             auditLogs = audits,
             guardianPublicKeySpkiB64 = guardianPubKey,
+            notificationPrefs = savedNotifPrefs,
+            planTier = "FREE_STARTER",
             syncDiagnostics = SyncDiagnosticsSnapshot(
                 state = if (outboxQueue.size() > 0) SyncConnectionState.RECONNECTING else SyncConnectionState.OFFLINE,
                 pendingOutboxCount = outboxQueue.size(),
@@ -797,12 +814,13 @@ class ParentOfflineStateStore private constructor(context: Context) {
             bedtimeWeekendEnd = entry.bedtimeWeekendEnd,
             categoryLimits = entry.categoryLimits,
             appRules = entry.appRules.ifEmpty { cur.policy.appRules },
+            scheduleWindows = entry.scheduleWindows,
             customBlockedDomains = entry.blockedDomains,
             customAllowedDomains = entry.allowedDomains,
             vpnFilterEnabled = entry.vpnFilterEnabled,
             guardianPinHash = cur.guardianPinHash,
             issuedAtMillis = System.currentTimeMillis()
-        ).signWith(cur.invite.hmacSecretHex, actor = "PARENT_ANDROID")
+        ).signAsymmetric(cur.invite.hmacSecretHex, actor = "PARENT_ANDROID")
 
         val summary = "Rolled back to v${entry.version} as v$nextVer"
         mutateActiveChild {
@@ -1370,6 +1388,7 @@ class ParentOfflineStateStore private constructor(context: Context) {
             bedtimeWeekendEnd = policy.bedtimeWeekendEnd,
             categoryLimits = policy.categoryLimits,
             appRules = policy.appRules,
+            scheduleWindows = policy.scheduleWindows,
             blockedDomains = policy.customBlockedDomains,
             allowedDomains = policy.customAllowedDomains,
             vpnFilterEnabled = policy.vpnFilterEnabled,
@@ -1406,6 +1425,94 @@ class ParentOfflineStateStore private constructor(context: Context) {
     private fun persistAuditLogs(list: List<OfflineAuditEntry>) {
         val arr = JSONArray().apply { list.forEach { put(it.toJson()) } }
         secureStore.putEncryptedString(KEY_AUDIT_LOGS, arr.toString())
+    }
+
+    // -------------------------------------------------------------------------
+    // P1 & P2 Operations: FR-022 Schedule Windows, FR-033 Domain Import/Export,
+    // FR-034 Guardian Notification Preferences
+    // -------------------------------------------------------------------------
+
+    fun upsertScheduleWindow(window: OfflineScheduleWindow) {
+        mutatePolicy(
+            summary = "Saved schedule window '${window.label}' (${window.startTime}–${window.endTime})",
+            auditAction = "SCHEDULE_WINDOW_UPDATED"
+        ) { policy ->
+            val next = (policy.scheduleWindows.filterNot { it.id == window.id } + window).take(12)
+            policy.copy(scheduleWindows = next)
+        }
+    }
+
+    fun toggleScheduleWindow(windowId: String, enabled: Boolean) {
+        val label = _state.value.policy.scheduleWindows.find { it.id == windowId }?.label ?: windowId
+        mutatePolicy(
+            summary = "${if (enabled) "Enabled" else "Paused"} schedule '$label'",
+            auditAction = "SCHEDULE_WINDOW_TOGGLED"
+        ) { policy ->
+            policy.copy(
+                scheduleWindows = policy.scheduleWindows.map { w ->
+                    if (w.id == windowId) w.copy(enabled = enabled) else w
+                }
+            )
+        }
+    }
+
+    fun removeScheduleWindow(windowId: String) {
+        val label = _state.value.policy.scheduleWindows.find { it.id == windowId }?.label ?: windowId
+        mutatePolicy(
+            summary = "Removed schedule '$label'",
+            auditAction = "SCHEDULE_WINDOW_REMOVED"
+        ) { policy ->
+            policy.copy(scheduleWindows = policy.scheduleWindows.filterNot { it.id == windowId })
+        }
+    }
+
+    fun importDomainRules(rawText: String): DomainRuleImportResult {
+        val curPolicy = _state.value.policy
+        val result = DomainRuleImportExportHelper.parseImport(
+            rawText = rawText,
+            existingBlocked = curPolicy.customBlockedDomains,
+            existingAllowed = curPolicy.customAllowedDomains
+        )
+        mutatePolicy(
+            summary = "Imported domain rules (${result.blockedDomains.size} blocked, ${result.allowedDomains.size} allowed)",
+            auditAction = "DOMAIN_RULES_IMPORTED"
+        ) { policy ->
+            policy.copy(
+                customBlockedDomains = result.blockedDomains,
+                customAllowedDomains = result.allowedDomains
+            )
+        }
+        return result
+    }
+
+    fun exportDomainRulesCsv(): String {
+        val policy = _state.value.policy
+        return DomainRuleImportExportHelper.exportCsv(
+            policy.customBlockedDomains,
+            policy.customAllowedDomains
+        )
+    }
+
+    fun exportDomainRulesJson(): String {
+        val policy = _state.value.policy
+        return DomainRuleImportExportHelper.exportJson(
+            policy.customBlockedDomains,
+            policy.customAllowedDomains
+        )
+    }
+
+    fun updateNotificationPrefs(prefs: GuardianNotificationPrefs) {
+        secureStore.putEncryptedString(KEY_NOTIFICATION_PREFS, prefs.toJson().toString())
+        _state.value = _state.value.copy(
+            notificationPrefs = prefs,
+            syncStatusMessage = "Updated notification preferences (Quiet Hours: ${if (prefs.quietHoursEnabled) "${prefs.quietStart}–${prefs.quietEnd}" else "Off"})"
+        )
+        appendAudit(
+            action = "NOTIFICATION_PREFS_UPDATED",
+            severity = "INFO",
+            target = _state.value.familyName,
+            details = "Tamper=${prefs.tamperAlerts}, Requests=${prefs.extraTimeRequests}, QuietHours=${prefs.quietHoursEnabled} (${prefs.quietStart}-${prefs.quietEnd}), CriticalOverride=${prefs.criticalOverride}"
+        )
     }
 
     private fun normalizeDomain(raw: String): String? {

@@ -123,10 +123,10 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-base font-bold tracking-tight text-white">FamilyGuard™ Platform Console</h1>
               <span className="px-2 py-0.5 text-xs font-semibold uppercase tracking-wider rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                v3.0 P0
+                v3.0
               </span>
             </div>
-            <p className="text-xs text-slate-400">Zero-Cost Starter Tier Hybrid Sync · Unified Single APK · ECDSA P-256 · 256-Bit Pairing</p>
+            <p className="text-xs text-slate-400">Zero-Cost Starter Tier Hybrid Sync · Unified Single APK · ECDSA P-256 · 256-Bit Pairing · P0–P2 Complete</p>
           </div>
         </div>
 
@@ -134,7 +134,7 @@ export default function App() {
         <nav className="flex items-center gap-1 overflow-x-auto py-1 scrollbar-none">
           {[
             { id: 'live_cloud', label: 'Live Cloud Console', icon: Cloud, badge: 'Live' },
-            { id: 'mobile_apks', label: 'Unified APK', icon: Download, badge: 'v3.0 P0' },
+            { id: 'mobile_apks', label: 'Unified APK', icon: Download, badge: 'v3.0' },
             { id: 'release_hardening', label: 'Hardening & Release', icon: Award, badge: 'M7 Live' },
             { id: 'web_protection', label: 'Web Protection & POC', icon: Globe, badge: 'M6 Live' },
             { id: 'requests_engine', label: 'Requests & Approvals', icon: MessageSquare, badge: 'M5 Live' },

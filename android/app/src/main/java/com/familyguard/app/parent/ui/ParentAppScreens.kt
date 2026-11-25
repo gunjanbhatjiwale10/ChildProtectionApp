@@ -42,16 +42,21 @@ import com.familyguard.core.offline.AsymmetricPolicySigner
 import com.familyguard.core.offline.AuthTokenResult
 import com.familyguard.core.offline.ChildPairingPayload
 import com.familyguard.core.offline.CloudSyncClient
+import com.familyguard.core.offline.DomainRuleImportResult
+import com.familyguard.core.offline.GuardianNotificationPrefs
 import com.familyguard.core.offline.IpLegalNotice
 import com.familyguard.core.offline.NetworkRecoveryEventType
 import com.familyguard.core.offline.NetworkRecoveryMonitor
 import com.familyguard.core.offline.OfflineCryptoHelper
 import com.familyguard.core.offline.OfflineExtraTimeRequest
+import com.familyguard.core.offline.OfflineScheduleWindow
 import com.familyguard.core.offline.PolicyHistoryEntry
 import com.familyguard.core.offline.QrCodeGenerator
 import com.familyguard.core.offline.ReconciliationEngine
 import com.familyguard.core.offline.ReconciliationHandshake
+import com.familyguard.core.offline.ScheduleConflictEvaluator
 import com.familyguard.core.offline.SyncConnectionState
+import com.familyguard.core.offline.UsageSummaryAggregator
 import com.familyguard.core.theme.FamilyGuardColors
 import com.familyguard.core.theme.FamilyGuardTheme
 import com.familyguard.app.parent.offline.DiscoveredChildPeer
@@ -821,6 +826,9 @@ fun ParentAppRoot(
                             onUpdateBedtime = { en, wkS, wkE, wkndS, wkndE ->
                                 stateStore.updateBedtime(en, wkS, wkE, wkndS, wkndE)
                             },
+                            onUpsertScheduleWindow = { win -> stateStore.upsertScheduleWindow(win) },
+                            onToggleScheduleWindow = { id, en -> stateStore.toggleScheduleWindow(id, en) },
+                            onRemoveScheduleWindow = { id -> stateStore.removeScheduleWindow(id) },
                             onUpdateCategoryLimit = { cat, mins ->
                                 stateStore.updateCategoryLimit(cat, mins)
                             },
@@ -833,6 +841,9 @@ fun ParentAppRoot(
                             onRemoveBlockedDomain = { stateStore.removeCustomBlockedDomain(it) },
                             onAddAllowedDomain = { stateStore.addCustomAllowedDomain(it) },
                             onRemoveAllowedDomain = { stateStore.removeCustomAllowedDomain(it) },
+                            onImportDomainRules = { raw -> stateStore.importDomainRules(raw) },
+                            onExportDomainRulesCsv = { stateStore.exportDomainRulesCsv() },
+                            onExportDomainRulesJson = { stateStore.exportDomainRulesJson() },
                             onPushPolicy = { syncNow(pushPolicy = true, pullTelemetry = true) },
                             onShowPolicyQr = { showPolicyQrDialog = true }
                         )
@@ -852,6 +863,16 @@ fun ParentAppRoot(
                             onUpdateGuardianPin = { pin ->
                                 stateStore.updateGuardianPin(pin)
                                 syncNow(pushPolicy = true, pullTelemetry = false)
+                            },
+                            onUpdateNotificationPrefs = { prefs ->
+                                stateStore.updateNotificationPrefs(prefs)
+                                val session = uiState.parentCloudSession
+                                if (session != null) {
+                                    scope.launch {
+                                        val res = CloudSyncClient.updateFamilyNotificationPrefs(session, prefs)
+                                        res.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
+                                    }
+                                }
                             },
                             onRemoveActiveChild = { stateStore.removeChild(uiState.selectedChildId) },
                             onExportPrivacyJson = { stateStore.exportPrivacyJson() },
@@ -1627,6 +1648,65 @@ private fun ParentHomeScreen(
             )
         }
 
+        // FR-036 Daily Usage & Category Breakdown Summary Card
+        item {
+            val usageReport = remember(tel, policy) {
+                UsageSummaryAggregator.summarize(tel, policy)
+            }
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Usage & Category Summary",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = FamilyGuardColors.PrimaryNavy
+                        )
+                        Text(
+                            text = "${usageReport.utilizationPercent}% of daily cap",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (usageReport.utilizationPercent >= 90) FamilyGuardColors.ErrorText else FamilyGuardColors.AccentBlue
+                        )
+                    }
+                    usageReport.categoryBreakdown.forEach { cat ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FamilyGuardColors.NeutralBackground, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(cat.category, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = FamilyGuardColors.PrimaryNavy)
+                            Text(
+                                text = "${cat.usedMinutes}m / ${cat.limitMinutes}m (${cat.percentOfLimit}%)",
+                                fontSize = 11.sp,
+                                color = if (cat.percentOfLimit >= 100) FamilyGuardColors.ErrorText else FamilyGuardColors.SecondaryText
+                            )
+                        }
+                    }
+                    // FR-023 / FR-028 Truthful Hardware Capability Disclosure
+                    val provMode = tel?.provisioningMode ?: uiState.activeCloudDevice?.provisioningMode ?: "STANDARD_COMPANION"
+                    Text(
+                        text = if (provMode == "MANAGED_DEVICE_OWNER") {
+                            "Hardware Capability: Managed Device Owner — OS package suspension & uninstall block active."
+                        } else {
+                            "Hardware Capability: Standard Companion — overlay lock & local DNS filter active. Uninstall protection is not supported without Managed Device Owner provisioning."
+                        },
+                        fontSize = 11.sp,
+                        color = FamilyGuardColors.MutedText
+                    )
+                }
+            }
+        }
+
         // Permission Health Readout (including Battery Optimization)
         if (tel != null) {
             item {
@@ -2169,6 +2249,9 @@ private fun ParentRulesScreen(
     isSyncing: Boolean,
     onUpdateDailyLimit: (Int) -> Unit,
     onUpdateBedtime: (enabled: Boolean, wkStart: String, wkEnd: String, wkndStart: String, wkndEnd: String) -> Unit,
+    onUpsertScheduleWindow: (OfflineScheduleWindow) -> Unit,
+    onToggleScheduleWindow: (String, Boolean) -> Unit,
+    onRemoveScheduleWindow: (String) -> Unit,
     onUpdateCategoryLimit: (category: String, minutes: Int) -> Unit,
     onUpsertAppRule: (packageName: String, appName: String, category: String, limitMinutes: Int?, blocked: Boolean) -> Unit,
     onToggleVpnFilter: (Boolean) -> Unit,
@@ -2177,9 +2260,13 @@ private fun ParentRulesScreen(
     onRemoveBlockedDomain: (String) -> Unit,
     onAddAllowedDomain: (String) -> Unit,
     onRemoveAllowedDomain: (String) -> Unit,
+    onImportDomainRules: (String) -> DomainRuleImportResult,
+    onExportDomainRulesCsv: () -> String,
+    onExportDomainRulesJson: () -> String,
     onPushPolicy: () -> Unit,
     onShowPolicyQr: () -> Unit
 ) {
+    val clipboard = LocalClipboardManager.current
     val policy = uiState.policy
     var dailySlider by remember(policy.dailyTotalLimitMinutes) {
         mutableFloatStateOf(policy.dailyTotalLimitMinutes.toFloat())
@@ -2190,12 +2277,22 @@ private fun ParentRulesScreen(
     var wkndStart by remember(policy.bedtimeWeekendStart) { mutableStateOf(policy.bedtimeWeekendStart) }
     var wkndEnd by remember(policy.bedtimeWeekendEnd) { mutableStateOf(policy.bedtimeWeekendEnd) }
 
+    var schedLabel by remember { mutableStateOf("") }
+    var schedStart by remember { mutableStateOf("16:00") }
+    var schedEnd by remember { mutableStateOf("18:00") }
+    var schedMode by remember { mutableStateOf(OfflineScheduleWindow.MODE_BLOCK_GAMES_SOCIAL) }
+    val scheduleOverlapWarnings = remember(policy.scheduleWindows) {
+        ScheduleConflictEvaluator.findOverlaps(policy.scheduleWindows)
+    }
+
     var appSearch by remember { mutableStateOf("") }
     var customPkg by remember { mutableStateOf("") }
     var customAppLabel by remember { mutableStateOf("") }
     var customLimitInput by remember { mutableStateOf("15") }
     var domainBlockInput by remember { mutableStateOf("") }
     var domainAllowInput by remember { mutableStateOf("") }
+    var bulkDomainInput by remember { mutableStateOf("") }
+    var bulkImportNotice by remember { mutableStateOf<String?>(null) }
 
     // Merge real installed apps reported by Child telemetry with existing policy rules
     val mergedApps = remember(policy.appRules, uiState.telemetry?.installedApps, appSearch) {
@@ -2729,6 +2826,235 @@ private fun ParentRulesScreen(
                 }
             }
         }
+
+        // FR-022 Recurring App & Focus Schedules Card
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "App & Focus Schedules (FR-022)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = FamilyGuardColors.PrimaryNavy
+                    )
+                    Text(
+                        text = "Recurring school, homework, and family focus windows enforced live on the Child device.",
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.SecondaryText
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { onUpsertScheduleWindow(OfflineScheduleWindow.presetSchoolHours()) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                        ) {
+                            Text("+ School", fontSize = 11.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { onUpsertScheduleWindow(OfflineScheduleWindow.presetHomeworkFocus()) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                        ) {
+                            Text("+ Homework", fontSize = 11.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { onUpsertScheduleWindow(OfflineScheduleWindow.presetFamilyDinner()) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                        ) {
+                            Text("+ Dinner", fontSize = 11.sp)
+                        }
+                    }
+
+                    if (scheduleOverlapWarnings.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FamilyGuardColors.ErrorSurface, RoundedCornerShape(8.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            scheduleOverlapWarnings.forEach { warn ->
+                                Text(warn, fontSize = 11.sp, color = FamilyGuardColors.ErrorText, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+
+                    if (policy.scheduleWindows.isEmpty()) {
+                        Text(
+                            text = "No focus schedules yet. Tap a preset above or add a custom window below.",
+                            fontSize = 12.sp,
+                            color = FamilyGuardColors.MutedText
+                        )
+                    } else {
+                        policy.scheduleWindows.forEach { win ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(FamilyGuardColors.NeutralBackground, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(win.label, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = FamilyGuardColors.PrimaryNavy)
+                                    Text(
+                                        text = "${win.startTime}–${win.endTime} · ${win.mode.replace('_', ' ')}",
+                                        fontSize = 11.sp,
+                                        color = FamilyGuardColors.SecondaryText
+                                    )
+                                }
+                                Switch(
+                                    checked = win.enabled,
+                                    onCheckedChange = { onToggleScheduleWindow(win.id, it) }
+                                )
+                                IconButton(onClick = { onRemoveScheduleWindow(win.id) }, modifier = Modifier.size(30.dp)) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Remove schedule", tint = FamilyGuardColors.ErrorText, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider()
+                    OutlinedTextField(
+                        value = schedLabel,
+                        onValueChange = { schedLabel = it },
+                        label = { Text("Custom window name (e.g. Reading Time)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = schedStart,
+                            onValueChange = { schedStart = it },
+                            label = { Text("Start HH:mm") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = schedEnd,
+                            onValueChange = { schedEnd = it },
+                            label = { Text("End HH:mm") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(
+                            OfflineScheduleWindow.MODE_BLOCK_GAMES_SOCIAL to "Block Games",
+                            OfflineScheduleWindow.MODE_ALLOW_EDUCATION_ONLY to "Edu Only",
+                            OfflineScheduleWindow.MODE_BLOCK_ALL to "Block All"
+                        ).forEach { (modeKey, modeLabel) ->
+                            val selected = schedMode == modeKey
+                            OutlinedButton(
+                                onClick = { schedMode = modeKey },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = if (selected) "✓ $modeLabel" else modeLabel,
+                                    fontSize = 10.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            val cleanLabel = schedLabel.trim().ifBlank { "Focus Window" }
+                            onUpsertScheduleWindow(
+                                OfflineScheduleWindow(
+                                    id = "sched-${System.currentTimeMillis().toString(36)}",
+                                    label = cleanLabel,
+                                    days = listOf(1, 2, 3, 4, 5),
+                                    startTime = schedStart.trim().take(5).ifBlank { "16:00" },
+                                    endTime = schedEnd.trim().take(5).ifBlank { "18:00" },
+                                    mode = schedMode,
+                                    enabled = true
+                                )
+                            )
+                            schedLabel = ""
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Add Focus Schedule Window")
+                    }
+                }
+            }
+        }
+
+        // FR-033 Domain Rules Bulk Import / Export Card
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Domain Rules Bulk Import / Export (FR-033)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = FamilyGuardColors.PrimaryNavy
+                    )
+                    Text(
+                        text = "Paste CSV (domain,BLOCK or domain,ALLOW) or JSON. Hostnames are normalized, deduplicated, and mandatory safety categories cannot be allowlisted.",
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.SecondaryText
+                    )
+                    OutlinedTextField(
+                        value = bulkDomainInput,
+                        onValueChange = { bulkDomainInput = it },
+                        label = { Text("Paste CSV or JSON domain rules") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 3,
+                        maxLines = 5
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = {
+                                val res = onImportDomainRules(bulkDomainInput)
+                                val safetyMsg = if (res.safetyBlockedOverrides.isNotEmpty()) {
+                                    " · ${res.safetyBlockedOverrides.size} mandatory safety override(s) blocked"
+                                } else ""
+                                val invalidMsg = if (res.invalidEntries.isNotEmpty()) {
+                                    " · ${res.invalidEntries.size} invalid skipped"
+                                } else ""
+                                bulkImportNotice = "Imported: ${res.blockedDomains.size} blocked, ${res.allowedDomains.size} allowed (${res.duplicatesSkipped} dupes)$safetyMsg$invalidMsg"
+                                bulkDomainInput = ""
+                            },
+                            enabled = bulkDomainInput.isNotBlank(),
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Import Rules", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(onExportDomainRulesCsv()))
+                                bulkImportNotice = "Copied CSV domain rules to clipboard."
+                            },
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("CSV", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(onExportDomainRulesJson()))
+                                bulkImportNotice = "Copied JSON domain rules to clipboard."
+                            },
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("JSON", fontSize = 12.sp)
+                        }
+                    }
+                    if (bulkImportNotice != null) {
+                        Text(bulkImportNotice!!, fontSize = 11.sp, color = FamilyGuardColors.StatusEnforcedText)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2741,6 +3067,13 @@ private fun ParentRequestsScreen(
     onReject: (OfflineExtraTimeRequest) -> Unit
 ) {
     val pending = uiState.telemetry?.pendingRequests?.filter { it.status == "PENDING" } ?: emptyList()
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            nowMs = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -2777,34 +3110,64 @@ private fun ParentRequestsScreen(
             }
         } else {
             items(pending) { req ->
+                val ttlDeadlineMs = if (req.expiresAtMillis > req.requestedAtMillis) {
+                    req.expiresAtMillis
+                } else {
+                    req.requestedAtMillis + 15 * 60_000L
+                }
+                val remainingSec = ((ttlDeadlineMs - nowMs) / 1000L).coerceAtLeast(0L)
+                val isExpired = remainingSec <= 0L
+                val mm = remainingSec / 60L
+                val ss = remainingSec % 60L
+
                 Card(
                     shape = RoundedCornerShape(14.dp),
                     colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "${req.appName} (+${req.requestedMinutes} min)",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = FamilyGuardColors.PrimaryNavy
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${req.appName} (+${req.requestedMinutes} min)",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = FamilyGuardColors.PrimaryNavy
+                            )
+                            Text(
+                                text = if (isExpired) "EXPIRED (>15m TTL)" else "Expires in %02d:%02d".format(mm, ss),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isExpired) FamilyGuardColors.ErrorText else FamilyGuardColors.AccentBlue
+                            )
+                        }
                         Text(req.packageName, fontSize = 11.sp, color = FamilyGuardColors.MutedText)
                         if (!req.reason.isNullOrBlank()) {
                             Text("Child note: ${req.reason}", fontSize = 13.sp, color = FamilyGuardColors.BodyText)
                         }
+                        if (isExpired) {
+                            Text(
+                                text = "Approval locked: 15-minute request window expired (FR-025). Ask child to submit a fresh request or grant direct bonus time from Home.",
+                                fontSize = 11.sp,
+                                color = FamilyGuardColors.ErrorText
+                            )
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 onClick = { onApprove(req, req.requestedMinutes.coerceAtLeast(15)) },
+                                enabled = !isExpired,
                                 modifier = Modifier.weight(1f),
                                 colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.SuccessText)
                             ) {
-                                Text("Approve +${req.requestedMinutes}m", color = Color.White)
+                                Text(if (isExpired) "Expired" else "Approve +${req.requestedMinutes}m", color = Color.White)
                             }
                             OutlinedButton(
                                 onClick = { onReject(req) },
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text("Reject", color = FamilyGuardColors.ErrorText)
+                                Text(if (isExpired) "Dismiss" else "Reject", color = FamilyGuardColors.ErrorText)
                             }
                         }
                     }
@@ -2820,6 +3183,7 @@ private fun ParentSettingsScreen(
     isDeletingFamily: Boolean,
     onUpdateNames: (familyName: String, childName: String) -> Unit,
     onUpdateGuardianPin: (String) -> Unit,
+    onUpdateNotificationPrefs: (GuardianNotificationPrefs) -> Unit,
     onRemoveActiveChild: () -> Unit,
     onExportPrivacyJson: () -> String,
     onDeleteEntireFamily: () -> Unit,
@@ -3111,6 +3475,126 @@ private fun ParentSettingsScreen(
                     ) {
                         Text("Reset Local Family Data Only", color = FamilyGuardColors.SecondaryText)
                     }
+                }
+            }
+        }
+
+        // FR-034 Guardian Notification Preferences & Quiet Hours Card
+        item {
+            var tamperAlerts by remember(uiState.notificationPrefs) { mutableStateOf(uiState.notificationPrefs.tamperAlerts) }
+            var requestAlerts by remember(uiState.notificationPrefs) { mutableStateOf(uiState.notificationPrefs.extraTimeRequests) }
+            var heartbeatAlerts by remember(uiState.notificationPrefs) { mutableStateOf(uiState.notificationPrefs.heartbeatAlerts) }
+            var quietEnabled by remember(uiState.notificationPrefs) { mutableStateOf(uiState.notificationPrefs.quietHoursEnabled) }
+            var quietStart by remember(uiState.notificationPrefs) { mutableStateOf(uiState.notificationPrefs.quietStart) }
+            var quietEnd by remember(uiState.notificationPrefs) { mutableStateOf(uiState.notificationPrefs.quietEnd) }
+            var criticalOverride by remember(uiState.notificationPrefs) { mutableStateOf(uiState.notificationPrefs.criticalOverride) }
+            var notifSavedNotice by remember { mutableStateOf(false) }
+
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Guardian Notification Preferences (FR-034)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = FamilyGuardColors.PrimaryNavy
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Tamper & Protection Alerts", fontSize = 13.sp, color = FamilyGuardColors.BodyText)
+                        Switch(checked = tamperAlerts, onCheckedChange = { tamperAlerts = it })
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Extra-Time Requests", fontSize = 13.sp, color = FamilyGuardColors.BodyText)
+                        Switch(checked = requestAlerts, onCheckedChange = { requestAlerts = it })
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Heartbeat & Offline Alerts", fontSize = 13.sp, color = FamilyGuardColors.BodyText)
+                        Switch(checked = heartbeatAlerts, onCheckedChange = { heartbeatAlerts = it })
+                    }
+                    HorizontalDivider()
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Quiet Hours", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = FamilyGuardColors.PrimaryNavy)
+                        Switch(checked = quietEnabled, onCheckedChange = { quietEnabled = it })
+                    }
+                    if (quietEnabled) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = quietStart,
+                                onValueChange = { quietStart = it },
+                                label = { Text("Start HH:mm") },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true
+                            )
+                            OutlinedTextField(
+                                value = quietEnd,
+                                onValueChange = { quietEnd = it },
+                                label = { Text("End HH:mm") },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true
+                            )
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("Critical Tamper Override in Quiet Hours", fontSize = 12.sp, color = FamilyGuardColors.SecondaryText)
+                            Switch(checked = criticalOverride, onCheckedChange = { criticalOverride = it })
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            onUpdateNotificationPrefs(
+                                GuardianNotificationPrefs(
+                                    tamperAlerts = tamperAlerts,
+                                    extraTimeRequests = requestAlerts,
+                                    heartbeatAlerts = heartbeatAlerts,
+                                    quietHoursEnabled = quietEnabled,
+                                    quietStart = quietStart.trim().take(5).ifBlank { "22:00" },
+                                    quietEnd = quietEnd.trim().take(5).ifBlank { "07:00" },
+                                    criticalOverride = criticalOverride
+                                )
+                            )
+                            notifSavedNotice = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Save Notification Preferences")
+                    }
+                    if (notifSavedNotice) {
+                        Text("Preferences saved locally & synced to Cloud.", fontSize = 11.sp, color = FamilyGuardColors.StatusEnforcedText)
+                    }
+                }
+            }
+        }
+
+        // FR-035 Zero-Cost Starter Tier Entitlement Governance Card
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Plan & Entitlement Governance (FR-035)",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = FamilyGuardColors.PrimaryNavy
+                        )
+                        Text(
+                            text = uiState.planTier,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = FamilyGuardColors.StatusEnforcedText
+                        )
+                    }
+                    Text(
+                        text = "Active Plan: Zero-Cost Firebase Starter Tier (ADR-001). Includes unlimited local LAN enforcement, ECDSA P-256 signed policies, Focus Schedules, CSV/JSON Domain Rules, and 7-day usage telemetry with zero billing upgrades or Cloud Functions.",
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.SecondaryText
+                    )
                 }
             }
         }

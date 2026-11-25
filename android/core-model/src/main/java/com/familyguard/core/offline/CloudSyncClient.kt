@@ -106,7 +106,7 @@ object CloudSyncClient {
 
     private const val TIMEOUT_MS = 9000
     private const val REFRESH_BUFFER_MS = 180_000L
-    const val AGENT_VERSION = "v3.0.0-p0"
+    const val AGENT_VERSION = "v3.0.0"
 
     // Default Firebase Starter Tier configuration matching firebase-applet-config.json
     const val DEFAULT_PROJECT_ID = "steam-tine-083d0"
@@ -797,6 +797,7 @@ object CloudSyncClient {
 
             val catMap = buildCategoryLimitsValue(signed.categoryLimits)
             val rulesArr = buildAppRulesValue(signed.appRules)
+            val schedArr = buildScheduleWindowsValue(signed.scheduleWindows)
             val blockedArr = buildStringArrayValue(signed.customBlockedDomains)
             val allowedArr = buildStringArrayValue(signed.customAllowedDomains)
 
@@ -815,6 +816,7 @@ object CloudSyncClient {
                 .put("bedtimeWeekendEnd", strVal(signed.bedtimeWeekendEnd))
                 .put("categoryLimits", catMap)
                 .put("appRules", rulesArr)
+                .put("scheduleWindows", schedArr)
                 .put("blockedDomains", blockedArr)
                 .put("allowedDomains", allowedArr)
                 .put("vpnFilterEnabled", boolVal(signed.vpnFilterEnabled))
@@ -831,7 +833,7 @@ object CloudSyncClient {
                     "instantLockActive", "instantLockReason",
                     "bedtimeEnabled", "bedtimeWeekdayStart", "bedtimeWeekdayEnd",
                     "bedtimeWeekendStart", "bedtimeWeekendEnd",
-                    "categoryLimits", "appRules", "blockedDomains", "allowedDomains",
+                    "categoryLimits", "appRules", "scheduleWindows", "blockedDomains", "allowedDomains",
                     "vpnFilterEnabled", "guardianPinHash",
                     "policyChecksum", "policySignature", "policyAlgorithm", "publishedByActor", "schemaVersion"
                 ).forEach { put(it) }
@@ -857,6 +859,7 @@ object CloudSyncClient {
                 .put("bedtimeWeekendEnd", strVal(signed.bedtimeWeekendEnd))
                 .put("categoryLimits", catMap)
                 .put("appRules", rulesArr)
+                .put("scheduleWindows", schedArr)
                 .put("blockedDomains", blockedArr)
                 .put("allowedDomains", allowedArr)
                 .put("vpnFilterEnabled", boolVal(signed.vpnFilterEnabled))
@@ -941,6 +944,7 @@ object CloudSyncClient {
                         bedtimeWeekendEnd = fsString(fields, "bedtimeWeekendEnd") ?: "08:00",
                         categoryLimits = parseCategoryLimits(fields),
                         appRules = parseAppRules(fields),
+                        scheduleWindows = parseScheduleWindows(fields),
                         blockedDomains = fsStringList(fields, "blockedDomains"),
                         allowedDomains = fsStringList(fields, "allowedDomains"),
                         vpnFilterEnabled = fsBool(fields, "vpnFilterEnabled") ?: true,
@@ -1804,6 +1808,7 @@ object CloudSyncClient {
 
         val catLimits = parseCategoryLimits(fields)
         val appRules = parseAppRules(fields)
+        val scheduleWindows = parseScheduleWindows(fields)
         val blockedDomains = fsStringList(fields, "blockedDomains")
         val allowedDomains = fsStringList(fields, "allowedDomains")
 
@@ -1839,6 +1844,7 @@ object CloudSyncClient {
             bedtimeWeekendEnd = fsString(fields, "bedtimeWeekendEnd") ?: "08:00",
             categoryLimits = catLimits,
             appRules = appRules.ifEmpty { OfflinePolicySnapshot.defaultAppRules() },
+            scheduleWindows = scheduleWindows,
             customBlockedDomains = blockedDomains,
             customAllowedDomains = allowedDomains,
             vpnFilterEnabled = fsBool(fields, "vpnFilterEnabled") ?: true,
@@ -1931,6 +1937,101 @@ object CloudSyncClient {
             if (item.isNotBlank()) values.put(strVal(item.take(120)))
         }
         return JSONObject().put("arrayValue", JSONObject().put("values", values))
+    }
+
+    private fun parseScheduleWindows(fields: JSONObject): List<OfflineScheduleWindow> {
+        val arr = fields.optJSONObject("scheduleWindows")?.optJSONObject("arrayValue")?.optJSONArray("values")
+            ?: return emptyList()
+        val list = mutableListOf<OfflineScheduleWindow>()
+        for (i in 0 until arr.length()) {
+            val m = arr.optJSONObject(i)?.optJSONObject("mapValue")?.optJSONObject("fields") ?: continue
+            val id = fsString(m, "id") ?: continue
+            val daysArr = m.optJSONObject("days")?.optJSONObject("arrayValue")?.optJSONArray("values")
+            val days = buildList {
+                if (daysArr != null) {
+                    for (dIdx in 0 until daysArr.length()) {
+                        val d = daysArr.optJSONObject(dIdx)?.optString("integerValue")?.toIntOrNull()
+                        if (d != null && d in 1..7) add(d)
+                    }
+                }
+            }.ifEmpty { listOf(1, 2, 3, 4, 5) }
+            val rawMode = fsString(m, "mode") ?: OfflineScheduleWindow.MODE_BLOCK_GAMES_SOCIAL
+            list.add(
+                OfflineScheduleWindow(
+                    id = id.take(64),
+                    label = (fsString(m, "label") ?: "Focus Window").take(48),
+                    days = days.distinct().sorted(),
+                    startTime = fsString(m, "startTime") ?: "08:00",
+                    endTime = fsString(m, "endTime") ?: "15:00",
+                    mode = if (rawMode in OfflineScheduleWindow.VALID_MODES) rawMode else OfflineScheduleWindow.MODE_BLOCK_GAMES_SOCIAL,
+                    enabled = fsBool(m, "enabled") ?: true
+                )
+            )
+        }
+        return list.take(12)
+    }
+
+    private fun buildScheduleWindowsValue(windows: List<OfflineScheduleWindow>): JSONObject {
+        val values = JSONArray()
+        windows.take(12).forEach { w ->
+            val dayVals = JSONArray()
+            w.days.filter { it in 1..7 }.distinct().sorted().forEach { day ->
+                dayVals.put(intVal(day))
+            }
+            val fields = JSONObject()
+                .put("id", strVal(w.id.take(64)))
+                .put("label", strVal(w.label.take(48)))
+                .put("days", JSONObject().put("arrayValue", JSONObject().put("values", dayVals)))
+                .put("startTime", strVal(w.startTime.take(5)))
+                .put("endTime", strVal(w.endTime.take(5)))
+                .put("mode", strVal(if (w.mode in OfflineScheduleWindow.VALID_MODES) w.mode else OfflineScheduleWindow.MODE_BLOCK_GAMES_SOCIAL))
+                .put("enabled", boolVal(w.enabled))
+            values.put(JSONObject().put("mapValue", JSONObject().put("fields", fields)))
+        }
+        return JSONObject().put("arrayValue", JSONObject().put("values", values))
+    }
+
+    /**
+     * FR-034: Persist Guardian Notification Preferences & Quiet Hours to families/{fid}.notificationPrefs.
+     */
+    suspend fun updateFamilyNotificationPrefs(
+        parentSession: ParentCloudSession,
+        prefs: GuardianNotificationPrefs
+    ): PolicyPublishResult = withContext(Dispatchers.IO) {
+        try {
+            var active = ensureFreshParentSession(parentSession)
+            val famPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}")
+            val prefsMap = JSONObject()
+                .put("tamperAlerts", boolVal(prefs.tamperAlerts))
+                .put("extraTimeRequests", boolVal(prefs.extraTimeRequests))
+                .put("heartbeatAlerts", boolVal(prefs.heartbeatAlerts))
+                .put("quietHoursEnabled", boolVal(prefs.quietHoursEnabled))
+                .put("quietStart", strVal(prefs.quietStart))
+                .put("quietEnd", strVal(prefs.quietEnd))
+                .put("criticalOverride", boolVal(prefs.criticalOverride))
+            val fields = JSONObject()
+                .put("notificationPrefs", JSONObject().put("mapValue", JSONObject().put("fields", prefsMap)))
+            val write = JSONObject()
+                .put("update", JSONObject().put("name", famPath).put("fields", fields))
+                .put("updateMask", JSONObject().put("fieldPaths", JSONArray().put("notificationPrefs")))
+                .put("updateTransforms", JSONArray().put(serverTimeTransform("updatedAt")))
+            val commitUrl = URL("${baseUrl(active.projectId, active.databaseId)}:commit")
+            val commitBody = JSONObject().put("writes", JSONArray().put(write)).toString()
+            var (code, body) = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+            if (code == 401 && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+                code = retry.first
+                body = retry.second
+            }
+            if (code in 200..299) {
+                PolicyPublishResult(true, refreshedSession = active, message = "Saved notification preferences to Cloud")
+            } else {
+                PolicyPublishResult(false, refreshedSession = active, message = friendlyFirestoreError(code, body))
+            }
+        } catch (t: Throwable) {
+            PolicyPublishResult(false, message = "Saved locally; cloud notification sync offline (${t.message ?: "network"})")
+        }
     }
 
     private fun executeRequest(

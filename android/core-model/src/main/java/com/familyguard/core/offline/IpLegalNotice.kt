@@ -6,9 +6,9 @@ package com.familyguard.core.offline
 
 object IpLegalNotice {
     const val PRODUCT_NAME = "FamilyGuard™"
-    const val VERSION_NAME = "3.0.0-p0"
+    const val VERSION_NAME = "3.0.0"
     const val APP_VERSION = VERSION_NAME
-    const val VERSION_CODE = 5
+    const val VERSION_CODE = 6
     const val OWNER_NAME = "Gunjan Bhatjiwale"
     const val COPYRIGHT_YEAR = "2026"
 

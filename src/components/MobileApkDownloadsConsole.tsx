@@ -1,6 +1,6 @@
 /*
  * Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.
- * FamilyGuard™ v3.0 P0 — Unified Release-Signed APK Downloads & Physical Verification Runbook.
+ * FamilyGuard™ v3.0 (P0 + P1 + P2) — Unified Release-Signed APK Downloads & Physical Verification Runbook.
  */
 import React, { useEffect, useState } from 'react';
 import {
@@ -64,7 +64,7 @@ const PHYSICAL_TEST_STEPS: ChecklistStep[] = [
     phase: '01. Install Unified v3.0 APK',
     title: 'Install familyguard-v3.0-unified-release.apk on BOTH Phone A (Parent) and Phone B (Child)',
     instruction:
-      'One single release-signed APK (com.familyguard.app, v3.0.0-p0, versionCode 5) installs on both phones. Verify the APK SHA-256 checksum and signing certificate fingerprint below before sideloading.',
+      'One single release-signed APK (com.familyguard.app, v3.0.0, versionCode 6) installs on both phones. Verify the APK SHA-256 checksum and signing certificate fingerprint below before sideloading.',
   },
   {
     id: 'step_role_parent_auth',
@@ -195,10 +195,10 @@ export const MobileApkDownloadsConsole: React.FC = () => {
         <div className="space-y-2 max-w-3xl">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-xl font-bold tracking-tight text-white">
-              FamilyGuard™ v3.0 P0 — Unified Release-Signed Android APK
+              FamilyGuard™ v3.0 — Unified Release-Signed Android APK
             </h2>
             <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-              Single APK · Parent &amp; Child Modes
+              Single APK · P0 + P1 + P2 Complete
             </span>
           </div>
           <p className="text-sm text-slate-300 leading-relaxed">
@@ -478,13 +478,13 @@ export const MobileApkDownloadsConsole: React.FC = () => {
           <div className="space-y-1">
             <div className="flex items-center gap-2 text-xs text-slate-400 font-medium">
               <Wifi className="w-3.5 h-3.5 text-indigo-400" />
-              <span>Two-Phone v3.0 P0 Acceptance Verification</span>
+              <span>Two-Phone v3.0 (P0 + P1 + P2) Acceptance Verification</span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums text-slate-300">
                 {completedCount} / {PHYSICAL_TEST_STEPS.length} Completed
               </span>
             </div>
-            <h3 className="text-base font-bold text-white">Physical Mobile Test Runbook (P0 Gate Sign-Off)</h3>
+            <h3 className="text-base font-bold text-white">Physical Mobile Test Runbook (v3.0 Release Sign-Off)</h3>
           </div>
 
           <button

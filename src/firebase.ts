@@ -196,6 +196,16 @@ export async function hashGuardianPin(pin: string): Promise<string> {
   )}`;
 }
 
+export interface CanonicalScheduleWindow {
+  id: string;
+  label: string;
+  days: number[];
+  startTime: string;
+  endTime: string;
+  mode: 'BLOCK_ALL' | 'BLOCK_GAMES_SOCIAL' | 'ALLOW_EDUCATION_ONLY';
+  enabled: boolean;
+}
+
 export interface CanonicalPolicyInput {
   version: number;
   familyId: string;
@@ -219,6 +229,7 @@ export interface CanonicalPolicyInput {
     dailyLimitMinutes: number | null;
     blocked: boolean;
   }>;
+  scheduleWindows?: CanonicalScheduleWindow[];
   blockedDomains: string[];
   allowedDomains: string[];
   vpnFilterEnabled: boolean;
@@ -257,7 +268,7 @@ export function canonicalPolicyPayload(input: CanonicalPolicyInput): string {
     .sort()
     .join(',');
 
-  return [
+  const parts = [
     `v=${input.version}`,
     `fid=${input.familyId}`,
     `cid=${input.childId}`,
@@ -269,7 +280,21 @@ export function canonicalPolicyPayload(input: CanonicalPolicyInput): string {
     `blk=${sortedBlocked}`,
     `allow=${sortedAllowed}`,
     `vpn=${Boolean(input.vpnFilterEnabled)}`,
-  ].join('|');
+  ];
+
+  const windows = input.scheduleWindows || [];
+  if (windows.length > 0) {
+    const sortedWindows = [...windows]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((w) => {
+        const sortedDays = [...(w.days || [])].sort((a, b) => a - b).join(',');
+        return `${w.id}:${Boolean(w.enabled)}:${sortedDays}:${w.startTime}-${w.endTime}:${w.mode}`;
+      })
+      .join(';');
+    parts.push(`sched=${sortedWindows}`);
+  }
+
+  return parts.join('|');
 }
 
 export async function signPolicySnapshot(

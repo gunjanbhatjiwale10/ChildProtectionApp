@@ -904,6 +904,19 @@ fun ChildStatusDashboardScreen(
                             color = FamilyGuardColors.SecondaryText
                         )
                     }
+                    if (policy.scheduleWindows.any { it.enabled }) {
+                        val activeSchedText = policy.scheduleWindows
+                            .filter { it.enabled }
+                            .joinToString("\n") { w ->
+                                "• ${w.label}: ${w.startTime}–${w.endTime} (${w.mode.replace('_', ' ')})"
+                            }
+                        Text(
+                            text = "Focus Schedules:\n$activeSchedText",
+                            fontSize = 11.sp,
+                            color = FamilyGuardColors.AccentBlue,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
                     if (policy.categoryLimits.isNotEmpty()) {
                         val summary = policy.categoryLimits.entries.joinToString(" · ") { (k, v) ->
                             "$k ${if (v == 0) "Blocked" else "${v}m"}"
@@ -914,6 +927,15 @@ fun ChildStatusDashboardScreen(
                             color = FamilyGuardColors.MutedText
                         )
                     }
+                    Text(
+                        text = if (isDeviceOwner) {
+                            "Capability Disclosure: Managed Device Owner active — OS app suspension and uninstall restriction enabled."
+                        } else {
+                            "Capability Disclosure: Standard Companion mode — reactive overlay lock & local DNS filtering active. Uninstall protection requires Managed Device Owner provisioning."
+                        },
+                        fontSize = 11.sp,
+                        color = FamilyGuardColors.MutedText
+                    )
                     if (policy.instantLockActive) {
                         Row(
                             modifier = Modifier

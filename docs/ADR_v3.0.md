@@ -5,8 +5,8 @@
 # FamilyGuard™ v3.0 — Architecture Decision Records (ADR-001 through ADR-008)
 
 **Owner & Rights Holder:** Gunjan Bhatjiwale  
-**Release Scope:** FamilyGuard™ v3.0 P0 (Unified Single APK, Zero-Cost Firebase Starter Tier, P0-2 Auto-Reconnection & Resync, Rev 1.2 Parent-Generated 256-Bit Pairing, Rev 1.3 IP Protection)  
-**Status:** Accepted (P0 Baseline)
+**Release Scope:** FamilyGuard™ v3.0 (P0 + P1 + P2: Unified Single APK, Zero-Cost Firebase Starter Tier, P0-2 Auto-Reconnection & Resync, Rev 1.2 Parent-Generated 256-Bit Pairing, Rev 1.3 IP Protection, Focus Schedules, Bulk Domain Rules, Notification Quiet Hours, 15m Request TTL, Usage Analytics & Starter Tier Governance)  
+**Status:** Accepted & Implemented (v3.0.0 Full Release)
 
 ---
 
@@ -17,7 +17,7 @@
   - Legacy Spring Boot / PostgreSQL simulator views in the Web Workbench are explicitly labeled **Legacy / Reference Only (Non-Authoritative)** and are never required at runtime.
 
 ## ADR-002 — Rev 1.1 Single Unified Android APK with Strict Role Isolation
-- **Decision:** Consolidate the legacy `:app-parent` and `:app-child` modules into one unified release-signed Android application module `:app` (`applicationId = "com.familyguard.app"`, `versionCode = 5`, `versionName = "3.0.0-p0"`).
+- **Decision:** Consolidate the legacy `:app-parent` and `:app-child` modules into one unified release-signed Android application module `:app` (`applicationId = "com.familyguard.app"`, `versionCode = 6`, `versionName = "3.0.0"`).
 - **Consequences:**
   - First launch presents a **Role Selection** screen (`Parent / Guardian Mode` vs `Child Device Mode`), persisted in `fg_v30_role_lock`.
   - **Strict Storage Isolation:** Parent Mode uses `fg_v30_parent_store` (AndroidKeyStore alias `fg_v30_parent_master_key`); Child Mode uses `fg_v30_child_store` (AndroidKeyStore alias `fg_v30_child_master_key`).

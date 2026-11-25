@@ -22,13 +22,17 @@ import {
 import { QRCodeSVG } from 'qrcode.react';
 import {
   AlertTriangle,
+  BarChart3,
   Battery,
+  Bell,
+  CalendarClock,
   Check,
   CheckCircle2,
   Clock,
   Cloud,
   Copy,
   Download,
+  FileUp,
   Gift,
   Globe,
   History,
@@ -51,6 +55,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  CanonicalScheduleWindow,
   FIREBASE_API_KEY,
   FIREBASE_DATABASE_ID,
   FIREBASE_PROJECT_ID,
@@ -73,7 +78,7 @@ import {
 } from '../firebase';
 
 type AgeBand = 'UNDER_9' | '9_TO_12' | '13_TO_15' | '16_PLUS';
-type ConsoleSection = 'overview' | 'rules' | 'history' | 'requests' | 'devices' | 'audit';
+type ConsoleSection = 'overview' | 'analytics' | 'rules' | 'history' | 'requests' | 'devices' | 'audit';
 
 interface CategoryLimits {
   GAMES: number;
@@ -97,6 +102,35 @@ interface InstalledAppItem {
   usedMinutesToday?: number;
 }
 
+interface GuardianNotificationPrefs {
+  tamperAlerts: boolean;
+  extraTimeRequests: boolean;
+  heartbeatAlerts: boolean;
+  quietHoursEnabled: boolean;
+  quietStart: string;
+  quietEnd: string;
+  criticalOverride: boolean;
+}
+
+interface TelemetryEventDoc {
+  id: string;
+  familyId: string;
+  ownerUid: string;
+  childId: string;
+  deviceId: string;
+  dateKey: string;
+  todayUsedMinutes: number;
+  dnsBlockedCount: number;
+  enforcedPolicyVersion: number;
+  topApps: Array<{
+    packageName?: string;
+    appName?: string;
+    usedMinutesToday?: number;
+    category?: string;
+  }>;
+  createdAt?: Timestamp;
+}
+
 interface FamilyDoc {
   id: string;
   ownerUid: string;
@@ -108,6 +142,8 @@ interface FamilyDoc {
   syncCode: string;
   hmacSecretHex?: string;
   policyPublicKeySpkiB64?: string;
+  planTier?: 'FREE_STARTER' | 'FAMILY_PLUS_PREVIEW';
+  notificationPrefs?: GuardianNotificationPrefs;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -129,6 +165,7 @@ interface ChildProfileDoc {
   bedtimeWeekendEnd: string;
   categoryLimits: CategoryLimits;
   appRules: AppRuleItem[];
+  scheduleWindows?: CanonicalScheduleWindow[];
   blockedDomains: string[];
   allowedDomains: string[];
   vpnFilterEnabled: boolean;
@@ -162,6 +199,7 @@ interface PolicyRevisionDoc {
   bedtimeWeekendEnd: string;
   categoryLimits: CategoryLimits;
   appRules: AppRuleItem[];
+  scheduleWindows?: CanonicalScheduleWindow[];
   blockedDomains: string[];
   allowedDomains: string[];
   vpnFilterEnabled: boolean;
@@ -257,6 +295,205 @@ interface AuditLogDoc {
 }
 
 const HEARTBEAT_MISSING_MS = 10 * 60_000;
+const REQUEST_TTL_MS = 15 * 60_000;
+
+const DEFAULT_NOTIFICATION_PREFS: GuardianNotificationPrefs = {
+  tamperAlerts: true,
+  extraTimeRequests: true,
+  heartbeatAlerts: true,
+  quietHoursEnabled: false,
+  quietStart: '22:00',
+  quietEnd: '07:00',
+  criticalOverride: true,
+};
+
+const DAY_LABELS: Array<{ num: number; short: string }> = [
+  { num: 1, short: 'Mon' },
+  { num: 2, short: 'Tue' },
+  { num: 3, short: 'Wed' },
+  { num: 4, short: 'Thu' },
+  { num: 5, short: 'Fri' },
+  { num: 6, short: 'Sat' },
+  { num: 7, short: 'Sun' },
+];
+
+const SCHEDULE_PRESETS: CanonicalScheduleWindow[] = [
+  {
+    id: 'sched-school-hours',
+    label: 'School Hours',
+    days: [1, 2, 3, 4, 5],
+    startTime: '08:00',
+    endTime: '15:00',
+    mode: 'ALLOW_EDUCATION_ONLY',
+    enabled: true,
+  },
+  {
+    id: 'sched-homework-focus',
+    label: 'Homework Focus',
+    days: [1, 2, 3, 4, 5],
+    startTime: '16:30',
+    endTime: '18:30',
+    mode: 'BLOCK_GAMES_SOCIAL',
+    enabled: true,
+  },
+  {
+    id: 'sched-family-dinner',
+    label: 'Family Dinner',
+    days: [1, 2, 3, 4, 5, 6, 7],
+    startTime: '19:30',
+    endTime: '20:30',
+    mode: 'BLOCK_ALL',
+    enabled: true,
+  },
+];
+
+function parseHhmmToMinutes(val: string): number | null {
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(val.trim());
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+function findScheduleOverlaps(windows: CanonicalScheduleWindow[]): string[] {
+  const enabled = windows.filter((w) => w.enabled);
+  const warnings: string[] = [];
+  const toSegments = (s: number, e: number): Array<[number, number]> =>
+    s === e ? [] : s < e ? [[s, e]] : [[s, 1440], [0, e]];
+
+  for (let i = 0; i < enabled.length; i += 1) {
+    for (let j = i + 1; j < enabled.length; j += 1) {
+      const a = enabled[i];
+      const b = enabled[j];
+      const shared = a.days.some((d) => b.days.includes(d));
+      if (!shared) continue;
+      const aS = parseHhmmToMinutes(a.startTime);
+      const aE = parseHhmmToMinutes(a.endTime);
+      const bS = parseHhmmToMinutes(b.startTime);
+      const bE = parseHhmmToMinutes(b.endTime);
+      if (aS === null || aE === null || bS === null || bE === null) continue;
+      const segA = toSegments(aS, aE);
+      const segB = toSegments(bS, bE);
+      const overlaps = segA.some(([as1, ae1]) =>
+        segB.some(([bs1, be1]) => as1 < be1 && bs1 < ae1)
+      );
+      if (overlaps) {
+        warnings.push(
+          `Overlap: "${a.label}" (${a.startTime}–${a.endTime}) overlaps "${b.label}" (${b.startTime}–${b.endTime}) — stricter mode wins.`
+        );
+      }
+    }
+  }
+  return warnings;
+}
+
+const DOMAIN_REGEX = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const MANDATORY_SAFETY_KEYWORDS = [
+  'porn',
+  'xxx',
+  'xvideos',
+  'pornhub',
+  'xnxx',
+  'redtube',
+  'onlyfans',
+  'bet365',
+  'draftkings',
+  'casino',
+  'pokerstars',
+  'gambling',
+  'phishing',
+  'malware',
+  'ransomware',
+  'darkweb',
+];
+
+function normalizeDomainHost(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .split(/[/?#:]/)[0]
+    .replace(/^\*\./, '')
+    .replace(/^www\./, '')
+    .replace(/\.+$/, '');
+}
+
+function parseBulkDomainRules(
+  rawText: string,
+  existingBlocked: string[],
+  existingAllowed: string[]
+): {
+  blockedDomains: string[];
+  allowedDomains: string[];
+  invalidEntries: string[];
+  safetyBlockedOverrides: string[];
+  duplicatesSkipped: number;
+} {
+  const blockedSet = new Set(existingBlocked.map(normalizeDomainHost).filter((d) => DOMAIN_REGEX.test(d)));
+  const allowedSet = new Set(existingAllowed.map(normalizeDomainHost).filter((d) => DOMAIN_REGEX.test(d)));
+  const invalidEntries: string[] = [];
+  const safetyBlockedOverrides: string[] = [];
+  let duplicatesSkipped = 0;
+
+  const addCandidate = (rawDomain: string, action: 'BLOCK' | 'ALLOW') => {
+    const clean = normalizeDomainHost(rawDomain);
+    if (!clean) return;
+    if (clean.length > 120 || !DOMAIN_REGEX.test(clean)) {
+      invalidEntries.push(rawDomain.trim());
+      return;
+    }
+    if (action === 'ALLOW') {
+      if (MANDATORY_SAFETY_KEYWORDS.some((kw) => clean.includes(kw))) {
+        safetyBlockedOverrides.push(clean);
+        return;
+      }
+      if (allowedSet.has(clean)) {
+        duplicatesSkipped += 1;
+        return;
+      }
+      blockedSet.delete(clean);
+      allowedSet.add(clean);
+    } else {
+      if (blockedSet.has(clean)) {
+        duplicatesSkipped += 1;
+        return;
+      }
+      allowedSet.delete(clean);
+      blockedSet.add(clean);
+    }
+  };
+
+  const trimmed = rawText.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const obj = JSON.parse(trimmed) as {
+        blockedDomains?: string[];
+        blocked?: string[];
+        allowedDomains?: string[];
+        allowed?: string[];
+      };
+      (obj.blockedDomains || obj.blocked || []).forEach((d) => addCandidate(String(d), 'BLOCK'));
+      (obj.allowedDomains || obj.allowed || []).forEach((d) => addCandidate(String(d), 'ALLOW'));
+    } catch {
+      invalidEntries.push('Malformed JSON payload');
+    }
+  } else {
+    trimmed.split(/\r?\n/).forEach((line) => {
+      const cleanLine = line.trim();
+      if (!cleanLine || cleanLine.startsWith('#')) return;
+      const cols = cleanLine.split(/[,;\t]/).map((c) => c.trim().replace(/^"|"$/g, ''));
+      if (!cols[0] || ['domain', 'hostname'].includes(cols[0].toLowerCase())) return;
+      const act = (cols[1] || 'BLOCK').toUpperCase();
+      addCandidate(cols[0], act === 'ALLOW' || act === 'ALLOWED' ? 'ALLOW' : 'BLOCK');
+    });
+  }
+
+  return {
+    blockedDomains: Array.from(blockedSet).sort().slice(0, 50),
+    allowedDomains: Array.from(allowedSet).sort().slice(0, 50),
+    invalidEntries: Array.from(new Set(invalidEntries)),
+    safetyBlockedOverrides: Array.from(new Set(safetyBlockedOverrides)),
+    duplicatesSkipped,
+  };
+}
 
 function formatProvisioningMode(mode?: ChildDeviceDoc['provisioningMode']): string {
   if (mode === 'MANAGED_DEVICE_OWNER') return 'Managed Device Owner';
@@ -408,6 +645,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   const [requests, setRequests] = useState<ExtraTimeRequestDoc[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogDoc[]>([]);
   const [syncCursors, setSyncCursors] = useState<SyncCursorDoc[]>([]);
+  const [telemetryEvents, setTelemetryEvents] = useState<TelemetryEventDoc[]>([]);
 
   // Email/Password Auth State (matches Parent Mode in-app sign-in)
   const [emailInput, setEmailInput] = useState('');
@@ -454,6 +692,23 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     useState<AppRuleItem['category']>('GAMES');
   const [newBlockedDomain, setNewBlockedDomain] = useState('');
 
+  // P1 FR-022 Focus Schedule editor state
+  const [newSchedLabel, setNewSchedLabel] = useState('');
+  const [newSchedStart, setNewSchedStart] = useState('16:00');
+  const [newSchedEnd, setNewSchedEnd] = useState('18:00');
+  const [newSchedMode, setNewSchedMode] =
+    useState<CanonicalScheduleWindow['mode']>('BLOCK_GAMES_SOCIAL');
+  const [newSchedDays, setNewSchedDays] = useState<number[]>([1, 2, 3, 4, 5]);
+
+  // P1 FR-033 Bulk Domain Import/Export state
+  const [bulkDomainText, setBulkDomainText] = useState('');
+  const [bulkDomainFeedback, setBulkDomainFeedback] = useState<string | null>(null);
+
+  // P1 FR-034 Guardian Notification Preferences state
+  const [notifPrefsDraft, setNotifPrefsDraft] = useState<GuardianNotificationPrefs>(
+    DEFAULT_NOTIFICATION_PREFS
+  );
+
   // Audit filter & PIN update
   const [auditSeverityFilter, setAuditSeverityFilter] = useState<
     'ALL' | 'INFO' | 'WARNING' | 'CRITICAL'
@@ -469,9 +724,23 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   };
 
   useEffect(() => {
-    const interval = setInterval(() => setNowMs(Date.now()), showChildPairModal ? 1000 : 30_000);
+    const interval = setInterval(
+      () => setNowMs(Date.now()),
+      showChildPairModal || activeSection === 'requests' ? 1000 : 30_000
+    );
     return () => clearInterval(interval);
-  }, [showChildPairModal]);
+  }, [showChildPairModal, activeSection]);
+
+  useEffect(() => {
+    if (family?.notificationPrefs) {
+      setNotifPrefsDraft({
+        ...DEFAULT_NOTIFICATION_PREFS,
+        ...family.notificationPrefs,
+      });
+    } else {
+      setNotifPrefsDraft(DEFAULT_NOTIFICATION_PREFS);
+    }
+  }, [family]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (nextUser) => {
@@ -668,6 +937,29 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       }
     );
 
+    const telemetryPath = `families/${fid}/telemetry`;
+    const unsubTelemetry = onSnapshot(
+      query(
+        collection(db, telemetryPath),
+        where('ownerUid', '==', user.uid),
+        where('familyId', '==', fid)
+      ),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<TelemetryEventDoc, 'id'>),
+          }))
+          .sort(
+            (a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0)
+          );
+        setTelemetryEvents(list);
+      },
+      () => {
+        // Non-fatal if telemetry collection is empty
+      }
+    );
+
     return () => {
       unsubChildren();
       unsubDevices();
@@ -676,6 +968,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       unsubRequests();
       unsubAudit();
       unsubCursors();
+      unsubTelemetry();
     };
   }, [authReady, user, family]);
 
@@ -1247,6 +1540,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         | 'bedtimeWeekendEnd'
         | 'categoryLimits'
         | 'appRules'
+        | 'scheduleWindows'
         | 'blockedDomains'
         | 'allowedDomains'
         | 'vpnFilterEnabled'
@@ -1268,6 +1562,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       bedtimeWeekendEnd: patch.bedtimeWeekendEnd ?? targetChild.bedtimeWeekendEnd,
       categoryLimits: patch.categoryLimits ?? targetChild.categoryLimits,
       appRules: patch.appRules ?? targetChild.appRules,
+      scheduleWindows: patch.scheduleWindows ?? targetChild.scheduleWindows ?? [],
       blockedDomains: patch.blockedDomains ?? targetChild.blockedDomains,
       allowedDomains: patch.allowedDomains ?? targetChild.allowedDomains,
       vpnFilterEnabled: patch.vpnFilterEnabled ?? targetChild.vpnFilterEnabled,
@@ -1313,6 +1608,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       bedtimeWeekendEnd: merged.bedtimeWeekendEnd,
       categoryLimits: merged.categoryLimits,
       appRules: merged.appRules,
+      scheduleWindows: merged.scheduleWindows,
       blockedDomains: merged.blockedDomains,
       allowedDomains: merged.allowedDomains,
       vpnFilterEnabled: merged.vpnFilterEnabled,
@@ -1379,6 +1675,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           bedtimeWeekendEnd: selectedChild.bedtimeWeekendEnd,
           categoryLimits: selectedChild.categoryLimits,
           appRules: selectedChild.appRules,
+          scheduleWindows: selectedChild.scheduleWindows || [],
           blockedDomains: selectedChild.blockedDomains,
           allowedDomains: selectedChild.allowedDomains,
           vpnFilterEnabled: selectedChild.vpnFilterEnabled,
@@ -1440,6 +1737,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         | 'bedtimeWeekendEnd'
         | 'categoryLimits'
         | 'appRules'
+        | 'scheduleWindows'
         | 'blockedDomains'
         | 'allowedDomains'
         | 'vpnFilterEnabled'
@@ -1466,6 +1764,133 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     }
   };
 
+  const handleUpsertScheduleWindow = async (win: CanonicalScheduleWindow) => {
+    if (!selectedChild) return;
+    const current = selectedChild.scheduleWindows || [];
+    const next = [...current.filter((w) => w.id !== win.id), win].slice(0, 12);
+    await updateChildPolicy(
+      { scheduleWindows: next },
+      'SCHEDULE_WINDOW_UPDATED',
+      `Saved focus schedule "${win.label}" (${win.startTime}–${win.endTime}, ${win.mode})`
+    );
+  };
+
+  const handleToggleScheduleWindow = async (windowId: string, enabled: boolean) => {
+    if (!selectedChild) return;
+    const current = selectedChild.scheduleWindows || [];
+    const target = current.find((w) => w.id === windowId);
+    const next = current.map((w) => (w.id === windowId ? { ...w, enabled } : w));
+    await updateChildPolicy(
+      { scheduleWindows: next },
+      'SCHEDULE_WINDOW_TOGGLED',
+      `${enabled ? 'Enabled' : 'Paused'} schedule "${target?.label || windowId}"`
+    );
+  };
+
+  const handleRemoveScheduleWindow = async (windowId: string) => {
+    if (!selectedChild) return;
+    const current = selectedChild.scheduleWindows || [];
+    const target = current.find((w) => w.id === windowId);
+    const next = current.filter((w) => w.id !== windowId);
+    await updateChildPolicy(
+      { scheduleWindows: next },
+      'SCHEDULE_WINDOW_REMOVED',
+      `Removed schedule "${target?.label || windowId}"`
+    );
+  };
+
+  const handleImportDomainRules = async () => {
+    if (!selectedChild || !bulkDomainText.trim()) return;
+    const res = parseBulkDomainRules(
+      bulkDomainText,
+      selectedChild.blockedDomains || [],
+      selectedChild.allowedDomains || []
+    );
+    await updateChildPolicy(
+      {
+        blockedDomains: res.blockedDomains,
+        allowedDomains: res.allowedDomains,
+      },
+      'DOMAIN_RULES_IMPORTED',
+      `Bulk imported domain rules (${res.blockedDomains.length} blocked, ${res.allowedDomains.length} allowed)`
+    );
+    const safetyPart =
+      res.safetyBlockedOverrides.length > 0
+        ? ` · ${res.safetyBlockedOverrides.length} mandatory safety override(s) blocked (${res.safetyBlockedOverrides.join(', ')})`
+        : '';
+    const invalidPart =
+      res.invalidEntries.length > 0
+        ? ` · ${res.invalidEntries.length} invalid skipped`
+        : '';
+    setBulkDomainFeedback(
+      `Imported ${res.blockedDomains.length} blocked & ${res.allowedDomains.length} allowed domains (${res.duplicatesSkipped} duplicates skipped)${safetyPart}${invalidPart}.`
+    );
+    setBulkDomainText('');
+  };
+
+  const handleDownloadDomainRules = (format: 'csv' | 'json') => {
+    if (!selectedChild) return;
+    const blocked = [...(selectedChild.blockedDomains || [])].sort();
+    const allowed = [...(selectedChild.allowedDomains || [])].sort();
+    const content =
+      format === 'csv'
+        ? [
+            'domain,action',
+            ...blocked.map((d) => `${d},BLOCK`),
+            ...allowed.map((d) => `${d},ALLOW`),
+          ].join('\n')
+        : JSON.stringify(
+            {
+              schema: 'familyguard-domain-rules-v3.0',
+              childName: selectedChild.displayName,
+              blockedDomains: blocked,
+              allowedDomains: allowed,
+            },
+            null,
+            2
+          );
+    const blob = new Blob([content], {
+      type: format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `familyguard-domains-${selectedChild.id}.${format}`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`Exported domain rules (${format.toUpperCase()}).`);
+  };
+
+  const handleSaveNotificationPrefs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !family) return;
+    const path = `families/${family.id}`;
+    setBusyAction('notif_prefs');
+    try {
+      await updateDoc(doc(db, 'families', family.id), {
+        notificationPrefs: notifPrefsDraft,
+        updatedAt: serverTimestamp(),
+      });
+      await appendAudit(
+        family.id,
+        user.uid,
+        'NOTIFICATION_PREFS_UPDATED',
+        'INFO',
+        family.familyName,
+        `Saved notification prefs (Quiet Hours: ${
+          notifPrefsDraft.quietHoursEnabled
+            ? `${notifPrefsDraft.quietStart}–${notifPrefsDraft.quietEnd}`
+            : 'Off'
+        }, Critical Override: ${notifPrefsDraft.criticalOverride ? 'ON' : 'OFF'}).`
+      );
+      showToast('Notification preferences saved to Cloud.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleRollbackPolicy = async (revision: PolicyRevisionDoc) => {
     if (!user || !family || !selectedChild) return;
     const path = `families/${family.id}/children/${selectedChild.id}`;
@@ -1484,6 +1909,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           bedtimeWeekendEnd: revision.bedtimeWeekendEnd,
           categoryLimits: revision.categoryLimits,
           appRules: revision.appRules,
+          scheduleWindows: revision.scheduleWindows || [],
           blockedDomains: revision.blockedDomains,
           allowedDomains: revision.allowedDomains,
           vpnFilterEnabled: revision.vpnFilterEnabled,
@@ -1538,6 +1964,11 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     decision: 'APPROVED' | 'DENIED'
   ) => {
     if (!user || !family) return;
+    const createdMs = req.createdAt?.toMillis() || 0;
+    if (decision === 'APPROVED' && createdMs > 0 && Date.now() - createdMs > REQUEST_TTL_MS) {
+      showToast('Approval blocked: 15-minute request TTL expired (FR-025).');
+      return;
+    }
     const reqPath = `families/${family.id}/requests/${req.id}`;
     setBusyAction(`req_${req.id}`);
     try {
@@ -1565,6 +1996,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
               bedtimeWeekendEnd: targetChild.bedtimeWeekendEnd,
               categoryLimits: targetChild.categoryLimits,
               appRules: targetChild.appRules,
+              scheduleWindows: targetChild.scheduleWindows || [],
               blockedDomains: targetChild.blockedDomains,
               allowedDomains: targetChild.allowedDomains,
               vpnFilterEnabled: targetChild.vpnFilterEnabled,
@@ -2291,7 +2723,8 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       <div className="flex items-center gap-2 overflow-x-auto pb-1">
         {[
           { id: 'overview', label: 'Overview & Health', icon: Shield },
-          { id: 'rules', label: 'Rules, Bedtime & Apps', icon: Sliders },
+          { id: 'analytics', label: 'Analytics & 7d Usage', icon: BarChart3 },
+          { id: 'rules', label: 'Rules, Schedules & Domains', icon: Sliders },
           {
             id: 'history',
             label: `Policy History (${selectedChildPolicyHistory.length})`,
@@ -2303,7 +2736,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             icon: Clock,
           },
           { id: 'devices', label: `Devices (${devices.length})`, icon: Smartphone },
-          { id: 'audit', label: `Audit & PIN (${auditLogs.length})`, icon: ShieldAlert },
+          { id: 'audit', label: `Governance, Alerts & PIN (${auditLogs.length})`, icon: ShieldAlert },
         ].map((item) => {
           const Icon = item.icon;
           const active = activeSection === item.id;
@@ -2557,6 +2990,263 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           </section>
         </div>
       )}
+
+      {/* SECTION: ANALYTICS & 7-DAY USAGE SUMMARY (FR-036) */}
+      {activeSection === 'analytics' && selectedChild && (() => {
+        const childTelemetry = telemetryEvents.filter((t) => t.childId === selectedChild.id);
+        const dayMap = new Map<string, { minutes: number; dnsBlocked: number }>();
+        const today = new Date();
+        const orderedDates: string[] = [];
+        for (let i = 6; i >= 0; i -= 1) {
+          const d = new Date(today);
+          d.setDate(today.getDate() - i);
+          const key = d.toISOString().slice(0, 10);
+          orderedDates.push(key);
+          dayMap.set(key, { minutes: 0, dnsBlocked: 0 });
+        }
+        childTelemetry.forEach((ev) => {
+          const key = (ev.dateKey || '').slice(0, 10);
+          if (!dayMap.has(key)) return;
+          const prev = dayMap.get(key)!;
+          dayMap.set(key, {
+            minutes: Math.max(prev.minutes, ev.todayUsedMinutes || 0),
+            dnsBlocked: Math.max(prev.dnsBlocked, ev.dnsBlockedCount || 0),
+          });
+        });
+        const todayKey = orderedDates[orderedDates.length - 1];
+        const liveTodayMinutes = selectedChildDevices.reduce(
+          (acc, d) => acc + (d.todayUsedMinutes || 0),
+          0
+        );
+        if (todayKey && liveTodayMinutes > (dayMap.get(todayKey)?.minutes || 0)) {
+          dayMap.set(todayKey, {
+            minutes: liveTodayMinutes,
+            dnsBlocked: dayMap.get(todayKey)?.dnsBlocked || 0,
+          });
+        }
+        const dailySeries = orderedDates.map((dateKey) => ({
+          dateKey,
+          label: dateKey.slice(5),
+          minutes: dayMap.get(dateKey)?.minutes || 0,
+          dnsBlocked: dayMap.get(dateKey)?.dnsBlocked || 0,
+        }));
+        const total7dMinutes = dailySeries.reduce((s, d) => s + d.minutes, 0);
+        const total7dDnsBlocked = dailySeries.reduce((s, d) => s + d.dnsBlocked, 0);
+        const maxBarMinutes = Math.max(
+          selectedChild.dailyTotalLimitMinutes || 60,
+          ...dailySeries.map((d) => d.minutes),
+          1
+        );
+
+        const appTotals = new Map<
+          string,
+          { appName: string; packageName: string; category: string; minutes: number }
+        >();
+        childTelemetry.forEach((ev) => {
+          (ev.topApps || []).forEach((app) => {
+            const pkg = app.packageName || app.appName || 'unknown';
+            const existing = appTotals.get(pkg);
+            const mins = app.usedMinutesToday || 0;
+            if (!existing || mins > existing.minutes) {
+              appTotals.set(pkg, {
+                appName: app.appName || pkg,
+                packageName: pkg,
+                category: app.category || 'OTHER',
+                minutes: mins,
+              });
+            }
+          });
+        });
+        const topAppsList = Array.from(appTotals.values())
+          .sort((a, b) => b.minutes - a.minutes)
+          .slice(0, 8);
+
+        const categoryUsage: Record<string, number> = {
+          SOCIAL: 0,
+          GAMES: 0,
+          ENTERTAINMENT: 0,
+          EDUCATION: 0,
+          GENERAL: 0,
+        };
+        topAppsList.forEach((a) => {
+          const cat = categoryUsage[a.category] !== undefined ? a.category : 'GENERAL';
+          categoryUsage[cat] += a.minutes;
+        });
+
+        const handleExport7dCsv = () => {
+          const header = 'date,child_name,used_minutes,daily_limit_minutes,dns_blocked_count\n';
+          const rows = dailySeries
+            .map(
+              (d) =>
+                `${d.dateKey},"${selectedChild.displayName.replace(/"/g, '""')}",${d.minutes},${selectedChild.dailyTotalLimitMinutes},${d.dnsBlocked}`
+            )
+            .join('\n');
+          const blob = new Blob([header + rows], { type: 'text/csv;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `familyguard-7d-usage-${selectedChild.id}.csv`;
+          a.click();
+          URL.revokeObjectURL(url);
+        };
+
+        return (
+          <div className="space-y-6">
+            <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <BarChart3 className="w-4 h-4 text-indigo-400" />
+                    <span>Daily &amp; 7-Day Usage Summary — {selectedChild.displayName}</span>
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Aggregated directly from real Child Android telemetry snapshots and live heartbeats (FR-036). Zero synthetic estimates.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExport7dCsv}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white text-xs font-semibold cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export 7d CSV</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="rounded-lg bg-slate-950 border border-slate-800 p-4">
+                  <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                    7-Day Total Screen Time
+                  </div>
+                  <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-white">
+                    {Math.floor(total7dMinutes / 60)}h {total7dMinutes % 60}m
+                  </div>
+                  <div className="mt-1 text-[11px] text-slate-500">
+                    Avg {Math.round(total7dMinutes / 7)}m / day
+                  </div>
+                </div>
+                <div className="rounded-lg bg-slate-950 border border-slate-800 p-4">
+                  <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                    Active Daily Cap
+                  </div>
+                  <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-indigo-300">
+                    {selectedChild.dailyTotalLimitMinutes}m
+                  </div>
+                  <div className="mt-1 text-[11px] text-slate-500">
+                    Today: {dayMap.get(todayKey)?.minutes || 0}m used
+                  </div>
+                </div>
+                <div className="rounded-lg bg-slate-950 border border-slate-800 p-4">
+                  <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                    7-Day DNS Blocks
+                  </div>
+                  <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-400">
+                    {total7dDnsBlocked}
+                  </div>
+                  <div className="mt-1 text-[11px] text-slate-500">
+                    {childTelemetry.length} telemetry reports ingested
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-2">
+                <div className="flex items-center justify-between text-xs text-slate-400">
+                  <span>Daily Screen Time (Last 7 Days)</span>
+                  <span className="font-mono text-[11px]">
+                    Cap reference: {selectedChild.dailyTotalLimitMinutes}m
+                  </span>
+                </div>
+                <div className="grid grid-cols-7 gap-2 items-end h-36 pt-4 px-2 rounded-lg bg-slate-950 border border-slate-800">
+                  {dailySeries.map((day) => {
+                    const pct = Math.min(100, Math.round((day.minutes / maxBarMinutes) * 100));
+                    const overCap = day.minutes > selectedChild.dailyTotalLimitMinutes;
+                    return (
+                      <div key={day.dateKey} className="flex flex-col items-center gap-1.5 h-full justify-end">
+                        <span className="font-mono text-[10px] tabular-nums text-slate-400">
+                          {day.minutes}m
+                        </span>
+                        <div className="w-full max-w-[36px] bg-slate-800 rounded-t h-20 flex items-end overflow-hidden">
+                          <div
+                            className={`w-full rounded-t transition-all ${
+                              overCap ? 'bg-amber-500' : 'bg-indigo-500'
+                            }`}
+                            style={{ height: `${Math.max(day.minutes > 0 ? 8 : 0, pct)}%` }}
+                          />
+                        </div>
+                        <span className="font-mono text-[10px] text-slate-500">{day.label}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </section>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
+                <h4 className="text-sm font-bold text-white">Category Breakdown vs Limits</h4>
+                <div className="space-y-3 text-xs">
+                  {(
+                    [
+                      ['SOCIAL', 'Social Media', selectedChild.categoryLimits.SOCIAL],
+                      ['GAMES', 'Games', selectedChild.categoryLimits.GAMES],
+                      ['ENTERTAINMENT', 'Entertainment & Video', selectedChild.categoryLimits.ENTERTAINMENT],
+                      ['EDUCATION', 'Education', selectedChild.categoryLimits.EDUCATION],
+                      ['GENERAL', 'General & Browsers', 0],
+                    ] as Array<[string, string, number]>
+                  ).map(([catKey, label, limit]) => {
+                    const used = categoryUsage[catKey] || 0;
+                    const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+                    return (
+                      <div key={catKey} className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-200 font-medium">{label}</span>
+                          <span className="font-mono tabular-nums text-slate-400">
+                            {used}m / {limit > 0 ? `${limit}m` : 'Unlimited'}
+                          </span>
+                        </div>
+                        <div className="h-2 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
+                          <div
+                            className={`h-full ${pct >= 90 ? 'bg-amber-500' : 'bg-indigo-500'}`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
+                <h4 className="text-sm font-bold text-white">Top Reported Apps</h4>
+                {topAppsList.length === 0 ? (
+                  <p className="text-xs text-slate-400">
+                    No app usage telemetry uploaded yet for {selectedChild.displayName}. Once the paired Child Android phone syncs UsageStats telemetry, top active apps appear here automatically.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-800">
+                    {topAppsList.map((app) => (
+                      <div
+                        key={app.packageName}
+                        className="py-2.5 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold text-white truncate">{app.appName}</div>
+                          <div className="font-mono text-[11px] text-slate-500 truncate">
+                            {app.packageName} · {app.category}
+                          </div>
+                        </div>
+                        <span className="font-mono tabular-nums text-indigo-300 shrink-0">
+                          {app.minutes}m
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* SECTION: RULES, BEDTIME, CATEGORY LIMITS & REAL INSTALLED APP PICKER */}
       {activeSection === 'rules' && selectedChild && (
@@ -2989,6 +3679,253 @@ export const LiveCloudFamilyConsole: React.FC = () => {
               </button>
             </div>
           </section>
+
+          {/* App & Focus Schedules (FR-022) */}
+          <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                  <CalendarClock className="w-4 h-4 text-indigo-400" />
+                  <span>App &amp; Focus Schedules (FR-022)</span>
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Signed time windows enforced on the Child device. Overlapping windows automatically resolve to the strictest rule (Block All &gt; Education Only &gt; Block Games &amp; Social).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {SCHEDULE_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    disabled={busyAction === 'policy_update'}
+                    onClick={() => void handleUpsertScheduleWindow(preset)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white text-[11px] font-semibold cursor-pointer"
+                  >
+                    + {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {(() => {
+              const activeWindows = selectedChild.scheduleWindows || [];
+              const overlaps = findScheduleOverlaps(activeWindows);
+              return (
+                <>
+                  {overlaps.length > 0 && (
+                    <div className="rounded-lg bg-amber-950/40 border border-amber-500/40 px-4 py-2.5 text-xs text-amber-200 space-y-1">
+                      <div className="font-semibold flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Schedule Overlap Detected — Strictest Window Precedence Active</span>
+                      </div>
+                      {overlaps.map((msg) => (
+                        <div key={msg} className="text-[11px] text-amber-300/90">
+                          {msg}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {activeWindows.length === 0 ? (
+                    <p className="text-xs text-slate-400">
+                      No focus schedules configured yet. Add a preset above or create a custom time window below.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-800 border-t border-slate-800">
+                      {activeWindows.map((win) => (
+                        <div
+                          key={win.id}
+                          className="py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                        >
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-2 font-semibold text-white">
+                              <span>{win.label}</span>
+                              <span className="font-mono text-[11px] text-indigo-300">
+                                {win.startTime}–{win.endTime}
+                              </span>
+                              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                                {win.mode === 'BLOCK_ALL'
+                                  ? 'Block All'
+                                  : win.mode === 'ALLOW_EDUCATION_ONLY'
+                                  ? 'Education Only'
+                                  : 'Block Games & Social'}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              Days:{' '}
+                              {win.days
+                                .map((d) => DAY_LABELS.find((x) => x.num === d)?.short || d)
+                                .join(', ')}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleScheduleWindow(win.id, !win.enabled)}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                                win.enabled
+                                  ? 'bg-emerald-600/20 text-emerald-300 border border-emerald-500/30'
+                                  : 'bg-slate-800 text-slate-400 border border-slate-700'
+                              }`}
+                            >
+                              {win.enabled ? 'Enabled' : 'Paused'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleRemoveScheduleWindow(win.id)}
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-red-600/80 text-slate-300 hover:text-white cursor-pointer"
+                              aria-label={`Remove ${win.label}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+
+            <div className="pt-3 border-t border-slate-800 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs">
+                <input
+                  type="text"
+                  placeholder="Window name (e.g., Piano Practice)"
+                  value={newSchedLabel}
+                  onChange={(e) => setNewSchedLabel(e.target.value)}
+                  className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-white"
+                />
+                <input
+                  type="time"
+                  value={newSchedStart}
+                  onChange={(e) => setNewSchedStart(e.target.value)}
+                  className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 font-mono text-white"
+                />
+                <input
+                  type="time"
+                  value={newSchedEnd}
+                  onChange={(e) => setNewSchedEnd(e.target.value)}
+                  className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 font-mono text-white"
+                />
+                <select
+                  value={newSchedMode}
+                  onChange={(e) =>
+                    setNewSchedMode(
+                      e.target.value as 'BLOCK_ALL' | 'ALLOW_EDUCATION_ONLY' | 'BLOCK_GAMES_SOCIAL'
+                    )
+                  }
+                  className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-white"
+                >
+                  <option value="BLOCK_GAMES_SOCIAL">Block Games &amp; Social</option>
+                  <option value="ALLOW_EDUCATION_ONLY">Allow Education Only</option>
+                  <option value="BLOCK_ALL">Block All Non-Essential</option>
+                </select>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {DAY_LABELS.map((d) => {
+                    const selected = newSchedDays.includes(d.num);
+                    return (
+                      <button
+                        key={d.num}
+                        type="button"
+                        onClick={() =>
+                          setNewSchedDays((prev) =>
+                            prev.includes(d.num)
+                              ? prev.filter((x) => x !== d.num)
+                              : [...prev, d.num].sort((a, b) => a - b)
+                          )
+                        }
+                        className={`px-2 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                          selected
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-slate-800 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {d.short}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  disabled={busyAction === 'policy_update' || !newSchedLabel.trim() || newSchedDays.length === 0}
+                  onClick={() => {
+                    const label = newSchedLabel.trim();
+                    if (!label || newSchedDays.length === 0) return;
+                    void handleUpsertScheduleWindow({
+                      id: `sched-${Date.now()}`,
+                      label,
+                      days: newSchedDays,
+                      startTime: newSchedStart,
+                      endTime: newSchedEnd,
+                      mode: newSchedMode,
+                      enabled: true,
+                    });
+                    setNewSchedLabel('');
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Save Schedule Window
+                </button>
+              </div>
+            </div>
+          </section>
+
+          {/* Domain Rules Bulk Import / Export (FR-033) */}
+          <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                  <FileUp className="w-4 h-4 text-indigo-400" />
+                  <span>Domain Rules Bulk Import &amp; Export (FR-033)</span>
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Import or export CSV (<span className="font-mono">domain,BLOCK|ALLOW</span>) or JSON domain lists. Mandatory safety domains remain blocked even if listed as ALLOW.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleDownloadDomainRules('csv')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadDomainRules('json')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export JSON</span>
+                </button>
+              </div>
+            </div>
+
+            <textarea
+              rows={3}
+              value={bulkDomainText}
+              onChange={(e) => setBulkDomainText(e.target.value)}
+              placeholder={'example-games.com,BLOCK\nkhanacademy.org,ALLOW\n# Or paste JSON: {"blockedDomains":[...],"allowedDomains":[...]}'}
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-white"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs text-slate-400">
+                {bulkDomainFeedback || 'Invalid hostnames and duplicate entries are automatically sanitized before publishing.'}
+              </div>
+              <button
+                type="button"
+                disabled={busyAction === 'policy_update' || !bulkDomainText.trim()}
+                onClick={() => void handleImportDomainRules()}
+                className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+              >
+                Import &amp; Publish Rules
+              </button>
+            </div>
+          </section>
         </div>
       )}
 
@@ -3096,57 +4033,77 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             </div>
           ) : (
             <div className="divide-y divide-slate-800 border-t border-slate-800">
-              {requests.map((req) => (
-                <div
-                  key={req.id}
-                  className="py-3.5 flex flex-wrap items-center justify-between gap-4 text-xs"
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold text-white">{req.childName}</span>
-                      <span className="font-mono tabular-nums text-indigo-300">
-                        +{req.requestedMinutes}m
-                      </span>
-                      <span className="text-slate-300">for {req.appName}</span>
-                      <span
-                        className={`font-mono text-[10px] font-bold ${
-                          req.status === 'PENDING'
-                            ? 'text-amber-400'
-                            : req.status === 'DENIED'
-                            ? 'text-red-400'
-                            : 'text-emerald-400'
-                        }`}
-                      >
-                        {req.status}
-                      </span>
-                    </div>
-                    <div className="text-slate-400">
-                      {req.reason || 'No reason provided'} · {formatTimestamp(req.createdAt)}
-                    </div>
-                  </div>
+              {requests.map((req) => {
+                const createdMs = req.createdAt?.toMillis?.() ?? 0;
+                const remainingMs =
+                  req.status === 'PENDING' && createdMs > 0
+                    ? createdMs + REQUEST_TTL_MS - nowMs
+                    : null;
+                const isExpired = remainingMs !== null && remainingMs <= 0;
+                const remSec = remainingMs !== null && remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0;
+                const remMm = String(Math.floor(remSec / 60)).padStart(2, '0');
+                const remSs = String(remSec % 60).padStart(2, '0');
 
-                  {req.status === 'PENDING' && (
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={busyAction === `req_${req.id}`}
-                        onClick={() => handleResolveRequest(req, 'APPROVED')}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
-                      >
-                        Approve
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyAction === `req_${req.id}`}
-                        onClick={() => handleResolveRequest(req, 'DENIED')}
-                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-red-600 text-slate-200 hover:text-white font-semibold cursor-pointer"
-                      >
-                        Deny
-                      </button>
+                return (
+                  <div
+                    key={req.id}
+                    className="py-3.5 flex flex-wrap items-center justify-between gap-4 text-xs"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-white">{req.childName}</span>
+                        <span className="font-mono tabular-nums text-indigo-300">
+                          +{req.requestedMinutes}m
+                        </span>
+                        <span className="text-slate-300">for {req.appName}</span>
+                        <span
+                          className={`font-mono text-[10px] font-bold ${
+                            req.status === 'PENDING'
+                              ? isExpired
+                                ? 'text-red-400'
+                                : 'text-amber-400'
+                              : req.status === 'DENIED'
+                              ? 'text-red-400'
+                              : 'text-emerald-400'
+                          }`}
+                        >
+                          {req.status === 'PENDING' && isExpired ? 'EXPIRED (>15m TTL)' : req.status}
+                        </span>
+                        {req.status === 'PENDING' && !isExpired && remainingMs !== null && (
+                          <span className="font-mono text-[10px] tabular-nums text-amber-300 bg-amber-950/50 border border-amber-500/30 px-1.5 py-0.5 rounded">
+                            TTL {remMm}:{remSs}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-slate-400">
+                        {req.reason || 'No reason provided'} · {formatTimestamp(req.createdAt)}
+                      </div>
                     </div>
-                  )}
-                </div>
-              ))}
+
+                    {req.status === 'PENDING' && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busyAction === `req_${req.id}` || isExpired}
+                          onClick={() => handleResolveRequest(req, 'APPROVED')}
+                          title={isExpired ? 'Approval locked after 15-minute TTL (FR-025)' : 'Approve extra time'}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed text-white font-semibold cursor-pointer"
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction === `req_${req.id}`}
+                          onClick={() => handleResolveRequest(req, 'DENIED')}
+                          className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-red-600 text-slate-200 hover:text-white font-semibold cursor-pointer"
+                        >
+                          {isExpired ? 'Dismiss' : 'Deny'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>
@@ -3252,6 +4209,38 @@ export const LiveCloudFamilyConsole: React.FC = () => {
               })}
             </div>
           )}
+
+          {/* Hardware Capability & Removal Disclosure Matrix (FR-023 / FR-027 / FR-028) */}
+          <div className="pt-4 border-t border-slate-800 space-y-3">
+            <div>
+              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                Truthful Hardware Capability &amp; Removal Disclosure (FR-023 / FR-027 / FR-028)
+              </h4>
+              <p className="text-xs text-slate-400 mt-0.5">
+                FamilyGuard™ discloses exact Android OS enforcement boundaries based on each device&apos;s verified provisioning mode.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div className="rounded-lg bg-slate-950 border border-slate-800 p-4 space-y-1.5">
+                <div className="font-semibold text-white">Standard Companion Mode</div>
+                <p className="text-slate-400">
+                  Enforces UsageStats limits, Focus Schedules, full-screen Lock Overlay, Local VPN DNS filtering, and Guardian PIN lock inside the app.
+                </p>
+                <p className="text-amber-300/90 text-[11px]">
+                  OS Limit: Android Settings still permits Force Stop, Uninstall, or Private DNS override; FamilyGuard™ detects these events and raises Guardian tamper alerts.
+                </p>
+              </div>
+              <div className="rounded-lg bg-slate-950 border border-emerald-500/30 p-4 space-y-1.5">
+                <div className="font-semibold text-emerald-300">Managed Device Owner Mode (Optional)</div>
+                <p className="text-slate-400">
+                  Verified via <span className="font-mono">DevicePolicyManager.isDeviceOwnerApp()</span>. Enables OS-level uninstall blocking, always-on VPN lockdown, and Safe Mode restrictions.
+                </p>
+                <p className="text-slate-400 text-[11px]">
+                  Removal requires verified Guardian PIN inside Child Mode or a full device factory reset.
+                </p>
+              </div>
+            </div>
+          </div>
         </section>
       )}
 
@@ -3292,6 +4281,125 @@ export const LiveCloudFamilyConsole: React.FC = () => {
               </button>
             </div>
           </form>
+
+          {/* Guardian Notification Preferences (FR-034) & Starter Tier Governance (FR-035) */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <form
+              onSubmit={handleSaveNotificationPrefs}
+              className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4"
+            >
+              <div>
+                <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                  <Bell className="w-4 h-4 text-indigo-400" />
+                  <span>Guardian Notification Preferences &amp; Quiet Hours (FR-034)</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Synced to your family document and honored by Parent Mode on Android without paid push servers.
+                </p>
+              </div>
+
+              <div className="space-y-2.5 text-xs">
+                {(
+                  [
+                    ['tamperAlerts', 'Tamper & Private DNS Bypass Alerts'],
+                    ['extraTimeRequests', 'Child Extra-Time Request Notifications'],
+                    ['heartbeatAlerts', 'Missing Heartbeat / Offline Alerts'],
+                    ['quietHoursEnabled', 'Enable Guardian Quiet Hours'],
+                    ['criticalOverride', 'Allow Critical Tamper Override During Quiet Hours'],
+                  ] as Array<[keyof GuardianNotificationPrefs, string]>
+                ).map(([key, label]) => (
+                  <label key={key} className="flex items-center justify-between gap-3 cursor-pointer">
+                    <span className="text-slate-200">{label}</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(notifPrefsDraft[key])}
+                      onChange={(e) =>
+                        setNotifPrefsDraft((prev) => ({ ...prev, [key]: e.target.checked }))
+                      }
+                      className="rounded border-slate-700 bg-slate-950 text-indigo-600 focus:ring-indigo-500"
+                    />
+                  </label>
+                ))}
+              </div>
+
+              {notifPrefsDraft.quietHoursEnabled && (
+                <div className="grid grid-cols-2 gap-3 text-xs pt-1">
+                  <label className="space-y-1">
+                    <span className="text-slate-400 block">Quiet Start</span>
+                    <input
+                      type="time"
+                      value={notifPrefsDraft.quietStart}
+                      onChange={(e) =>
+                        setNotifPrefsDraft((prev) => ({ ...prev, quietStart: e.target.value }))
+                      }
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 font-mono text-white"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-400 block">Quiet End</span>
+                    <input
+                      type="time"
+                      value={notifPrefsDraft.quietEnd}
+                      onChange={(e) =>
+                        setNotifPrefsDraft((prev) => ({ ...prev, quietEnd: e.target.value }))
+                      }
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 font-mono text-white"
+                    />
+                  </label>
+                </div>
+              )}
+
+              <div className="flex justify-end pt-1">
+                <button
+                  type="submit"
+                  disabled={busyAction === 'notif_prefs'}
+                  className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                >
+                  {busyAction === 'notif_prefs' ? 'Saving...' : 'Save Preferences'}
+                </button>
+              </div>
+            </form>
+
+            <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <Shield className="w-4 h-4 text-emerald-400" />
+                    <span>Plan &amp; Entitlement Governance (FR-035)</span>
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Server-enforced immutable entitlement under ADR-001 Zero-Cost Firebase Starter Tier.
+                  </p>
+                </div>
+                <span className="font-mono text-[11px] font-bold px-2.5 py-1 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                  {family?.planTier || 'FREE_STARTER'}
+                </span>
+              </div>
+
+              <div className="rounded-lg bg-slate-950 border border-slate-800 p-4 space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Active Tier</span>
+                  <span className="font-semibold text-white">Zero-Cost Firebase Starter Tier</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Cloud Functions / Blaze Triggers</span>
+                  <span className="font-mono text-emerald-400">0 (Strictly Disabled)</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Client Tier Escalation Guard</span>
+                  <span className="font-mono text-emerald-400">Immutable in firestore.rules</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">All P0 + P1 + P2 Features</span>
+                  <span className="font-semibold text-emerald-300">Included at $0/mo</span>
+                </div>
+              </div>
+
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Copyright © 2026 Gunjan Bhatjiwale. All rights reserved. FamilyGuard™ operates strictly on zero-cost Firebase Starter Tier quotas and local encrypted LAN peer sync with zero external billing gateways.
+              </p>
+            </section>
+          </div>
 
           {/* P0-2 Live Sync Cursors & FG30-FR-030 Privacy Export / Verifiable Family Deletion */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

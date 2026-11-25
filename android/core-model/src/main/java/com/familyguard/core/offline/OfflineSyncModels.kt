@@ -416,6 +416,7 @@ data class PolicyHistoryEntry(
     val bedtimeWeekendEnd: String,
     val categoryLimits: Map<String, Int>,
     val appRules: List<OfflineAppRule>,
+    val scheduleWindows: List<OfflineScheduleWindow> = emptyList(),
     val blockedDomains: List<String>,
     val allowedDomains: List<String>,
     val vpnFilterEnabled: Boolean,
@@ -439,6 +440,7 @@ data class PolicyHistoryEntry(
         put("bedtimeWeekendEnd", bedtimeWeekendEnd)
         put("categoryLimits", JSONObject().apply { categoryLimits.forEach { (k, v) -> put(k, v) } })
         put("appRules", JSONArray().apply { appRules.forEach { put(it.toJson()) } })
+        put("scheduleWindows", JSONArray().apply { scheduleWindows.forEach { put(it.toJson()) } })
         put("blockedDomains", JSONArray(blockedDomains))
         put("allowedDomains", JSONArray(allowedDomains))
         put("vpnFilterEnabled", vpnFilterEnabled)
@@ -464,6 +466,12 @@ data class PolicyHistoryEntry(
                     if (catObj.has(k)) cats[k] = catObj.optInt(k, cats[k] ?: 60)
                 }
             }
+            val schedArr = obj.optJSONArray("scheduleWindows") ?: JSONArray()
+            val schedWindows = buildList {
+                for (i in 0 until schedArr.length()) {
+                    schedArr.optJSONObject(i)?.let { add(OfflineScheduleWindow.fromJson(it)) }
+                }
+            }
             return PolicyHistoryEntry(
                 policyId = obj.optString("policyId", "v1"),
                 childId = obj.optString("childId", ""),
@@ -480,6 +488,7 @@ data class PolicyHistoryEntry(
                 bedtimeWeekendEnd = obj.optString("bedtimeWeekendEnd", "08:00"),
                 categoryLimits = cats,
                 appRules = rules,
+                scheduleWindows = schedWindows,
                 blockedDomains = blk,
                 allowedDomains = allow,
                 vpnFilterEnabled = obj.optBoolean("vpnFilterEnabled", true),
@@ -704,6 +713,7 @@ data class OfflinePolicySnapshot(
     val bedtimeWeekendEnd: String = "08:00",
     val categoryLimits: Map<String, Int> = defaultCategoryLimits(),
     val appRules: List<OfflineAppRule> = defaultAppRules(),
+    val scheduleWindows: List<OfflineScheduleWindow> = emptyList(),
     val blockedCategories: List<String> = listOf("ADULT", "GAMBLING", "MALWARE_PHISHING", "WEAPONS"),
     val customBlockedDomains: List<String> = listOf("tiktok.com", "omegle.com"),
     val customAllowedDomains: List<String> = listOf("wikipedia.org", "khanacademy.org", "duolingo.com"),
@@ -730,7 +740,7 @@ data class OfflinePolicySnapshot(
         }
         val sortedBlocked = customBlockedDomains.map { it.lowercase().trim() }.sorted().joinToString(",")
         val sortedAllowed = customAllowedDomains.map { it.lowercase().trim() }.sorted().joinToString(",")
-        return listOf(
+        val parts = mutableListOf(
             "v=$version",
             "fid=$familyId",
             "cid=$childId",
@@ -742,7 +752,14 @@ data class OfflinePolicySnapshot(
             "blk=$sortedBlocked",
             "allow=$sortedAllowed",
             "vpn=$vpnFilterEnabled"
-        ).joinToString("|")
+        )
+        if (scheduleWindows.isNotEmpty()) {
+            val sortedWindows = scheduleWindows.sortedBy { it.id }.joinToString(";") { w ->
+                "${w.id}:${w.enabled}:${w.days.sorted().joinToString(",")}:${w.startTime}-${w.endTime}:${w.mode}"
+            }
+            parts.add("sched=$sortedWindows")
+        }
+        return parts.joinToString("|")
     }
 
     fun checksumSha256(): String = OfflineCryptoHelper.sha256Hex(canonicalPayloadForSigning())
@@ -837,6 +854,7 @@ data class OfflinePolicySnapshot(
             categoryLimits.forEach { (k, v) -> put(k, v) }
         })
         put("appRules", JSONArray().apply { appRules.forEach { put(it.toJson()) } })
+        put("scheduleWindows", JSONArray().apply { scheduleWindows.forEach { put(it.toJson()) } })
         put("blockedCategories", JSONArray(blockedCategories))
         put("customBlockedDomains", JSONArray(customBlockedDomains))
         put("customAllowedDomains", JSONArray(customAllowedDomains))
@@ -916,6 +934,12 @@ data class OfflinePolicySnapshot(
             } else {
                 defaultCategoryLimits()
             }
+            val schedArr = obj.optJSONArray("scheduleWindows") ?: JSONArray()
+            val schedWindows = buildList {
+                for (i in 0 until schedArr.length()) {
+                    schedArr.optJSONObject(i)?.let { add(OfflineScheduleWindow.fromJson(it)) }
+                }
+            }
             return OfflinePolicySnapshot(
                 version = obj.optInt("version", 1),
                 familyId = obj.optString("familyId", "offline-family"),
@@ -930,6 +954,7 @@ data class OfflinePolicySnapshot(
                 bedtimeWeekendEnd = obj.optString("bedtimeWeekendEnd", "08:00"),
                 categoryLimits = parsedCatLimits,
                 appRules = rules.ifEmpty { defaultAppRules() },
+                scheduleWindows = schedWindows,
                 blockedCategories = cats,
                 customBlockedDomains = blk,
                 customAllowedDomains = allow,

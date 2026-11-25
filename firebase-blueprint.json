@@ -58,6 +58,15 @@
         "schemaVersion": {
           "type": "integer"
         },
+        "planTier": {
+          "type": "string",
+          "enum": ["FREE_STARTER", "FAMILY_PLUS_PREVIEW"],
+          "description": "Zero-Cost Starter Tier entitlement label (default FREE_STARTER, read-only after creation)."
+        },
+        "notificationPrefs": {
+          "type": "object",
+          "description": "Guardian notification preferences and quiet hours configuration (FR-034)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -251,6 +260,7 @@
         "bedtimeWeekendEnd": { "type": "string", "minLength": 5, "maxLength": 5, "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
         "categoryLimits": { "type": "object" },
         "appRules": { "type": "array" },
+        "scheduleWindows": { "type": "array", "description": "Recurring Focus/School/Homework time-window enforcement rules (FR-022, max 12)." },
         "blockedDomains": { "type": "array" },
         "allowedDomains": { "type": "array" },
         "vpnFilterEnabled": { "type": "boolean" },
@@ -315,6 +325,7 @@
         "bedtimeWeekendEnd": { "type": "string", "minLength": 5, "maxLength": 5 },
         "categoryLimits": { "type": "object" },
         "appRules": { "type": "array" },
+        "scheduleWindows": { "type": "array", "description": "Immutable snapshot of recurring Focus/School/Homework schedule windows (FR-022)." },
         "blockedDomains": { "type": "array" },
         "allowedDomains": { "type": "array" },
         "vpnFilterEnabled": { "type": "boolean" },

@@ -9,6 +9,7 @@ import android.os.Build
 import android.provider.Settings
 import com.familyguard.app.child.pairing.ProvisioningMode
 import com.familyguard.app.child.pairing.VerifiedCapabilityProfile
+import com.familyguard.core.offline.OfflineScheduleWindow
 import java.security.MessageDigest
 import java.time.DayOfWeek
 import java.time.LocalDateTime
@@ -29,6 +30,7 @@ data class CachedPolicy(
     val bedtimeWeekendStart: String,
     val bedtimeWeekendEnd: String,
     val bedtimeEnabled: Boolean,
+    val scheduleWindows: List<OfflineScheduleWindow> = emptyList(),
     val instantLockActive: Boolean,
     val instantLockReason: String?,
     val syncedAtEpochMillis: Long
@@ -135,9 +137,40 @@ class PolicyEnforcer(
             )
         }
 
-        // 3. App-Specific Rules
+        // Resolve app rule and effective category once for schedule + quota evaluation
         val rule = policy.appRules.find { it.packageName == packageName }
+        val effectiveCategory = rule?.category?.takeIf { it.isNotBlank() && it != "APP" } ?: appCategory
 
+        // 2.5. FR-022 Recurring Focus / School / Homework Schedule Windows (strictest window wins)
+        val activeWindow = findActiveScheduleWindow(policy, now)
+        if (activeWindow != null) {
+            when (activeWindow.mode) {
+                OfflineScheduleWindow.MODE_BLOCK_ALL -> {
+                    return EnforcementAction.DeviceLockout(
+                        reason = "Focus schedule active: ${activeWindow.label} (${activeWindow.startTime}–${activeWindow.endTime})",
+                        canMakeEmergencyCalls = true
+                    )
+                }
+                OfflineScheduleWindow.MODE_ALLOW_EDUCATION_ONLY -> {
+                    if (!effectiveCategory.equals("EDUCATION", ignoreCase = true)) {
+                        return enforceBlock(
+                            packageName,
+                            "Study schedule (${activeWindow.label}): Education apps only until ${activeWindow.endTime}"
+                        )
+                    }
+                }
+                OfflineScheduleWindow.MODE_BLOCK_GAMES_SOCIAL -> {
+                    if (effectiveCategory.uppercase() in setOf("GAMES", "SOCIAL", "ENTERTAINMENT")) {
+                        return enforceBlock(
+                            packageName,
+                            "Focus schedule (${activeWindow.label}): $effectiveCategory blocked until ${activeWindow.endTime}"
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3. App-Specific Rules
         // Mandatory safety blocks (Casino, Adult, or guardian permanently blocked)
         if (rule != null && rule.isBlocked) {
             return enforceBlock(packageName, "App is blocked by parental policy")
@@ -149,7 +182,6 @@ class PolicyEnforcer(
         }
 
         // 4. Category Daily Limit Enforcement (GAMES, SOCIAL, ENTERTAINMENT, EDUCATION)
-        val effectiveCategory = rule?.category?.takeIf { it.isNotBlank() && it != "APP" } ?: appCategory
         val categoryCap = policy.categoryLimits[effectiveCategory]
         if (categoryCap != null && (categoryCap == 0 || categoryUsedMinutes >= categoryCap)) {
             val msg = if (categoryCap == 0) {
@@ -161,6 +193,28 @@ class PolicyEnforcer(
         }
 
         return EnforcementAction.Allow
+    }
+
+    /**
+     * FR-022: Returns the strictest active schedule window at [now], if any.
+     * Precedence on overlap: BLOCK_ALL > ALLOW_EDUCATION_ONLY > BLOCK_GAMES_SOCIAL.
+     */
+    fun findActiveScheduleWindow(
+        policy: CachedPolicy,
+        now: LocalDateTime = LocalDateTime.now()
+    ): OfflineScheduleWindow? {
+        if (policy.scheduleWindows.isEmpty()) return null
+        val isoDay = now.dayOfWeek.value // 1=Mon .. 7=Sun
+        val minutesOfDay = now.hour * 60 + now.minute
+        val matching = policy.scheduleWindows.filter { it.isActiveAt(isoDay, minutesOfDay) }
+        if (matching.isEmpty()) return null
+        return matching.minByOrNull { w ->
+            when (w.mode) {
+                OfflineScheduleWindow.MODE_BLOCK_ALL -> 0
+                OfflineScheduleWindow.MODE_ALLOW_EDUCATION_ONLY -> 1
+                else -> 2
+            }
+        }
     }
 
     /**

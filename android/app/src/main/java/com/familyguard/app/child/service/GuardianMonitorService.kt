@@ -637,6 +637,7 @@ class GuardianMonitorService : Service() {
             bedtimeWeekendStart = bedtimeWeekendStart,
             bedtimeWeekendEnd = bedtimeWeekendEnd,
             bedtimeEnabled = bedtimeEnabled,
+            scheduleWindows = scheduleWindows,
             instantLockActive = instantLockActive,
             instantLockReason = instantLockReason,
             syncedAtEpochMillis = issuedAtMillis

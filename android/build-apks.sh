@@ -53,7 +53,7 @@ GRADLE_VER=$(gradle --version | awk '/^Gradle /{print $2; exit}')
 cat > "$DOWNLOADS_DIR/apk-manifest.json" <<EOF
 {
   "generatedAtIso": "$NOW_ISO",
-  "releaseLine": "FamilyGuard™ v3.0 P0",
+  "releaseLine": "FamilyGuard™ v3.0 (P0 + P1 + P2)",
   "copyright": "Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.",
   "connectivityMode": "Unified Single APK · Zero-Cost Starter Tier Hybrid Cloud + AES-256-GCM LAN + Auto-Reconnection & Two-Way Resync",
   "gradleVersion": "${GRADLE_VER:-8.9}",
@@ -65,6 +65,8 @@ cat > "$DOWNLOADS_DIR/apk-manifest.json" <<EOF
     "Rev 1.2 In-App Guardian Auth & 256-Bit FGCHILD30 Single-Use Pairing",
     "ADR-003 Asymmetric ECDSA P-256 Policy Signing (SHA256withECDSA)",
     "P0-2 Automatic Network Recovery, Durable Outbox & Two-Way Reconciliation",
+    "P1 FR-022 Focus/School Schedules, FR-033 CSV/JSON Domain Import/Export, FR-034 Notification Quiet Hours & FR-025 15-Min Request TTL",
+    "P2 FR-036 Usage & Category Breakdown Analytics & FR-035 Zero-Cost Starter Tier Entitlement Governance",
     "Rev 1.3 IP, Copyright (Gunjan Bhatjiwale) & Unregistered Trademark Notices"
   ],
   "artifacts": [
@@ -72,8 +74,8 @@ cat > "$DOWNLOADS_DIR/apk-manifest.json" <<EOF
       "id": "unified",
       "appName": "FamilyGuard™ v3.0 (Unified Parent & Child)",
       "applicationId": "com.familyguard.app",
-      "versionName": "3.0.0-p0",
-      "versionCode": 5,
+      "versionName": "3.0.0",
+      "versionCode": 6,
       "buildType": "release-signed",
       "fileName": "familyguard-v3.0-unified-release.apk",
       "downloadPath": "/downloads/familyguard-v3.0-unified-release.apk",
