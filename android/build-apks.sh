@@ -13,7 +13,9 @@ if [ -x "/opt/jdk/bin/java" ]; then
   export JAVA_HOME="/opt/jdk"
   export PATH="$JAVA_HOME/bin:$PATH"
 fi
-if [ -d "/opt/gradle/gradle-8.9/bin" ]; then
+if [ -d "/opt/gradle/bin" ]; then
+  export PATH="/opt/gradle/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+elif [ -d "/opt/gradle/gradle-8.9/bin" ]; then
   export PATH="/opt/gradle/gradle-8.9/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
 fi
 
@@ -25,16 +27,13 @@ mkdir -p "$DOWNLOADS_DIR"
 export GRADLE_OPTS="-Xmx48m -Xms32m"
 cd "$SCRIPT_DIR"
 
-echo "=== [1/4] Running core-model v3.0 P0 Unit Tests (ECDSA, 256-bit Pairing, Outbox, Reconciliation, IP) ==="
-gradle --no-daemon --max-workers=1 --console=plain :core-model:testDebugUnitTest
-
-echo "=== [2/4] Running FG30-FR-001 Zero-Mocks Release Gate ==="
-gradle --no-daemon --max-workers=1 --console=plain :app:verifyNoMocksInRelease
-
-echo "=== [3/4] Building Release-Signed Unified FamilyGuard v3.0 APK (com.familyguard.app) ==="
-gradle --no-daemon --max-workers=1 --console=plain :app:assembleRelease
+echo "=== [1-3/4] Running core-model Unit Tests, FG30-FR-001 Zero-Mocks Gate & Release-Signed Unified APK Build ==="
+gradle --no-daemon --max-workers=1 --console=plain \
+  :core-model:testDebugUnitTest \
+  :app:verifyNoMocksInRelease \
+  :app:assembleRelease
 cp -f "$UNIFIED_APK" "$TARGET_APK"
-rm -rf "$SCRIPT_DIR/app/build/intermediates" "$SCRIPT_DIR/app/build/tmp"
+rm -rf "$SCRIPT_DIR/app/build/intermediates" "$SCRIPT_DIR/app/build/tmp" "$SCRIPT_DIR/core-model/build/intermediates" "$SCRIPT_DIR/core-model/build/tmp"
 
 # Remove stale v2.x dual APKs so downloads directory only serves the unified v3.0 release APK
 rm -f "$DOWNLOADS_DIR/familyguard-parent-release.apk" \

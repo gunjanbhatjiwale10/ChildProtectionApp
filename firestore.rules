@@ -8,7 +8,7 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
-    // Global Hardened Primitives
+    // Global Hardened Primitives (FamilyGuard v3.0 P0)
     // ---------------------------------------------------------
     function isSignedIn() {
       return request.auth != null;
@@ -97,6 +97,8 @@ service cloud.firestore {
           'guardianPinHash',
           'syncCode',
           'hmacSecretHex',
+          'policyPublicKeySpkiB64',
+          'schemaVersion',
           'createdAt',
           'updatedAt'
         ])
@@ -109,6 +111,8 @@ service cloud.firestore {
         && isValidPinVerifier(data.guardianPinHash)
         && data.syncCode is string && data.syncCode.size() >= 6 && data.syncCode.size() <= 16 && data.syncCode.matches('^[A-Z0-9]+$')
         && (!('hmacSecretHex' in data) || (data.hmacSecretHex is string && data.hmacSecretHex.size() <= 64 && data.hmacSecretHex.matches('^([a-f0-9]{64})?$')))
+        && (!('policyPublicKeySpkiB64' in data) || (data.policyPublicKeySpkiB64 is string && data.policyPublicKeySpkiB64.size() <= 256))
+        && (!('schemaVersion' in data) || (data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 100))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -136,6 +140,7 @@ service cloud.firestore {
           'claimCodeHash',
           'claimProof',
           'status',
+          'pairingProtocol',
           'claimedByDeviceUid',
           'claimedDeviceId',
           'expiresAt',
@@ -148,7 +153,8 @@ service cloud.firestore {
         && data.childName is string && data.childName.size() >= 1 && data.childName.size() <= 60
         && data.claimCodeHash is string && data.claimCodeHash.size() == 64 && data.claimCodeHash.matches('^[a-f0-9]{64}$')
         && data.claimProof is string && data.claimProof.size() <= 64 && data.claimProof.matches('^([a-f0-9]{64})?$')
-        && data.status is string && data.status in ['OPEN', 'CLAIMED', 'EXPIRED']
+        && data.status is string && data.status in ['PENDING', 'OPEN', 'CLAIMED', 'EXPIRED']
+        && (!('pairingProtocol' in data) || (data.pairingProtocol is string && data.pairingProtocol in ['FGCHILD30', 'FGCHILD21']))
         && data.claimedByDeviceUid is string && data.claimedByDeviceUid.size() <= 128
         && data.claimedDeviceId is string && data.claimedDeviceId.size() <= 128
         && data.expiresAt is timestamp
@@ -249,7 +255,9 @@ service cloud.firestore {
           'guardianPinHash',
           'policyChecksum',
           'policySignature',
+          'policyAlgorithm',
           'publishedByActor',
+          'schemaVersion',
           'createdAt',
           'updatedAt'
         ])
@@ -278,8 +286,10 @@ service cloud.firestore {
         && data.activeBonusExpiresAtMs is int && data.activeBonusExpiresAtMs >= 0
         && (!('guardianPinHash' in data) || isValidPinVerifier(data.guardianPinHash))
         && (!('policyChecksum' in data) || (data.policyChecksum is string && data.policyChecksum.size() <= 64))
-        && (!('policySignature' in data) || (data.policySignature is string && data.policySignature.size() <= 128))
+        && (!('policySignature' in data) || (data.policySignature is string && data.policySignature.size() <= 256))
+        && (!('policyAlgorithm' in data) || (data.policyAlgorithm is string && data.policyAlgorithm in ['ECDSA_P256', 'HMAC_SHA256']))
         && (!('publishedByActor' in data) || (data.publishedByActor is string && data.publishedByActor in ['WEB_CONSOLE', 'PARENT_ANDROID', 'SYSTEM']))
+        && (!('schemaVersion' in data) || (data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 100))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -317,6 +327,8 @@ service cloud.firestore {
           'rollbackFromVersion',
           'policyChecksum',
           'policySignature',
+          'policyAlgorithm',
+          'schemaVersion',
           'dailyTotalLimitMinutes',
           'instantLockActive',
           'bedtimeEnabled',
@@ -339,7 +351,9 @@ service cloud.firestore {
         && data.publishedByActor is string && data.publishedByActor in ['WEB_CONSOLE', 'PARENT_ANDROID', 'SYSTEM']
         && data.rollbackFromVersion is int && data.rollbackFromVersion >= 0 && data.rollbackFromVersion <= 1000000
         && (!('policyChecksum' in data) || (data.policyChecksum is string && data.policyChecksum.size() <= 64))
-        && (!('policySignature' in data) || (data.policySignature is string && data.policySignature.size() <= 128))
+        && (!('policySignature' in data) || (data.policySignature is string && data.policySignature.size() <= 256))
+        && (!('policyAlgorithm' in data) || (data.policyAlgorithm is string && data.policyAlgorithm in ['ECDSA_P256', 'HMAC_SHA256']))
+        && (!('schemaVersion' in data) || (data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 100))
         && data.dailyTotalLimitMinutes is int && data.dailyTotalLimitMinutes >= 15 && data.dailyTotalLimitMinutes <= 720
         && data.instantLockActive is bool
         && data.bedtimeEnabled is bool
@@ -434,6 +448,54 @@ service cloud.firestore {
         && (data.installedApps.size() == 0 || data.installedApps[0] is map)
         && data.lastSeenAt is timestamp
         && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSyncCursor(data, familyId, deviceId) {
+      return data.keys().hasAll([
+          'familyId',
+          'ownerUid',
+          'deviceId',
+          'role',
+          'lastReconciledPolicyVersion',
+          'lastPolicyChecksum',
+          'lastAckedEventId',
+          'pendingOutboxCount',
+          'transportMode',
+          'lastSyncAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'familyId',
+          'ownerUid',
+          'deviceId',
+          'role',
+          'childId',
+          'lastReconciledPolicyVersion',
+          'lastPolicyChecksum',
+          'lastAckedEventId',
+          'pendingOutboxCount',
+          'transportMode',
+          'syncState',
+          'lastSyncError',
+          'schemaVersion',
+          'lastSyncAt',
+          'updatedAt'
+        ])
+        && isValidId(data.familyId) && data.familyId == familyId
+        && isValidId(data.ownerUid)
+        && isValidId(data.deviceId) && data.deviceId == deviceId
+        && data.role is string && data.role in ['PARENT', 'CHILD']
+        && (!('childId' in data) || isValidId(data.childId))
+        && data.lastReconciledPolicyVersion is int && data.lastReconciledPolicyVersion >= 0 && data.lastReconciledPolicyVersion <= 1000000
+        && data.lastPolicyChecksum is string && data.lastPolicyChecksum.size() <= 64
+        && data.lastAckedEventId is string && data.lastAckedEventId.size() <= 128
+        && data.pendingOutboxCount is int && data.pendingOutboxCount >= 0 && data.pendingOutboxCount <= 1000
+        && data.transportMode is string && data.transportMode in ['CLOUD', 'LAN', 'HYBRID', 'OFFLINE']
+        && (!('syncState' in data) || (data.syncState is string && data.syncState in ['OFFLINE', 'RECONNECTING', 'CONNECTED_SYNCING', 'IN_SYNC', 'SYNC_FAILED', 'CONFLICT']))
+        && (!('lastSyncError' in data) || (data.lastSyncError is string && data.lastSyncError.size() <= 240))
+        && (!('schemaVersion' in data) || (data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 100))
+        && data.lastSyncAt is timestamp
         && data.updatedAt is timestamp;
     }
 
@@ -568,15 +630,19 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['familyName', 'guardianDisplayName', 'guardianPinHash', 'syncCode', 'hmacSecretHex', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['familyName', 'guardianDisplayName', 'guardianPinHash', 'syncCode', 'hmacSecretHex', 'policyPublicKeySpkiB64', 'schemaVersion', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['guardianPinHash', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['syncCode', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['hmacSecretHex', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['policyPublicKeySpkiB64', 'updatedAt'])
         );
 
-      allow delete: if false;
+      // Verifiable family privacy deletion (FG30-FR-030) - Guardian owner only
+      allow delete: if isVerifiedUser()
+        && isValidId(familyId)
+        && existing().ownerUid == request.auth.uid;
 
-      // Subcollection: Single-Use 15-Minute Pairing Sessions (Proof-of-Secret Atomic Claim)
+      // Subcollection: Single-Use Time-Limited Pairing Sessions (Rev 1.2 Parent-Generated 256-Bit Proof-of-Secret)
       match /pairingSessions/{sessionId} {
         allow get: if isSignedIn()
           && isValidId(familyId)
@@ -593,7 +659,7 @@ service cloud.firestore {
           && isValidId(sessionId)
           && isValidPairingSession(incoming(), familyId)
           && incoming().ownerUid == request.auth.uid
-          && incoming().status == 'OPEN'
+          && incoming().status in ['PENDING', 'OPEN']
           && incoming().claimProof == ''
           && incoming().claimedByDeviceUid == ''
           && incoming().claimedDeviceId == ''
@@ -606,7 +672,7 @@ service cloud.firestore {
           && isValidId(familyId)
           && isValidId(sessionId)
           && isValidPairingSession(incoming(), familyId)
-          && existing().status == 'OPEN'
+          && existing().status in ['PENDING', 'OPEN']
           && incoming().familyId == existing().familyId
           && incoming().ownerUid == existing().ownerUid
           && incoming().childId == existing().childId
@@ -616,7 +682,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Action 1 (Guardian): Expire open session manually
+            // Action 1 (Guardian): Expire pending/open session manually
             (isVerifiedUser()
               && existing().ownerUid == request.auth.uid
               && isFamilyOwnerByDoc(familyId)
@@ -633,7 +699,11 @@ service cloud.firestore {
               && existsAfter(/databases/$(database)/documents/families/$(familyId)/devices/$(incoming().claimedDeviceId)))
           );
 
-        allow delete: if false;
+        allow delete: if isVerifiedUser()
+          && isValidId(familyId)
+          && isValidId(sessionId)
+          && existing().ownerUid == request.auth.uid
+          && isFamilyOwnerByDoc(familyId);
       }
 
       // Subcollection: Isolated Child Device Auth Bindings
@@ -685,7 +755,11 @@ service cloud.firestore {
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
           );
 
-        allow delete: if false;
+        allow delete: if isVerifiedUser()
+          && isValidId(familyId)
+          && isValidId(authUid)
+          && existing().ownerUid == request.auth.uid
+          && isFamilyOwnerByDoc(familyId);
       }
 
       // Subcollection: Children (Guardian read/write; Bound Child Device read-only for own childId)
@@ -727,16 +801,16 @@ service cloud.firestore {
               'bedtimeEnabled', 'bedtimeWeekdayStart', 'bedtimeWeekdayEnd',
               'bedtimeWeekendStart', 'bedtimeWeekendEnd', 'categoryLimits',
               'appRules', 'blockedDomains', 'allowedDomains', 'vpnFilterEnabled',
-              'guardianPinHash', 'policyChecksum', 'policySignature', 'publishedByActor',
-              'instantLockActive', 'instantLockReason', 'updatedAt'
+              'guardianPinHash', 'policyChecksum', 'policySignature', 'policyAlgorithm',
+              'publishedByActor', 'schemaVersion', 'instantLockActive', 'instantLockReason', 'updatedAt'
             ])
             || incoming().diff(existing()).affectedKeys().hasOnly([
               'instantLockActive', 'instantLockReason', 'policyVersion',
-              'policyChecksum', 'policySignature', 'publishedByActor', 'updatedAt'
+              'policyChecksum', 'policySignature', 'policyAlgorithm', 'publishedByActor', 'updatedAt'
             ])
             || incoming().diff(existing()).affectedKeys().hasOnly([
               'activeBonusMinutes', 'activeBonusExpiresAtMs', 'policyVersion',
-              'policyChecksum', 'policySignature', 'publishedByActor', 'updatedAt'
+              'policyChecksum', 'policySignature', 'policyAlgorithm', 'publishedByActor', 'updatedAt'
             ])
             || incoming().diff(existing()).affectedKeys().hasOnly([
               'guardianPinHash', 'policyVersion', 'publishedByActor', 'updatedAt'
@@ -750,7 +824,7 @@ service cloud.firestore {
           && isFamilyOwnerByDoc(familyId);
       }
 
-      // Subcollection: Immutable Policy History Revisions (for audit & one-click rollback)
+      // Subcollection: Immutable Policy History Revisions (append-only; Guardian delete only for privacy purge)
       match /policies/{policyId} {
         allow get: if isSignedIn()
           && isValidId(familyId)
@@ -772,7 +846,12 @@ service cloud.firestore {
           && isFamilyOwnerByDoc(familyId);
 
         allow update: if false;
-        allow delete: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(familyId)
+          && isValidId(policyId)
+          && existing().ownerUid == request.auth.uid
+          && isFamilyOwnerByDoc(familyId);
       }
 
       // Subcollection: Devices
@@ -858,6 +937,67 @@ service cloud.firestore {
           && isFamilyOwnerByDoc(familyId);
       }
 
+      // Subcollection: Two-Way Reconnection Sync Cursors (v3.0 P0-2)
+      match /syncCursors/{deviceId} {
+        allow get: if isSignedIn()
+          && isValidId(familyId)
+          && isValidId(deviceId)
+          && (
+            (existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
+            || isActiveBoundDevice(familyId, deviceId)
+          );
+
+        allow list: if isSignedIn()
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.familyId == familyId;
+
+        allow create: if isSignedIn()
+          && isValidId(familyId)
+          && isValidId(deviceId)
+          && isValidSyncCursor(incoming(), familyId, deviceId)
+          && incoming().lastSyncAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            (isVerifiedUser()
+              && incoming().ownerUid == request.auth.uid
+              && incoming().role == 'PARENT'
+              && isFamilyOwnerByDoc(familyId))
+            || (incoming().role == 'CHILD'
+              && isActiveBoundDevice(familyId, deviceId)
+              && incoming().ownerUid == get(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid)).data.ownerUid)
+          );
+
+        allow update: if isSignedIn()
+          && isValidId(familyId)
+          && isValidId(deviceId)
+          && isValidSyncCursor(incoming(), familyId, deviceId)
+          && incoming().familyId == existing().familyId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().deviceId == existing().deviceId
+          && incoming().role == existing().role
+          && incoming().lastSyncAt == request.time
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'lastReconciledPolicyVersion', 'lastPolicyChecksum', 'lastAckedEventId',
+            'pendingOutboxCount', 'transportMode', 'syncState', 'lastSyncError',
+            'schemaVersion', 'lastSyncAt', 'updatedAt'
+          ])
+          && (
+            (isVerifiedUser()
+              && existing().ownerUid == request.auth.uid
+              && existing().role == 'PARENT'
+              && isFamilyOwnerByDoc(familyId))
+            || (existing().role == 'CHILD'
+              && isActiveBoundDevice(familyId, deviceId))
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidId(familyId)
+          && isValidId(deviceId)
+          && existing().ownerUid == request.auth.uid
+          && isFamilyOwnerByDoc(familyId);
+      }
+
       // Subcollection: Deduplicated Idempotent Telemetry Events
       match /telemetry/{eventId} {
         allow get: if isSignedIn()
@@ -883,7 +1023,12 @@ service cloud.firestore {
           );
 
         allow update: if false;
-        allow delete: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(familyId)
+          && isValidId(eventId)
+          && existing().ownerUid == request.auth.uid
+          && isFamilyOwnerByDoc(familyId);
       }
 
       // Subcollection: Extra-Time Requests
@@ -930,10 +1075,14 @@ service cloud.firestore {
           && isFamilyOwnerByDoc(familyId)
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
 
-        allow delete: if false;
+        allow delete: if isVerifiedUser()
+          && isValidId(familyId)
+          && isValidId(requestId)
+          && existing().ownerUid == request.auth.uid
+          && isFamilyOwnerByDoc(familyId);
       }
 
-      // Subcollection: Immutable Append-Only Audit Logs
+      // Subcollection: Immutable Append-Only Audit Logs (Guardian delete only for privacy purge)
       match /auditLogs/{logId} {
         allow get: if isSignedIn()
           && isValidId(familyId)
@@ -962,7 +1111,12 @@ service cloud.firestore {
           );
 
         allow update: if false;
-        allow delete: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(familyId)
+          && isValidId(logId)
+          && existing().ownerUid == request.auth.uid
+          && isFamilyOwnerByDoc(familyId);
       }
     }
   }

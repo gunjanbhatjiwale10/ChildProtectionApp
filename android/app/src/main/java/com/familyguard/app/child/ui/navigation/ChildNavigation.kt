@@ -1,0 +1,93 @@
+package com.familyguard.app.child.ui.navigation
+
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.vector.ImageVector
+import com.familyguard.core.theme.FamilyGuardColors
+
+/**
+ * Child Destination Navigation Models (UI Specification Section 5.1)
+ * The Child app maintains a simple dashboard rather than a complex 5-tab structure.
+ */
+enum class ChildDestination(
+    val route: String,
+    val title: String,
+    val icon: ImageVector,
+    val screenCode: String
+) {
+    Status("child_status", "Device Status", Icons.Default.Lock, "C04"),
+    Usage("child_usage", "Today's Usage", Icons.Default.DateRange, "C05"),
+    Help("child_help", "Help & Support", Icons.Default.Info, "C10"),
+    Privacy("child_privacy", "Privacy Info", Icons.Default.Info, "C11");
+
+    companion object {
+        val items: List<ChildDestination>
+            get() = entries
+    }
+}
+
+@Composable
+fun FamilyGuardChildBottomNav(
+    currentRoute: String,
+    onNavigate: (ChildDestination) -> Unit
+) {
+    NavigationBar(
+        containerColor = FamilyGuardColors.SurfaceWhite,
+        contentColor = FamilyGuardColors.BodyText
+    ) {
+        ChildDestination.items.forEach { destination ->
+            val isSelected = currentRoute == destination.route
+            NavigationBarItem(
+                selected = isSelected,
+                onClick = { onNavigate(destination) },
+                icon = {
+                    Icon(
+                        imageVector = destination.icon,
+                        contentDescription = destination.title,
+                        tint = if (isSelected) FamilyGuardColors.AccentBlue else FamilyGuardColors.SecondaryText
+                    )
+                },
+                label = {
+                    Text(
+                        text = destination.title,
+                        color = if (isSelected) FamilyGuardColors.AccentBlue else FamilyGuardColors.SecondaryText
+                    )
+                },
+                colors = NavigationBarItemDefaults.colors(
+                    indicatorColor = FamilyGuardColors.AccentBlueSubtle
+                )
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChildTopBar(
+    title: String,
+    onHelpClick: () -> Unit = {}
+) {
+    TopAppBar(
+        title = {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleLarge,
+                color = FamilyGuardColors.PrimaryNavy
+            )
+        },
+        actions = {
+            IconButton(onClick = onHelpClick) {
+                Icon(
+                    imageVector = Icons.Default.Info,
+                    contentDescription = "Help & Support",
+                    tint = FamilyGuardColors.PrimaryNavy
+                )
+            }
+        },
+        colors = TopAppBarDefaults.topAppBarColors(
+            containerColor = FamilyGuardColors.SurfaceWhite
+        )
+    )
+}

@@ -72,7 +72,7 @@ fun RoleSelectionScreen(
                         Icon(
                             imageVector = Icons.Default.Info,
                             contentDescription = "About & Copyright",
-                            tint = FamilyGuardColors.NavyPrimary
+                            tint = FamilyGuardColors.PrimaryNavy
                         )
                     }
                 }
@@ -89,7 +89,7 @@ fun RoleSelectionScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
-                        .border(1.5.dp, FamilyGuardColors.NavyPrimary, RoundedCornerShape(16.dp))
+                        .border(1.5.dp, FamilyGuardColors.PrimaryNavy, RoundedCornerShape(16.dp))
                         .clickable { onSelectParent() },
                     colors = CardDefaults.cardColors(containerColor = Color.White),
                     elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
@@ -106,7 +106,7 @@ fun RoleSelectionScreen(
                                 modifier = Modifier
                                     .size(44.dp)
                                     .clip(RoundedCornerShape(12.dp))
-                                    .background(FamilyGuardColors.NavyPrimary),
+                                    .background(FamilyGuardColors.PrimaryNavy),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(Icons.Default.Person, contentDescription = null, tint = Color.White)
@@ -116,25 +116,25 @@ fun RoleSelectionScreen(
                                     text = "Parent / Guardian Mode",
                                     fontSize = 17.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = FamilyGuardColors.NavyPrimary
+                                    color = FamilyGuardColors.PrimaryNavy
                                 )
                                 Text(
                                     text = "Manage rules, sign in directly & issue 256-bit pairing QRs",
                                     fontSize = 12.sp,
-                                    color = FamilyGuardColors.SlateMuted
+                                    color = FamilyGuardColors.SecondaryText
                                 )
                             }
                         }
                         Text(
                             text = "• Sign in directly inside the app (no Web Console required)\n• Generate 15-minute 256-bit single-use Child pairing QR codes\n• Sign policies with hardware-backed ECDSA P-256 keys\n• Automatic two-way reconnection & resync after offline periods",
                             fontSize = 13.sp,
-                            color = FamilyGuardColors.SlateText,
+                            color = FamilyGuardColors.BodyText,
                             lineHeight = 19.sp
                         )
                         Button(
                             onClick = onSelectParent,
                             modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.NavyPrimary)
+                            colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.PrimaryNavy)
                         ) {
                             Text("Continue as Parent / Guardian")
                         }
@@ -163,7 +163,7 @@ fun RoleSelectionScreen(
                                 modifier = Modifier
                                     .size(44.dp)
                                     .clip(RoundedCornerShape(12.dp))
-                                    .background(FamilyGuardColors.EmeraldSafe),
+                                    .background(FamilyGuardColors.StatusEnforcedText),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(Icons.Default.Lock, contentDescription = null, tint = Color.White)
@@ -173,26 +173,26 @@ fun RoleSelectionScreen(
                                     text = "Child Device Mode",
                                     fontSize = 17.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = FamilyGuardColors.NavyPrimary
+                                    color = FamilyGuardColors.PrimaryNavy
                                 )
                                 Text(
                                     text = "Scan Parent QR to activate screen time & web protection",
                                     fontSize = 12.sp,
-                                    color = FamilyGuardColors.SlateMuted
+                                    color = FamilyGuardColors.SecondaryText
                                 )
                             }
                         }
                         Text(
                             text = "• Isolated device identity (zero Guardian tokens stored)\n• Verifies Guardian ECDSA P-256 policy signatures\n• Local-only DNS web shield, bedtime & app limits\n• Switching out of Child Mode requires verified Guardian PIN",
                             fontSize = 13.sp,
-                            color = FamilyGuardColors.SlateText,
+                            color = FamilyGuardColors.BodyText,
                             lineHeight = 19.sp
                         )
                         OutlinedButton(
                             onClick = onSelectChild,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Continue as Child Device", color = FamilyGuardColors.EmeraldSafe, fontWeight = FontWeight.Bold)
+                            Text("Continue as Child Device", color = FamilyGuardColors.StatusEnforcedText, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -211,12 +211,12 @@ fun RoleSelectionScreen(
                         text = IpLegalNotice.COPYRIGHT_LINE,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = FamilyGuardColors.NavyPrimary
+                        color = FamilyGuardColors.PrimaryNavy
                     )
                     Text(
                         text = "Zero-Cost Starter Tier · Tap for IP, Trademark & Open-Source Notices",
                         fontSize = 11.sp,
-                        color = FamilyGuardColors.SlateMuted
+                        color = FamilyGuardColors.SecondaryText
                     )
                 }
             }
@@ -249,24 +249,24 @@ fun AboutLegalDialog(onDismiss: () -> Unit) {
                     text = IpLegalNotice.COPYRIGHT_LINE,
                     fontWeight = FontWeight.Bold,
                     fontSize = 13.sp,
-                    color = FamilyGuardColors.NavyPrimary
+                    color = FamilyGuardColors.PrimaryNavy
                 )
                 Text(
                     text = IpLegalNotice.TRADEMARK_NOTICE,
                     fontSize = 12.sp,
-                    color = FamilyGuardColors.SlateText
+                    color = FamilyGuardColors.BodyText
                 )
                 HorizontalDivider()
                 Text(
                     text = IpLegalNotice.ZERO_COST_DISCLOSURE,
                     fontSize = 12.sp,
-                    color = FamilyGuardColors.SlateText
+                    color = FamilyGuardColors.BodyText
                 )
                 HorizontalDivider()
                 Text(
                     text = IpLegalNotice.THIRD_PARTY_ATTRIBUTIONS,
                     fontSize = 11.sp,
-                    color = FamilyGuardColors.SlateMuted
+                    color = FamilyGuardColors.SecondaryText
                 )
             }
         },

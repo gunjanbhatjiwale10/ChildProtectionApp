@@ -1,0 +1,3330 @@
+package com.familyguard.app.parent.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.core.content.ContextCompat
+import com.familyguard.app.role.AboutLegalDialog
+import com.familyguard.core.components.EmptyStateView
+import com.familyguard.core.components.MetricCard
+import com.familyguard.core.components.StatusChip
+import com.familyguard.core.components.UsageProgressBar
+import com.familyguard.core.offline.AsymmetricPolicySigner
+import com.familyguard.core.offline.AuthTokenResult
+import com.familyguard.core.offline.ChildPairingPayload
+import com.familyguard.core.offline.CloudSyncClient
+import com.familyguard.core.offline.IpLegalNotice
+import com.familyguard.core.offline.NetworkRecoveryEventType
+import com.familyguard.core.offline.NetworkRecoveryMonitor
+import com.familyguard.core.offline.OfflineCryptoHelper
+import com.familyguard.core.offline.OfflineExtraTimeRequest
+import com.familyguard.core.offline.PolicyHistoryEntry
+import com.familyguard.core.offline.QrCodeGenerator
+import com.familyguard.core.offline.ReconciliationEngine
+import com.familyguard.core.offline.ReconciliationHandshake
+import com.familyguard.core.offline.SyncConnectionState
+import com.familyguard.core.theme.FamilyGuardColors
+import com.familyguard.core.theme.FamilyGuardTheme
+import com.familyguard.app.parent.offline.DiscoveredChildPeer
+import com.familyguard.app.parent.offline.OfflinePeerSyncClient
+import com.familyguard.app.parent.offline.ParentAppUiState
+import com.familyguard.app.parent.offline.ParentOfflineStateStore
+import com.familyguard.app.parent.ui.navigation.FamilyGuardParentBottomNav
+import com.familyguard.app.parent.ui.navigation.ParentDestination
+import com.familyguard.app.parent.ui.navigation.ParentTopBar
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private data class MergedPickerApp(
+    val packageName: String,
+    val appName: String,
+    val category: String,
+    val dailyLimitMinutes: Int?,
+    val blocked: Boolean,
+    val installedOnChild: Boolean,
+    val usedMinutesToday: Int
+)
+
+private val AGE_BAND_OPTIONS = listOf(
+    "UNDER_9" to "Under 9 (60m/d • Bedtime 20:00)",
+    "9_TO_12" to "Ages 9–12 (120m/d • Bedtime 21:00)",
+    "13_TO_15" to "Ages 13–15 (180m/d • Bedtime 22:00)",
+    "16_PLUS" to "Ages 16+ (240m/d • Bedtime 23:00)"
+)
+
+@Composable
+fun ParentAppRoot(
+    onSwitchRole: () -> Unit = {}
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val stateStore = remember { ParentOfflineStateStore.getInstance(context) }
+    val syncClient = remember { OfflinePeerSyncClient(context) }
+    val networkMonitor = remember { NetworkRecoveryMonitor(context) }
+
+    val uiState by stateStore.state.collectAsState()
+    val discoveredPeers by syncClient.discoveredPeers.collectAsState()
+    val isDiscovering by syncClient.isDiscovering.collectAsState()
+
+    var currentDestination by remember { mutableStateOf<ParentDestination>(ParentDestination.Home) }
+    var isSyncing by remember { mutableStateOf(false) }
+    var showPolicyQrDialog by remember { mutableStateOf(false) }
+    var showPolicyHistoryDialog by remember { mutableStateOf(false) }
+    var showAddChildDialog by remember { mutableStateOf(false) }
+    var showAboutDialog by remember { mutableStateOf(false) }
+    var pendingAuthResult by remember { mutableStateOf<AuthTokenResult?>(null) }
+    var inAppAuthMessage by remember { mutableStateOf<String?>(null) }
+    var isAuthBusy by remember { mutableStateOf(false) }
+    var isDeletingFamily by remember { mutableStateOf(false) }
+
+    val notifLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { }
+
+    LaunchedEffect(Unit) {
+        stateStore.refreshLocalIpAsync()
+        networkMonitor.start()
+        try {
+            syncClient.startDiscovery()
+        } catch (_: Throwable) {
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                delay(350L)
+                try {
+                    notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            networkMonitor.stop()
+            syncClient.stopDiscovery()
+        }
+    }
+
+    suspend fun publishPendingPolicyIfNeeded(forceOverwrite: Boolean = false) {
+        val snapshot = stateStore.state.value
+        val cloud = snapshot.parentCloudSession ?: return
+        val active = snapshot.activeChild
+        if (!active.pendingCloudPublish && !forceOverwrite) return
+        val pubRes = CloudSyncClient.publishChildPolicy(
+            parentSession = cloud,
+            childId = active.childId,
+            displayName = active.displayName,
+            ageBand = active.ageBand,
+            policy = active.policy,
+            summary = active.lastChangeSummary,
+            rollbackFromVersion = active.pendingRollbackFromVersion,
+            expectedRemoteVersion = snapshot.lastSyncedCloudPolicyVersion.takeIf { it > 0 },
+            forceOverwrite = forceOverwrite
+        )
+        val updatedSession = pubRes.refreshedSession
+        if (updatedSession != null) {
+            stateStore.updateParentCloudSession(updatedSession)
+        }
+        if (pubRes.conflictDetected && pubRes.remotePolicy != null) {
+            stateStore.markConflictDetected(pubRes.remotePolicy!!, pubRes.message)
+        } else if (pubRes.success) {
+            stateStore.markCloudPublishDone(pubRes.message)
+            val freshCloud = stateStore.state.value.parentCloudSession ?: cloud
+            CloudSyncClient.upsertParentSyncCursor(
+                parentSession = freshCloud,
+                lastReconciledPolicyVersion = active.policy.version,
+                lastPolicyChecksum = active.policy.checksumSha256(),
+                lastAckedEventId = "policy_${active.childId}_v${active.policy.version}",
+                pendingOutboxCount = stateStore.state.value.syncDiagnostics.pendingOutboxCount,
+                transportMode = if (snapshot.childHostIp.isNotBlank()) "HYBRID" else "CLOUD"
+            )
+        } else {
+            stateStore.setSyncStatus(pubRes.message, isError = true)
+            stateStore.updateSyncDiagnostics {
+                it.copy(
+                    state = SyncConnectionState.SYNC_FAILED,
+                    lastErrorMessage = pubRes.message
+                )
+            }
+        }
+    }
+
+    // Automatic 25-second background hybrid sync loop (Renewable Cloud Firestore + AES-GCM LAN Wi-Fi)
+    LaunchedEffect(uiState.onboardingCompleted, uiState.selectedChildId, uiState.childHostIp, uiState.parentCloudSession) {
+        if (!uiState.onboardingCompleted) return@LaunchedEffect
+        while (isActive) {
+            delay(25_000L)
+            try {
+                publishPendingPolicyIfNeeded()
+                val snapshot = stateStore.state.value
+                val cloud = snapshot.parentCloudSession
+                if (cloud != null) {
+                    val cloudFetch = CloudSyncClient.fetchChildPolicy(cloud)
+                    if (!cloudFetch.refreshedToken.isNullOrBlank()) {
+                        stateStore.updateParentCloudSession(
+                            cloud.copy(
+                                idToken = cloudFetch.refreshedToken!!,
+                                refreshToken = cloudFetch.refreshedRefreshToken?.ifBlank { cloud.refreshToken } ?: cloud.refreshToken,
+                                idTokenExpiresAtMs = if (cloudFetch.refreshedExpiresAtMs > 0L) cloudFetch.refreshedExpiresAtMs else cloud.idTokenExpiresAtMs
+                            )
+                        )
+                    }
+                    val fetchedPolicy = cloudFetch.policy
+                    if (cloudFetch.success && fetchedPolicy != null) {
+                        stateStore.applyCloudPolicyIfNewer(fetchedPolicy, cloudFetch.message)
+                    }
+                    val latestCloud = stateStore.state.value.parentCloudSession
+                    if (latestCloud != null) {
+                        val devRes = CloudSyncClient.fetchFamilyDevices(latestCloud)
+                        devRes.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
+                        if (devRes.success) stateStore.setCloudDevices(devRes.devices)
+                    }
+                }
+                val latest = stateStore.state.value
+                if (latest.childHostIp.isNotBlank()) {
+                    if (latest.policy.version > latest.enforcedPolicyVersion) {
+                        val pushRes = syncClient.pushPolicyToChild(
+                            hostIp = latest.childHostIp,
+                            port = latest.childPort,
+                            policy = latest.policy,
+                            hmacSecretHex = latest.invite.hmacSecretHex,
+                            familyId = latest.familyId
+                        )
+                        if (pushRes.success) {
+                            stateStore.markPolicySynced(
+                                pushRes.appliedVersion,
+                                pushRes.receivedVersion,
+                                pushRes.enforcedVersion,
+                                pushRes.message
+                            )
+                        }
+                    }
+                    val telRes = syncClient.fetchTelemetryFromChild(
+                        hostIp = latest.childHostIp,
+                        port = latest.childPort,
+                        hmacSecretHex = latest.invite.hmacSecretHex,
+                        familyId = latest.familyId
+                    )
+                    val fetchedTel = telRes.telemetry
+                    if (telRes.success && fetchedTel != null) {
+                        stateStore.updateTelemetry(fetchedTel, "Encrypted LAN synced (${fetchedTel.childName})")
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun syncNow(pushPolicy: Boolean = true, pullTelemetry: Boolean = true) {
+        scope.launch {
+            isSyncing = true
+            stateStore.resetOutboxBackoff()
+            stateStore.updateSyncDiagnostics {
+                it.copy(
+                    state = SyncConnectionState.CONNECTED_SYNCING,
+                    lastErrorMessage = ""
+                )
+            }
+            var hadError = false
+            var lastErr = ""
+            try {
+                if (pushPolicy) {
+                    publishPendingPolicyIfNeeded()
+                }
+                val snapshot = stateStore.state.value
+                val cloud = snapshot.parentCloudSession
+                if (cloud != null) {
+                    val cloudRes = CloudSyncClient.fetchChildPolicy(cloud)
+                    if (!cloudRes.refreshedToken.isNullOrBlank()) {
+                        stateStore.updateParentCloudSession(
+                            cloud.copy(
+                                idToken = cloudRes.refreshedToken!!,
+                                refreshToken = cloudRes.refreshedRefreshToken?.ifBlank { cloud.refreshToken } ?: cloud.refreshToken,
+                                idTokenExpiresAtMs = if (cloudRes.refreshedExpiresAtMs > 0L) cloudRes.refreshedExpiresAtMs else cloud.idTokenExpiresAtMs
+                            )
+                        )
+                    }
+                    val fetchedPolicy = cloudRes.policy
+                    if (cloudRes.success && fetchedPolicy != null) {
+                        stateStore.applyCloudPolicyIfNewer(fetchedPolicy, cloudRes.message)
+                    } else if (!cloudRes.success) {
+                        hadError = true
+                        lastErr = cloudRes.message
+                    }
+                    val freshCloud = stateStore.state.value.parentCloudSession
+                    if (freshCloud != null) {
+                        val devRes = CloudSyncClient.fetchFamilyDevices(freshCloud)
+                        devRes.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
+                        if (devRes.success) stateStore.setCloudDevices(devRes.devices)
+
+                        val histRes = CloudSyncClient.fetchPolicyHistory(freshCloud, stateStore.state.value.childId)
+                        histRes.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
+                        if (histRes.success && histRes.history.isNotEmpty()) {
+                            stateStore.setPolicyHistory(histRes.history)
+                        }
+                        val latestAfterCloud = stateStore.state.value
+                        CloudSyncClient.upsertParentSyncCursor(
+                            parentSession = freshCloud,
+                            lastReconciledPolicyVersion = latestAfterCloud.policy.version,
+                            lastPolicyChecksum = latestAfterCloud.policy.checksumSha256(),
+                            lastAckedEventId = latestAfterCloud.auditLogs.firstOrNull()?.id ?: "",
+                            pendingOutboxCount = latestAfterCloud.syncDiagnostics.pendingOutboxCount,
+                            transportMode = if (latestAfterCloud.childHostIp.isNotBlank()) "HYBRID" else "CLOUD"
+                        )
+                    }
+                }
+
+                val latest = stateStore.state.value
+                val host = latest.childHostIp
+                val port = latest.childPort
+                if (host.isBlank()) {
+                    if (cloud == null) {
+                        val msg = "Connect Child phone on Devices tab first (or sign in to Cloud / use Policy QR)."
+                        stateStore.setSyncStatus(msg, isError = true)
+                        stateStore.updateSyncDiagnostics {
+                            it.copy(state = SyncConnectionState.OFFLINE, activeTransport = "OFFLINE", lastErrorMessage = msg)
+                        }
+                    } else if (stateStore.state.value.pendingConflictRemotePolicy == null) {
+                        stateStore.updateSyncDiagnostics {
+                            it.copy(
+                                state = if (hadError) SyncConnectionState.SYNC_FAILED else SyncConnectionState.IN_SYNC,
+                                activeTransport = "CLOUD",
+                                lastSuccessfulSyncMs = if (!hadError) System.currentTimeMillis() else it.lastSuccessfulSyncMs,
+                                lastErrorMessage = lastErr,
+                                lastReconciledPolicyVersion = latest.policy.version
+                            )
+                        }
+                    }
+                    return@launch
+                }
+
+                // P0-2 Two-way LAN /reconcile handshake before push/pull
+                val knownAckIds = latest.auditLogs.map { it.id }.toSet()
+                val parentHandshake = ReconciliationHandshake(
+                    familyId = latest.familyId,
+                    childId = latest.childId,
+                    deviceId = "parent_${latest.familyId}",
+                    policyVersion = latest.policy.version,
+                    policyChecksum = latest.policy.checksumSha256(),
+                    receivedPolicyVersion = latest.receivedPolicyVersion,
+                    enforcedPolicyVersion = latest.enforcedPolicyVersion,
+                    ackedEventIds = knownAckIds.take(40)
+                )
+                val reconcileRes = syncClient.reconcileWithChild(
+                    hostIp = host,
+                    port = port,
+                    parentHandshake = parentHandshake,
+                    hmacSecretHex = latest.invite.hmacSecretHex,
+                    familyId = latest.familyId
+                )
+                val plan = reconcileRes.childHandshake?.let { childHs ->
+                    ReconciliationEngine.computePlan(
+                        parentFamilyId = latest.familyId,
+                        parentChildId = latest.childId,
+                        parentPolicyVersion = latest.policy.version,
+                        parentPolicyChecksum = latest.policy.checksumSha256(),
+                        knownAckedEventIds = knownAckIds,
+                        childHandshake = childHs
+                    )
+                }
+
+                val shouldPush = pushPolicy || (plan?.shouldPushPolicyToChild == true)
+                val shouldPull = pullTelemetry || (plan?.shouldPullTelemetryFromChild == true)
+
+                if (shouldPush) {
+                    val pushRes = syncClient.pushPolicyToChild(
+                        hostIp = host,
+                        port = port,
+                        policy = latest.policy,
+                        hmacSecretHex = latest.invite.hmacSecretHex,
+                        familyId = latest.familyId
+                    )
+                    if (pushRes.success) {
+                        stateStore.markPolicySynced(
+                            pushRes.appliedVersion,
+                            pushRes.receivedVersion,
+                            pushRes.enforcedVersion,
+                            pushRes.message
+                        )
+                    } else {
+                        hadError = true
+                        lastErr = pushRes.message
+                        stateStore.setSyncStatus(pushRes.message, isError = true)
+                    }
+                }
+                if (shouldPull) {
+                    val telRes = syncClient.fetchTelemetryFromChild(
+                        hostIp = host,
+                        port = port,
+                        hmacSecretHex = latest.invite.hmacSecretHex,
+                        familyId = latest.familyId
+                    )
+                    val fetchedTel = telRes.telemetry
+                    if (telRes.success && fetchedTel != null) {
+                        stateStore.updateTelemetry(fetchedTel, telRes.message)
+                    } else if (!shouldPush) {
+                        hadError = true
+                        lastErr = telRes.message
+                        stateStore.setSyncStatus(telRes.message, isError = true)
+                    }
+                }
+                if (stateStore.state.value.pendingConflictRemotePolicy == null) {
+                    val finalSnap = stateStore.state.value
+                    stateStore.updateSyncDiagnostics {
+                        it.copy(
+                            state = if (hadError) SyncConnectionState.SYNC_FAILED else SyncConnectionState.IN_SYNC,
+                            activeTransport = if (cloud != null) "HYBRID" else "LAN",
+                            lastSuccessfulSyncMs = if (!hadError) System.currentTimeMillis() else it.lastSuccessfulSyncMs,
+                            lastErrorMessage = lastErr,
+                            lastReconciledPolicyVersion = finalSnap.policy.version
+                        )
+                    }
+                }
+            } finally {
+                isSyncing = false
+            }
+        }
+    }
+
+    // P0-2 Automatic Network Recovery listener (triggers immediate NSD rescan + outbox flush + two-way sync)
+    LaunchedEffect(networkMonitor, uiState.onboardingCompleted) {
+        if (!uiState.onboardingCompleted) return@LaunchedEffect
+        networkMonitor.events.collect { evt ->
+            when (evt.type) {
+                NetworkRecoveryEventType.NETWORK_LOST -> {
+                    stateStore.updateSyncDiagnostics {
+                        it.copy(
+                            state = SyncConnectionState.OFFLINE,
+                            networkAvailable = false,
+                            wifiLanAvailable = false,
+                            activeTransport = "OFFLINE"
+                        )
+                    }
+                }
+                NetworkRecoveryEventType.NETWORK_RESTORED,
+                NetworkRecoveryEventType.WIFI_AVAILABLE,
+                NetworkRecoveryEventType.WIFI_IP_CHANGED -> {
+                    stateStore.resetOutboxBackoff()
+                    stateStore.refreshLocalIpAsync()
+                    stateStore.updateSyncDiagnostics {
+                        it.copy(
+                            state = SyncConnectionState.RECONNECTING,
+                            networkAvailable = evt.hasInternet,
+                            wifiLanAvailable = evt.hasWifi,
+                            localIpAddress = evt.localIp,
+                            lastErrorMessage = ""
+                        )
+                    }
+                    try {
+                        syncClient.stopDiscovery()
+                        syncClient.startDiscovery()
+                    } catch (_: Throwable) {
+                    }
+                    syncNow(pushPolicy = true, pullTelemetry = true)
+                }
+            }
+        }
+    }
+
+    fun handleInAppGuardianAuth(email: String, password: String, isSignUp: Boolean) {
+        scope.launch {
+            isAuthBusy = true
+            inAppAuthMessage = if (isSignUp) "Creating Guardian account..." else "Signing in..."
+            try {
+                val auth = if (isSignUp) {
+                    CloudSyncClient.signUpGuardianWithEmail(email, password)
+                } else {
+                    CloudSyncClient.signInGuardianWithEmail(email, password)
+                }
+                if (!auth.success) {
+                    inAppAuthMessage = auth.message
+                    return@launch
+                }
+                val snap = stateStore.state.value
+                val pubKey = snap.guardianPublicKeySpkiB64.ifBlank {
+                    AsymmetricPolicySigner.getOrCreateGuardianPublicKeySpkiB64()
+                }
+                val boot = CloudSyncClient.bootstrapOrFetchGuardianFamily(
+                    auth = auth,
+                    familyName = snap.familyName,
+                    childName = snap.childName,
+                    guardianPinHash = snap.guardianPinHash,
+                    policyPublicKeySpkiB64 = pubKey
+                )
+                if (boot.success && boot.session != null) {
+                    pendingAuthResult = null
+                    stateStore.applyInAppGuardianSession(boot.session!!)
+                    inAppAuthMessage = boot.message
+                    syncNow(pushPolicy = true, pullTelemetry = false)
+                } else if (boot.emailVerificationRequired) {
+                    pendingAuthResult = auth
+                    inAppAuthMessage = boot.message
+                } else {
+                    inAppAuthMessage = boot.message
+                }
+            } finally {
+                isAuthBusy = false
+            }
+        }
+    }
+
+    fun handleResendVerification() {
+        val pending = pendingAuthResult ?: return
+        scope.launch {
+            isAuthBusy = true
+            try {
+                val res = CloudSyncClient.sendGuardianEmailVerification(pending.idToken)
+                inAppAuthMessage = res.message
+            } finally {
+                isAuthBusy = false
+            }
+        }
+    }
+
+    fun handleRefreshVerification() {
+        val pending = pendingAuthResult ?: return
+        scope.launch {
+            isAuthBusy = true
+            try {
+                val lookup = CloudSyncClient.lookupGuardianAccount(pending.idToken)
+                if (!lookup.success) {
+                    inAppAuthMessage = lookup.message
+                    return@launch
+                }
+                if (!lookup.emailVerified) {
+                    inAppAuthMessage = "Email not verified yet — please click the verification link in your inbox, then tap Refresh."
+                    return@launch
+                }
+                val verifiedAuth = pending.copy(emailVerified = true)
+                val snap = stateStore.state.value
+                val pubKey = snap.guardianPublicKeySpkiB64.ifBlank {
+                    AsymmetricPolicySigner.getOrCreateGuardianPublicKeySpkiB64()
+                }
+                val boot = CloudSyncClient.bootstrapOrFetchGuardianFamily(
+                    auth = verifiedAuth,
+                    familyName = snap.familyName,
+                    childName = snap.childName,
+                    guardianPinHash = snap.guardianPinHash,
+                    policyPublicKeySpkiB64 = pubKey
+                )
+                if (boot.success && boot.session != null) {
+                    pendingAuthResult = null
+                    stateStore.applyInAppGuardianSession(boot.session!!)
+                    inAppAuthMessage = "Email verified & Guardian Cloud active!"
+                    syncNow(pushPolicy = true, pullTelemetry = false)
+                } else {
+                    inAppAuthMessage = boot.message
+                }
+            } finally {
+                isAuthBusy = false
+            }
+        }
+    }
+
+    fun deleteEntireFamilyNow() {
+        val cloud = stateStore.state.value.parentCloudSession
+        scope.launch {
+            isDeletingFamily = true
+            try {
+                var msg = "Local family data deleted."
+                if (cloud != null) {
+                    val res = CloudSyncClient.deleteFamilyInCloud(cloud)
+                    msg = res.message
+                }
+                stateStore.resetFamily()
+                stateStore.setSyncStatus(msg)
+            } finally {
+                isDeletingFamily = false
+            }
+        }
+    }
+
+    fun issueCloudChildPairingSession() {
+        val cloud = stateStore.state.value.parentCloudSession
+        if (cloud == null) {
+            stateStore.setSyncStatus("Sign in with Guardian Email/Password (above) or link FGPARENT2: first to issue a 15-min 256-bit Child pairing QR.", isError = true)
+            return
+        }
+        scope.launch {
+            isSyncing = true
+            try {
+                val res = CloudSyncClient.createPairingSession(
+                    parentSession = cloud,
+                    childId = stateStore.state.value.childId,
+                    childName = stateStore.state.value.childName
+                )
+                res.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
+                val payload = res.payload
+                if (res.success && payload != null) {
+                    stateStore.setActiveChildPairingPayload(payload)
+                    stateStore.setSyncStatus(res.message)
+                } else {
+                    stateStore.setSyncStatus(res.message, isError = true)
+                }
+            } finally {
+                isSyncing = false
+            }
+        }
+    }
+
+    fun connectPeerAndSync(host: String, port: Int) {
+        stateStore.setChildEndpoint(host, port)
+        scope.launch {
+            isSyncing = true
+            try {
+                val ping = syncClient.pingChild(host, port)
+                if (!ping.success) {
+                    stateStore.setSyncStatus("Cannot reach $host:$port (${ping.error})", isError = true)
+                    return@launch
+                }
+                if (!ping.paired) {
+                    stateStore.setSyncStatus("Reached ${ping.childName} at $host:$port — pair the Child phone using QR or 6-digit code first.", isError = true)
+                    return@launch
+                }
+                val latest = stateStore.state.value
+                val pushRes = syncClient.pushPolicyToChild(
+                    hostIp = host,
+                    port = port,
+                    policy = latest.policy,
+                    hmacSecretHex = latest.invite.hmacSecretHex,
+                    familyId = latest.familyId
+                )
+                if (pushRes.success) {
+                    stateStore.markPolicySynced(
+                        pushRes.appliedVersion,
+                        pushRes.receivedVersion,
+                        pushRes.enforcedVersion,
+                        pushRes.message
+                    )
+                } else {
+                    stateStore.setSyncStatus(pushRes.message, isError = true)
+                }
+                val telRes = syncClient.fetchTelemetryFromChild(
+                    hostIp = host,
+                    port = port,
+                    hmacSecretHex = latest.invite.hmacSecretHex,
+                    familyId = latest.familyId
+                )
+                val fetchedTel = telRes.telemetry
+                if (telRes.success && fetchedTel != null) {
+                    stateStore.updateTelemetry(fetchedTel, telRes.message)
+                }
+            } finally {
+                isSyncing = false
+            }
+        }
+    }
+
+    fun revokeChildNow() {
+        val snapshot = stateStore.state.value
+        val host = snapshot.childHostIp
+        val cloud = snapshot.parentCloudSession
+        val cloudDev = snapshot.activeCloudDevice
+        scope.launch {
+            isSyncing = true
+            try {
+                var cloudMsg = ""
+                if (cloud != null && cloudDev != null) {
+                    val revRes = CloudSyncClient.revokeDeviceInCloud(
+                        parentSession = cloud,
+                        deviceId = cloudDev.deviceId,
+                        deviceAuthUid = cloudDev.deviceAuthUid
+                    )
+                    cloudMsg = revRes.message
+                }
+                if (host.isNotBlank()) {
+                    val res = syncClient.revokeChildDevice(
+                        hostIp = host,
+                        port = snapshot.childPort,
+                        hmacSecretHex = snapshot.invite.hmacSecretHex,
+                        familyId = snapshot.familyId
+                    )
+                    val combined = listOf(cloudMsg, res.message).filter { it.isNotBlank() }.joinToString(" · ")
+                    stateStore.clearActiveChildDeviceAfterRevoke(combined.ifBlank { "Device revoked" })
+                } else {
+                    stateStore.clearActiveChildDeviceAfterRevoke(
+                        cloudMsg.ifBlank { "Child device unlinked locally" }
+                    )
+                }
+            } finally {
+                isSyncing = false
+            }
+        }
+    }
+
+    fun handleExtraTimeDecision(req: OfflineExtraTimeRequest, approved: Boolean, minutes: Int) {
+        stateStore.recordLocalExtraTimeGrant(req, approved, minutes)
+        val latest = stateStore.state.value
+        val host = latest.childHostIp
+        scope.launch {
+            isSyncing = true
+            try {
+                publishPendingPolicyIfNeeded()
+                if (host.isNotBlank()) {
+                    val res = syncClient.sendExtraTimeDecision(
+                        hostIp = host,
+                        port = latest.childPort,
+                        requestId = req.requestId,
+                        approved = approved,
+                        packageName = req.packageName,
+                        minutesGranted = minutes,
+                        hmacSecretHex = latest.invite.hmacSecretHex,
+                        familyId = latest.familyId
+                    )
+                    stateStore.setSyncStatus(res.message, isError = !res.success)
+                }
+            } finally {
+                isSyncing = false
+            }
+        }
+    }
+
+    val pendingCount = uiState.telemetry?.pendingRequests?.count { it.status == "PENDING" } ?: 0
+
+    FamilyGuardTheme {
+        if (!uiState.onboardingCompleted) {
+            GuardianOnboardingScreen(
+                defaultFamilyName = uiState.familyName,
+                defaultChildName = uiState.childName,
+                onSwitchRole = onSwitchRole,
+                onComplete = { familyName, pin, childName, ageBand, cloudToken ->
+                    stateStore.completeOnboarding(
+                        familyName = familyName,
+                        guardianPin = pin,
+                        firstChildName = childName,
+                        ageBand = ageBand,
+                        cloudTokenRaw = cloudToken
+                    )
+                }
+            )
+            return@FamilyGuardTheme
+        }
+
+        Scaffold(
+            containerColor = FamilyGuardColors.NeutralBackground,
+            topBar = {
+                ParentTopBar(
+                    title = "${IpLegalNotice.PRODUCT_NAME} v3.0 · ${currentDestination.title}",
+                    selectedChildName = uiState.childName,
+                    onNotificationClick = { currentDestination = ParentDestination.Requests }
+                )
+            },
+            bottomBar = {
+                FamilyGuardParentBottomNav(
+                    currentRoute = currentDestination.route,
+                    pendingRequestsCount = pendingCount,
+                    onNavigate = { currentDestination = it }
+                )
+            }
+        ) { padding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+            ) {
+                MultiChildSwitcherBar(
+                    uiState = uiState,
+                    onSelectChild = { stateStore.selectChild(it) },
+                    onAddChildClick = { showAddChildDialog = true }
+                )
+
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    when (currentDestination) {
+                        ParentDestination.Home -> ParentHomeScreen(
+                            uiState = uiState,
+                            isSyncing = isSyncing,
+                            onSyncNow = { syncNow(pushPolicy = true, pullTelemetry = true) },
+                            onToggleInstantLock = { locked ->
+                                stateStore.toggleInstantLock(locked)
+                                syncNow(pushPolicy = true, pullTelemetry = true)
+                            },
+                            onGrantDirectBonus = { mins ->
+                                stateStore.grantDirectBonus(mins)
+                                syncNow(pushPolicy = true, pullTelemetry = true)
+                            },
+                            onOpenPolicyHistory = { showPolicyHistoryDialog = true },
+                            onGoToDevices = { currentDestination = ParentDestination.Devices },
+                            onGoToRules = { currentDestination = ParentDestination.Rules },
+                            onGoToAudit = { currentDestination = ParentDestination.Settings }
+                        )
+
+                        ParentDestination.Devices -> ParentDevicesScreen(
+                            uiState = uiState,
+                            discoveredPeers = discoveredPeers,
+                            isDiscovering = isDiscovering,
+                            isSyncing = isSyncing,
+                            isAuthBusy = isAuthBusy,
+                            inAppAuthMessage = inAppAuthMessage,
+                            awaitingEmailVerification = pendingAuthResult != null,
+                            onInAppAuth = { email, pwd, isSignUp -> handleInAppGuardianAuth(email, pwd, isSignUp) },
+                            onResendVerification = { handleResendVerification() },
+                            onRefreshVerification = { handleRefreshVerification() },
+                            onRegenerateInvite = { stateStore.regeneratePairingInvite() },
+                            onIssueCloudChildPairing = { issueCloudChildPairingSession() },
+                            onRefreshDiscovery = {
+                                syncClient.stopDiscovery()
+                                syncClient.startDiscovery()
+                            },
+                            onConnectPeer = { host, port -> connectPeerAndSync(host, port) },
+                            onRevokeChild = { revokeChildNow() },
+                            onLinkCloudToken = { raw ->
+                                val ok = stateStore.applyCloudToken(raw)
+                                if (ok) {
+                                    syncNow(pushPolicy = false, pullTelemetry = false)
+                                }
+                                ok
+                            }
+                        )
+
+                        ParentDestination.Rules -> ParentRulesScreen(
+                            uiState = uiState,
+                            isSyncing = isSyncing,
+                            onUpdateDailyLimit = { stateStore.updateDailyLimit(it) },
+                            onUpdateBedtime = { en, wkS, wkE, wkndS, wkndE ->
+                                stateStore.updateBedtime(en, wkS, wkE, wkndS, wkndE)
+                            },
+                            onUpdateCategoryLimit = { cat, mins ->
+                                stateStore.updateCategoryLimit(cat, mins)
+                            },
+                            onUpsertAppRule = { pkg, name, cat, mins, blocked ->
+                                stateStore.upsertAppRule(pkg, name, cat, mins, blocked)
+                            },
+                            onToggleVpnFilter = { stateStore.toggleVpnFilter(it) },
+                            onToggleWebCategory = { cat, blk -> stateStore.toggleWebCategory(cat, blk) },
+                            onAddBlockedDomain = { stateStore.addCustomBlockedDomain(it) },
+                            onRemoveBlockedDomain = { stateStore.removeCustomBlockedDomain(it) },
+                            onAddAllowedDomain = { stateStore.addCustomAllowedDomain(it) },
+                            onRemoveAllowedDomain = { stateStore.removeCustomAllowedDomain(it) },
+                            onPushPolicy = { syncNow(pushPolicy = true, pullTelemetry = true) },
+                            onShowPolicyQr = { showPolicyQrDialog = true }
+                        )
+
+                        ParentDestination.Requests -> ParentRequestsScreen(
+                            uiState = uiState,
+                            isSyncing = isSyncing,
+                            onRefresh = { syncNow(pushPolicy = false, pullTelemetry = true) },
+                            onApprove = { req, mins -> handleExtraTimeDecision(req, true, mins) },
+                            onReject = { req -> handleExtraTimeDecision(req, false, 0) }
+                        )
+
+                        ParentDestination.Settings -> ParentSettingsScreen(
+                            uiState = uiState,
+                            isDeletingFamily = isDeletingFamily,
+                            onUpdateNames = { fam, child -> stateStore.updateProfileNames(fam, child) },
+                            onUpdateGuardianPin = { pin ->
+                                stateStore.updateGuardianPin(pin)
+                                syncNow(pushPolicy = true, pullTelemetry = false)
+                            },
+                            onRemoveActiveChild = { stateStore.removeChild(uiState.selectedChildId) },
+                            onExportPrivacyJson = { stateStore.exportPrivacyJson() },
+                            onDeleteEntireFamily = { deleteEntireFamilyNow() },
+                            onResetFamily = { stateStore.resetFamily() },
+                            onShowAbout = { showAboutDialog = true },
+                            onSwitchRole = onSwitchRole
+                        )
+                    }
+                }
+            }
+        }
+
+        if (showPolicyQrDialog) {
+            SignedPolicyQrDialog(
+                uiState = uiState,
+                onDismiss = { showPolicyQrDialog = false }
+            )
+        }
+
+        if (showPolicyHistoryDialog) {
+            PolicyHistoryDialog(
+                childName = uiState.childName,
+                currentVersion = uiState.policy.version,
+                history = uiState.policyHistory.filter { it.childId == uiState.childId || it.childId.isBlank() },
+                onDismiss = { showPolicyHistoryDialog = false },
+                onRestore = { entry ->
+                    stateStore.rollbackToRevision(entry)
+                    showPolicyHistoryDialog = false
+                    syncNow(pushPolicy = true, pullTelemetry = false)
+                }
+            )
+        }
+
+        if (showAddChildDialog) {
+            AddChildProfileDialog(
+                onDismiss = { showAddChildDialog = false },
+                onAdd = { name, band ->
+                    stateStore.addChildProfile(name, band)
+                    showAddChildDialog = false
+                }
+            )
+        }
+
+        // FG30-FR-013 Multi-Guardian Policy Conflict Resolution Dialog
+        val conflictRemote = uiState.pendingConflictRemotePolicy
+        if (conflictRemote != null) {
+            AlertDialog(
+                onDismissRequest = { },
+                title = {
+                    Text(
+                        text = "Policy Version Conflict Detected",
+                        fontWeight = FontWeight.Bold,
+                        color = FamilyGuardColors.ErrorText
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Another Guardian device or the Web Console published Cloud policy v${conflictRemote.version} while this phone had local draft v${uiState.policy.version}.",
+                            fontSize = 13.sp,
+                            color = FamilyGuardColors.BodyText
+                        )
+                        Text(
+                            text = "Cloud v${conflictRemote.version}: Daily ${conflictRemote.dailyTotalLimitMinutes}m · Lock ${if (conflictRemote.instantLockActive) "ON" else "OFF"}\nLocal v${uiState.policy.version}: Daily ${uiState.policy.dailyTotalLimitMinutes}m · Lock ${if (uiState.policy.instantLockActive) "ON" else "OFF"}",
+                            fontSize = 12.sp,
+                            color = FamilyGuardColors.SecondaryText
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            stateStore.prepareConflictForceOverwrite()
+                            scope.launch { publishPendingPolicyIfNeeded(forceOverwrite = true) }
+                        }
+                    ) {
+                        Text("Overwrite Cloud")
+                    }
+                },
+                dismissButton = {
+                    OutlinedButton(onClick = { stateStore.resolveConflictUseCloud() }) {
+                        Text("Rebase to Cloud")
+                    }
+                }
+            )
+        }
+
+        if (showAboutDialog) {
+            AboutLegalDialog(onDismiss = { showAboutDialog = false })
+        }
+    }
+}
+
+@Composable
+private fun GuardianOnboardingScreen(
+    defaultFamilyName: String,
+    defaultChildName: String,
+    onSwitchRole: () -> Unit,
+    onComplete: (familyName: String, guardianPin: String, childName: String, ageBand: String, cloudToken: String?) -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    var familyName by remember { mutableStateOf(defaultFamilyName) }
+    var guardianPin by remember { mutableStateOf("") }
+    var childName by remember { mutableStateOf(defaultChildName) }
+    var selectedAgeBand by remember { mutableStateOf("9_TO_12") }
+    var cloudTokenInput by remember { mutableStateOf("") }
+    var dpdpAccepted by remember { mutableStateOf(false) }
+
+    val pinValid = guardianPin.length in 4..6
+    val canProceed = familyName.isNotBlank() && childName.isNotBlank() && pinValid && dpdpAccepted
+
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = FamilyGuardColors.NeutralBackground
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.PrimaryNavy)
+                ) {
+                    Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "${IpLegalNotice.PRODUCT_NAME} v3.0 Parent Setup",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                        Text(
+                            text = "Zero-Cost Starter Tier Hybrid Controls • Direct In-App Auth • DPDP Act 2023 Compliant",
+                            fontSize = 12.sp,
+                            color = Color(0xFFCBD5E1)
+                        )
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("1. Guardian & Anti-Tamper PIN", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                        OutlinedTextField(
+                            value = familyName,
+                            onValueChange = { familyName = it },
+                            label = { Text("Family Name") },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = guardianPin,
+                            onValueChange = { guardianPin = it.filter { ch -> ch.isDigit() }.take(6) },
+                            label = { Text("Guardian Anti-Tamper PIN (4–6 digits)") },
+                            placeholder = { Text("e.g. 2468") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true
+                        )
+                        Text(
+                            text = "Stored as salted SHA-256 hash. Required on the Child phone before pausing VPN Shield, stopping monitoring, or unpairing.",
+                            fontSize = 11.sp,
+                            color = FamilyGuardColors.SecondaryText
+                        )
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("2. First Child Profile & Age Band", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                        OutlinedTextField(
+                            value = childName,
+                            onValueChange = { childName = it },
+                            label = { Text("Child Display Name") },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true
+                        )
+                        Text("Select DPDP Age Band (auto-sets safe bedtime & category defaults):", fontSize = 12.sp, color = FamilyGuardColors.SecondaryText)
+                        AGE_BAND_OPTIONS.forEach { (code, label) ->
+                            val selected = selectedAgeBand == code
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) FamilyGuardColors.AccentBlueSubtle else FamilyGuardColors.NeutralBackground)
+                                    .border(
+                                        width = if (selected) 1.5.dp else 1.dp,
+                                        color = if (selected) FamilyGuardColors.AccentBlue else FamilyGuardColors.DividerBorder,
+                                        shape = RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable { selectedAgeBand = code }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(label, fontSize = 12.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal, color = FamilyGuardColors.PrimaryNavy)
+                                if (selected) {
+                                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = FamilyGuardColors.AccentBlue, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("3. Optional Web Cloud Console Link", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                        Text(
+                            text = "Paste a FGCLOUD2 token from the FamilyGuard Web Console for cross-network Firebase sync, or leave blank to start in Offline LAN mode.",
+                            fontSize = 11.sp,
+                            color = FamilyGuardColors.SecondaryText
+                        )
+                        OutlinedTextField(
+                            value = cloudTokenInput,
+                            onValueChange = { cloudTokenInput = it },
+                            label = { Text("Guardian FGPARENT2: Token (Optional)") },
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 2
+                        )
+                        TextButton(
+                            onClick = {
+                                val pasted = clipboard.getText()?.text.orEmpty()
+                                if (pasted.isNotBlank()) cloudTokenInput = pasted
+                            }
+                        ) {
+                            Text("Paste from Clipboard")
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("4. DPDP Act 2023 Verifiable Parental Consent", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                        Text(
+                            text = "FamilyGuard uses transparent, zero-TLS-decryption DNS filtering and local app-usage metering strictly for child digital safety. No keylogging, no SMS/call reading, and no hidden surveillance.",
+                            fontSize = 12.sp,
+                            color = FamilyGuardColors.SecondaryText
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { dpdpAccepted = !dpdpAccepted },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(checked = dpdpAccepted, onCheckedChange = { dpdpAccepted = it })
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "I confirm I am the parent or lawful guardian and grant verifiable consent under DPDP Act 2023.",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = FamilyGuardColors.PrimaryNavy
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                onComplete(
+                                    familyName,
+                                    guardianPin,
+                                    childName,
+                                    selectedAgeBand,
+                                    cloudTokenInput.trim().takeIf {
+                                        it.startsWith("FGPARENT2:") || it.startsWith("FGCLOUD2:")
+                                    }
+                                )
+                            },
+                            enabled = canProceed,
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.AccentBlue)
+                        ) {
+                            Text("Complete Guardian Onboarding", fontWeight = FontWeight.Bold, color = Color.White)
+                        }
+
+                        OutlinedButton(
+                            onClick = onSwitchRole,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Switch Device Mode (Parent / Child)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MultiChildSwitcherBar(
+    uiState: ParentAppUiState,
+    onSelectChild: (String) -> Unit,
+    onAddChildClick: () -> Unit
+) {
+    Surface(
+        color = FamilyGuardColors.SurfaceWhite,
+        shadowElevation = 1.dp
+    ) {
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            items(uiState.children) { child ->
+                val selected = child.childId == uiState.selectedChildId
+                FilterChip(
+                    selected = selected,
+                    onClick = { onSelectChild(child.childId) },
+                    label = {
+                        Text(
+                            text = "${child.displayName} (${child.ageBand.replace("_", " ")})",
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Person,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                )
+            }
+            item {
+                AssistChip(
+                    onClick = onAddChildClick,
+                    label = { Text("Add Child", fontSize = 12.sp) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = "Add Child",
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddChildProfileDialog(
+    onDismiss: () -> Unit,
+    onAdd: (name: String, ageBand: String) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var ageBand by remember { mutableStateOf("9_TO_12") }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+        ) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Add Child Profile", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = FamilyGuardColors.PrimaryNavy)
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Child Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text("DPDP Age Band", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = FamilyGuardColors.PrimaryNavy)
+                AGE_BAND_OPTIONS.forEach { (code, label) ->
+                    val selected = ageBand == code
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) FamilyGuardColors.AccentBlueSubtle else FamilyGuardColors.NeutralBackground)
+                            .clickable { ageBand = code }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(label, fontSize = 11.sp, color = FamilyGuardColors.PrimaryNavy)
+                        if (selected) {
+                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = FamilyGuardColors.AccentBlue, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = { onAdd(name, ageBand) },
+                        enabled = name.isNotBlank(),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Create")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ParentHomeScreen(
+    uiState: ParentAppUiState,
+    isSyncing: Boolean,
+    onSyncNow: () -> Unit,
+    onToggleInstantLock: (Boolean) -> Unit,
+    onGrantDirectBonus: (Int) -> Unit,
+    onOpenPolicyHistory: () -> Unit,
+    onGoToDevices: () -> Unit,
+    onGoToRules: () -> Unit,
+    onGoToAudit: () -> Unit
+) {
+    val tel = uiState.telemetry
+    val policy = uiState.policy
+    val latestCriticalAlert = uiState.auditLogs.firstOrNull { it.severity == "CRITICAL" }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        if (uiState.isPrivateDnsRiskActive) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFEF3C7))
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFB45309))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Private DNS Bypass Risk Detected",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFB45309)
+                            )
+                            Text(
+                                text = "Android Private DNS is enabled on ${uiState.childName}'s phone and may bypass local UDP 53 web filtering.",
+                                fontSize = 11.sp,
+                                color = Color(0xFF92400E)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (uiState.isHeartbeatMissing) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.ErrorSurface)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = FamilyGuardColors.ErrorText)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Child Heartbeat Missing (>10 min)",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = FamilyGuardColors.ErrorText
+                            )
+                            Text(
+                                text = "Child device may be offline, powered off, or restricted by OEM battery optimization.",
+                                fontSize = 11.sp,
+                                color = FamilyGuardColors.ErrorText
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (latestCriticalAlert != null) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.ErrorSurface)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onGoToAudit() }
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = FamilyGuardColors.ErrorText)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Security / Tamper Alert: ${latestCriticalAlert.action}",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = FamilyGuardColors.ErrorText
+                            )
+                            Text(
+                                text = "${latestCriticalAlert.details} · Tap to view Audit Log",
+                                fontSize = 11.sp,
+                                color = FamilyGuardColors.ErrorText
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Connectivity vs Policy Lifecycle Header Card
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = uiState.childName,
+                                style = MaterialTheme.typography.titleLarge,
+                                color = FamilyGuardColors.PrimaryNavy,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Connectivity: ${uiState.connectivityLabel}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = FamilyGuardColors.AccentBlue
+                            )
+                            Text(
+                                text = "Policy Lifecycle: Published v${policy.version} · Received v${uiState.receivedPolicyVersion} · Enforced v${uiState.enforcedPolicyVersion}",
+                                fontSize = 11.sp,
+                                color = FamilyGuardColors.SecondaryText
+                            )
+                            Text(
+                                text = "Mode: ${uiState.activeProvisioningMode.replace("_", " ")}",
+                                fontSize = 11.sp,
+                                color = FamilyGuardColors.MutedText
+                            )
+                        }
+                        StatusChip(status = uiState.enforcementStatus)
+                    }
+
+                    val diag = uiState.syncDiagnostics
+                    val diagColor = when (diag.state) {
+                        SyncConnectionState.IN_SYNC -> FamilyGuardColors.StatusEnforcedText
+                        SyncConnectionState.CONNECTED_SYNCING, SyncConnectionState.RECONNECTING -> FamilyGuardColors.AccentBlue
+                        SyncConnectionState.OFFLINE, SyncConnectionState.SYNC_FAILED, SyncConnectionState.CONFLICT -> FamilyGuardColors.ErrorText
+                    }
+                    Text(
+                        text = "Sync State: ${diag.state.label} (${diag.activeTransport}) · Outbox: ${diag.pendingOutboxCount} pending",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = diagColor
+                    )
+                    Text(
+                        text = uiState.syncStatusMessage,
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.SecondaryText,
+                        fontWeight = FontWeight.Medium
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onSyncNow,
+                            enabled = !isSyncing,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.AccentBlue)
+                        ) {
+                            if (isSyncing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = Color.White,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isSyncing) "Syncing..." else "Sync Now", fontSize = 12.sp)
+                        }
+
+                        OutlinedButton(
+                            onClick = onOpenPolicyHistory,
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("History", fontSize = 12.sp)
+                        }
+
+                        OutlinedButton(
+                            onClick = onGoToDevices,
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Devices", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Emergency Instant Lock Card
+        item {
+            val locked = policy.instantLockActive
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (locked) FamilyGuardColors.ErrorSurface else FamilyGuardColors.PrimaryNavy
+                )
+            ) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = if (locked) Icons.Default.Lock else Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = if (locked) FamilyGuardColors.ErrorText else Color.White
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (locked) "INSTANT LOCK IS ACTIVE" else "Guardian Instant Lock",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (locked) FamilyGuardColors.ErrorText else Color.White
+                        )
+                    }
+                    Text(
+                        text = if (locked) {
+                            "Child phone is locked via Lock Shield overlay (emergency dialer always permitted)."
+                        } else {
+                            "Immediately lock ${uiState.childName}'s phone screen for dinner, homework, or bedtime."
+                        },
+                        fontSize = 12.sp,
+                        color = if (locked) FamilyGuardColors.ErrorText else Color(0xFFCBD5E1)
+                    )
+                    Button(
+                        onClick = { onToggleInstantLock(!locked) },
+                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (locked) FamilyGuardColors.SuccessText else FamilyGuardColors.ErrorText
+                        )
+                    ) {
+                        Text(
+                            text = if (locked) "Unlock Child Phone Now" else "Lock Child Phone Instantly",
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+        }
+
+        // Direct Spontaneous Bonus Grants Card
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Direct Bonus Screen Time (Monotonic Timer)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = FamilyGuardColors.PrimaryNavy
+                    )
+                    Text(
+                        text = "Reward ${uiState.childName} instantly without waiting for a request. Tamper-proof countdown uses hardware uptime.",
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.SecondaryText
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(15, 30, 60).forEach { mins ->
+                            OutlinedButton(
+                                onClick = { onGrantDirectBonus(mins) },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("+${mins}m", fontWeight = FontWeight.Bold, color = FamilyGuardColors.AccentBlue)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Daily Screen Time & Bedtime Summary
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Daily Budget & Bedtime",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = FamilyGuardColors.PrimaryNavy
+                        )
+                        TextButton(onClick = onGoToRules) {
+                            Text("Edit Rules")
+                        }
+                    }
+                    UsageProgressBar(
+                        usedMinutes = tel?.todayTotalUsedMinutes ?: 0,
+                        limitMinutes = policy.dailyTotalLimitMinutes
+                    )
+                    Text(
+                        text = if (policy.bedtimeEnabled) {
+                            "Bedtime ON • Weekdays ${policy.bedtimeWeekdayStart}–${policy.bedtimeWeekdayEnd} • Weekends ${policy.bedtimeWeekendStart}–${policy.bedtimeWeekendEnd}"
+                        } else {
+                            "Bedtime schedule disabled"
+                        },
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.SecondaryText
+                    )
+                    if (tel != null) {
+                        Text(
+                            text = "Battery: ${tel.batteryPercent}% • Child Applied Policy: v${tel.appliedPolicyVersion}",
+                            fontSize = 12.sp,
+                            color = FamilyGuardColors.SecondaryText
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            MetricCard(
+                title = "Local DNS Web Shield (Zero TLS Decryption)",
+                value = if (tel != null) "${tel.dnsQueriesBlocked} Blocked / ${tel.dnsQueriesIntercepted} DNS" else "Awaiting Sync",
+                subtitle = when {
+                    tel == null -> "Connect Child phone on Devices tab and tap Sync Now"
+                    tel.vpnRunning -> "VPN Filter ACTIVE on Child phone (${policy.customBlockedDomains.size} custom domains blocked)"
+                    else -> "VPN Filter PAUSED — tap Enable VPN on Child phone"
+                },
+                freshnessTimestamp = if (uiState.lastSyncedAtMillis != null) "Auto-Sync Active" else "Not synced yet"
+            )
+        }
+
+        // Permission Health Readout (including Battery Optimization)
+        if (tel != null) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Child OS Permission Health (${tel.deviceName})",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = FamilyGuardColors.PrimaryNavy
+                        )
+                        PermissionStatusLine("Usage Access (App & Category Quotas)", tel.usageAccessGranted)
+                        PermissionStatusLine("Display Over Apps (Lock Overlay)", tel.overlayGranted)
+                        PermissionStatusLine("Local VPN Web Shield", tel.vpnRunning)
+                        PermissionStatusLine("Battery Optimization Exempt", tel.batteryUnoptimized)
+                    }
+                }
+            }
+
+            if (tel.topAppsUsage.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "Child Real App Usage Today",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = FamilyGuardColors.PrimaryNavy
+                    )
+                }
+                items(tel.topAppsUsage.take(6)) { app ->
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(app.appName, fontWeight = FontWeight.SemiBold, color = FamilyGuardColors.PrimaryNavy)
+                                Text("${app.category} • ${app.packageName}", fontSize = 11.sp, color = FamilyGuardColors.MutedText)
+                            }
+                            Text(
+                                text = "${app.usedMinutesToday} min",
+                                fontWeight = FontWeight.Bold,
+                                color = FamilyGuardColors.AccentBlue
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionStatusLine(label: String, granted: Boolean) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(FamilyGuardColors.NeutralBackground, RoundedCornerShape(8.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, fontSize = 13.sp, color = FamilyGuardColors.BodyText)
+        Text(
+            text = if (granted) "GRANTED" else "MISSING",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (granted) FamilyGuardColors.StatusEnforcedText else FamilyGuardColors.ErrorText
+        )
+    }
+}
+
+@Composable
+private fun ParentDevicesScreen(
+    uiState: ParentAppUiState,
+    discoveredPeers: List<DiscoveredChildPeer>,
+    isDiscovering: Boolean,
+    isSyncing: Boolean,
+    isAuthBusy: Boolean,
+    inAppAuthMessage: String?,
+    awaitingEmailVerification: Boolean,
+    onInAppAuth: (email: String, password: String, isSignUp: Boolean) -> Unit,
+    onResendVerification: () -> Unit,
+    onRefreshVerification: () -> Unit,
+    onRegenerateInvite: () -> Unit,
+    onIssueCloudChildPairing: () -> Unit,
+    onRefreshDiscovery: () -> Unit,
+    onConnectPeer: (hostIp: String, port: Int) -> Unit,
+    onRevokeChild: () -> Unit,
+    onLinkCloudToken: (String) -> Boolean
+) {
+    val clipboard = LocalClipboardManager.current
+    var manualIp by remember(uiState.childHostIp) { mutableStateOf(uiState.childHostIp) }
+    var manualPort by remember(uiState.childPort) { mutableStateOf(uiState.childPort.toString()) }
+    var cloudTokenInput by remember { mutableStateOf("") }
+    var cloudTokenError by remember { mutableStateOf<String?>(null) }
+    var showRevokeConfirm by remember { mutableStateOf(false) }
+    var authEmail by remember { mutableStateOf(uiState.parentCloudSession?.email ?: "") }
+    var authPassword by remember { mutableStateOf("") }
+
+    val qrString = remember(uiState.invite) { uiState.invite.toQrString() }
+    val qrBitmap = remember(qrString) { QrCodeGenerator.generateQrBitmap(qrString, 560) }
+
+    val cloudChildPair = uiState.activeChildPairingPayload
+    val cloudChildQrStr = remember(cloudChildPair) { cloudChildPair?.toQrString() }
+    val cloudChildQrBmp = remember(cloudChildQrStr) {
+        cloudChildQrStr?.let { QrCodeGenerator.generateQrBitmap(it, 560) }
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        // Rev 1.2 Direct In-App Guardian Auth + 256-Bit Single-Use Child Pairing Issuer
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Guardian Cloud Account (Zero Web Console Required)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = FamilyGuardColors.PrimaryNavy
+                    )
+                    val cloud = uiState.parentCloudSession
+                    if (cloud != null) {
+                        Text(
+                            text = "CONNECTED · ${cloud.email.ifBlank { cloud.projectId }} · ${cloud.familyName}${if (cloud.refreshToken.isNotBlank()) " · Auto-Refresh Active" else ""}",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = FamilyGuardColors.StatusEnforcedText
+                        )
+                        Text(
+                            text = "ECDSA P-256 Policy Key: ${uiState.guardianPublicKeySpkiB64.take(20)}... · Publishes signed policies to Starter Tier Firestore & encrypted LAN.",
+                            fontSize = 11.sp,
+                            color = FamilyGuardColors.SecondaryText
+                        )
+                        Button(
+                            onClick = onIssueCloudChildPairing,
+                            enabled = !isSyncing,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.AccentBlue)
+                        ) {
+                            Text("Generate 15-Min 256-Bit Child Pairing QR (FGCHILD30)")
+                        }
+
+                        if (cloudChildPair != null && cloudChildQrBmp != null) {
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Isolated 256-Bit Child Pairing QR (Expires in 15m)",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = FamilyGuardColors.PrimaryNavy
+                                )
+                                Text(
+                                    text = "Single-use proof-of-secret code: ${cloudChildPair.sixDigitCode} · Zero Guardian credentials included",
+                                    fontSize = 11.sp,
+                                    color = FamilyGuardColors.SecondaryText
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(210.dp)
+                                        .border(2.dp, FamilyGuardColors.AccentBlue, RoundedCornerShape(12.dp))
+                                        .padding(8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Image(
+                                        bitmap = cloudChildQrBmp.asImageBitmap(),
+                                        contentDescription = "Isolated Child Cloud Pairing QR",
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { clipboard.setText(AnnotatedString(cloudChildQrStr!!)) }
+                                ) {
+                                    Text("Copy FGCHILD30 Token", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "Sign in or create your Guardian account directly inside this app to enable cross-network Cloud Sync and 256-bit Child QR pairing (no Web Console required).",
+                            fontSize = 12.sp,
+                            color = FamilyGuardColors.SecondaryText
+                        )
+                        OutlinedTextField(
+                            value = authEmail,
+                            onValueChange = { authEmail = it },
+                            label = { Text("Guardian Email") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = authPassword,
+                            onValueChange = { authPassword = it },
+                            label = { Text("Password (6+ chars)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onInAppAuth(authEmail, authPassword, false) },
+                                enabled = authEmail.contains("@") && authPassword.length >= 6 && !isAuthBusy,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(if (isAuthBusy) "Working..." else "Sign In", fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { onInAppAuth(authEmail, authPassword, true) },
+                                enabled = authEmail.contains("@") && authPassword.length >= 6 && !isAuthBusy,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Create Account", fontSize = 12.sp)
+                            }
+                        }
+                        if (awaitingEmailVerification) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = onResendVerification,
+                                    enabled = !isAuthBusy,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Resend Verification", fontSize = 11.sp)
+                                }
+                                Button(
+                                    onClick = onRefreshVerification,
+                                    enabled = !isAuthBusy,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("I Verified · Refresh", fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                    if (!inAppAuthMessage.isNullOrBlank()) {
+                        Text(
+                            text = inAppAuthMessage,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = FamilyGuardColors.AccentBlue
+                        )
+                    }
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                    Text(
+                        text = "Optional: Link via Web Console FGPARENT2: Token",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = FamilyGuardColors.SecondaryText
+                    )
+                    OutlinedTextField(
+                        value = cloudTokenInput,
+                        onValueChange = {
+                            cloudTokenInput = it
+                            cloudTokenError = null
+                        },
+                        label = { Text("Paste Guardian FGPARENT2: Token") },
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 2
+                    )
+                    if (cloudTokenError != null) {
+                        Text(cloudTokenError!!, fontSize = 11.sp, color = FamilyGuardColors.ErrorText)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                val pasted = clipboard.getText()?.text.orEmpty()
+                                if (pasted.isNotBlank()) cloudTokenInput = pasted
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Paste", fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = {
+                                val ok = onLinkCloudToken(cloudTokenInput)
+                                if (ok) {
+                                    cloudTokenInput = ""
+                                    cloudTokenError = null
+                                } else {
+                                    cloudTokenError = "Invalid token. Copy FGPARENT2: from Web Console → Link Parent Android."
+                                }
+                            },
+                            enabled = cloudTokenInput.isNotBlank(),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Link Guardian Cloud", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pairing QR & 6-Digit PIN Card
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Pair ${uiState.childName}'s Phone (LAN / QR)",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = FamilyGuardColors.PrimaryNavy,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Scan this QR code in the FamilyGuard Child app (includes Guardian Anti-Tamper PIN hash), OR enter the 6-digit code.",
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.SecondaryText
+                    )
+
+                    if (qrBitmap != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(220.dp)
+                                .border(2.dp, FamilyGuardColors.DividerBorder, RoundedCornerShape(12.dp))
+                                .padding(8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                bitmap = qrBitmap.asImageBitmap(),
+                                contentDescription = "Parent Pairing QR Code",
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "6-Digit Pairing Code",
+                        fontSize = 11.sp,
+                        color = FamilyGuardColors.SecondaryText
+                    )
+                    Text(
+                        text = uiState.invite.pairingCode,
+                        fontSize = 32.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 6.sp,
+                        color = FamilyGuardColors.PrimaryNavy
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { clipboard.setText(AnnotatedString(qrString)) },
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Copy FG1 Token", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = onRegenerateInvite,
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("New Code", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Auto-Discovered Child Devices via NsdManager
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Nearby Child Phones (Wi-Fi / Hotspot)",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = FamilyGuardColors.PrimaryNavy
+                            )
+                            Text(
+                                text = if (isDiscovering) "Scanning local network (_familyguard._tcp.)..." else "Discovery paused",
+                                fontSize = 11.sp,
+                                color = FamilyGuardColors.SecondaryText
+                            )
+                        }
+                        TextButton(onClick = onRefreshDiscovery) {
+                            Text("Rescan")
+                        }
+                    }
+
+                    if (discoveredPeers.isEmpty()) {
+                        Text(
+                            text = "No Child peers auto-discovered yet. Ensure Child app is paired & running on the same Wi-Fi or mobile hotspot, or enter its IP below.",
+                            fontSize = 12.sp,
+                            color = FamilyGuardColors.MutedText
+                        )
+                    } else {
+                        discoveredPeers.forEach { peer ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(FamilyGuardColors.NeutralBackground, RoundedCornerShape(10.dp))
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(peer.serviceName, fontWeight = FontWeight.SemiBold, color = FamilyGuardColors.PrimaryNavy)
+                                    Text("${peer.hostIp}:${peer.port}", fontSize = 12.sp, color = FamilyGuardColors.AccentBlue)
+                                }
+                                Button(
+                                    onClick = { onConnectPeer(peer.hostIp, peer.port) },
+                                    enabled = !isSyncing,
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text("Connect", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Manual IP Fallback & Remote Revoke
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Manual LAN IP Connection",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = FamilyGuardColors.PrimaryNavy
+                    )
+                    Text(
+                        text = "Check the Child app's 'LAN Peer Endpoint' line (e.g., 192.168.43.101:8765) and enter it here.",
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.SecondaryText
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = manualIp,
+                            onValueChange = { manualIp = it },
+                            label = { Text("Child IP Address") },
+                            placeholder = { Text("192.168.1.42") },
+                            modifier = Modifier.weight(2f),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = manualPort,
+                            onValueChange = { manualPort = it.filter { ch -> ch.isDigit() }.take(5) },
+                            label = { Text("Port") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            val port = manualPort.toIntOrNull() ?: OfflineCryptoHelper.PEER_SYNC_PORT
+                            onConnectPeer(manualIp, port)
+                        },
+                        enabled = manualIp.isNotBlank() && !isSyncing,
+                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Test Ping & Sync Now")
+                    }
+
+                    if (uiState.childHostIp.isNotBlank() || uiState.telemetry != null) {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        OutlinedButton(
+                            onClick = { showRevokeConfirm = true },
+                            enabled = !isSyncing,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = null, tint = FamilyGuardColors.ErrorText, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Remote Revoke & Unpair Child Device", color = FamilyGuardColors.ErrorText)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showRevokeConfirm) {
+        AlertDialog(
+            onDismissRequest = { showRevokeConfirm = false },
+            title = { Text("Revoke Child Device?") },
+            text = {
+                Text("This sends an authenticated HMAC-SHA256 revoke command to ${uiState.childName}'s phone, stops local enforcement, and unlinks the device.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showRevokeConfirm = false
+                        onRevokeChild()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.ErrorText)
+                ) {
+                    Text("Revoke Now", color = Color.White)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showRevokeConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ParentRulesScreen(
+    uiState: ParentAppUiState,
+    isSyncing: Boolean,
+    onUpdateDailyLimit: (Int) -> Unit,
+    onUpdateBedtime: (enabled: Boolean, wkStart: String, wkEnd: String, wkndStart: String, wkndEnd: String) -> Unit,
+    onUpdateCategoryLimit: (category: String, minutes: Int) -> Unit,
+    onUpsertAppRule: (packageName: String, appName: String, category: String, limitMinutes: Int?, blocked: Boolean) -> Unit,
+    onToggleVpnFilter: (Boolean) -> Unit,
+    onToggleWebCategory: (String, Boolean) -> Unit,
+    onAddBlockedDomain: (String) -> Unit,
+    onRemoveBlockedDomain: (String) -> Unit,
+    onAddAllowedDomain: (String) -> Unit,
+    onRemoveAllowedDomain: (String) -> Unit,
+    onPushPolicy: () -> Unit,
+    onShowPolicyQr: () -> Unit
+) {
+    val policy = uiState.policy
+    var dailySlider by remember(policy.dailyTotalLimitMinutes) {
+        mutableFloatStateOf(policy.dailyTotalLimitMinutes.toFloat())
+    }
+    var bedtimeEnabled by remember(policy.bedtimeEnabled) { mutableStateOf(policy.bedtimeEnabled) }
+    var wkStart by remember(policy.bedtimeWeekdayStart) { mutableStateOf(policy.bedtimeWeekdayStart) }
+    var wkEnd by remember(policy.bedtimeWeekdayEnd) { mutableStateOf(policy.bedtimeWeekdayEnd) }
+    var wkndStart by remember(policy.bedtimeWeekendStart) { mutableStateOf(policy.bedtimeWeekendStart) }
+    var wkndEnd by remember(policy.bedtimeWeekendEnd) { mutableStateOf(policy.bedtimeWeekendEnd) }
+
+    var appSearch by remember { mutableStateOf("") }
+    var customPkg by remember { mutableStateOf("") }
+    var customAppLabel by remember { mutableStateOf("") }
+    var customLimitInput by remember { mutableStateOf("15") }
+    var domainBlockInput by remember { mutableStateOf("") }
+    var domainAllowInput by remember { mutableStateOf("") }
+
+    // Merge real installed apps reported by Child telemetry with existing policy rules
+    val mergedApps = remember(policy.appRules, uiState.telemetry?.installedApps, appSearch) {
+        val byPkg = LinkedHashMap<String, MergedPickerApp>()
+        policy.appRules.forEach { rule ->
+            byPkg[rule.packageName] = MergedPickerApp(
+                packageName = rule.packageName,
+                appName = rule.appName,
+                category = rule.category,
+                dailyLimitMinutes = rule.dailyLimitMinutes,
+                blocked = rule.blocked,
+                installedOnChild = false,
+                usedMinutesToday = 0
+            )
+        }
+        uiState.telemetry?.installedApps?.forEach { inst ->
+            val existing = byPkg[inst.packageName]
+            if (existing != null) {
+                byPkg[inst.packageName] = existing.copy(
+                    appName = inst.appName.ifBlank { existing.appName },
+                    category = if (existing.category == "APP" || existing.category == "GENERAL") inst.category else existing.category,
+                    installedOnChild = true,
+                    usedMinutesToday = inst.usedMinutesToday
+                )
+            } else {
+                byPkg[inst.packageName] = MergedPickerApp(
+                    packageName = inst.packageName,
+                    appName = inst.appName,
+                    category = inst.category,
+                    dailyLimitMinutes = null,
+                    blocked = false,
+                    installedOnChild = true,
+                    usedMinutesToday = inst.usedMinutesToday
+                )
+            }
+        }
+        val query = appSearch.trim().lowercase()
+        byPkg.values
+            .filter {
+                query.isBlank() ||
+                    it.appName.lowercase().contains(query) ||
+                    it.packageName.lowercase().contains(query) ||
+                    it.category.lowercase().contains(query)
+            }
+            .sortedWith(
+                compareByDescending<MergedPickerApp> { it.blocked || it.dailyLimitMinutes != null }
+                    .thenByDescending { it.usedMinutesToday }
+                    .thenByDescending { it.installedOnChild }
+                    .thenBy { it.appName.lowercase() }
+            )
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Sticky Sync Action Bar
+        item {
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.AccentBlueSubtle)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${uiState.childName} • Policy Draft v${policy.version}",
+                                fontWeight = FontWeight.Bold,
+                                color = FamilyGuardColors.PrimaryNavy
+                            )
+                            Text(
+                                text = "Child applied: v${uiState.lastAppliedChildVersion} • Auto-syncs every 25s",
+                                fontSize = 11.sp,
+                                color = FamilyGuardColors.SecondaryText
+                            )
+                        }
+                        StatusChip(status = uiState.enforcementStatus)
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onPushPolicy,
+                            enabled = !isSyncing,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.AccentBlue)
+                        ) {
+                            Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Push Now", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = onShowPolicyQr,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Policy QR", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Daily Screen Time Slider
+        item {
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Daily Device Limit", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                        Text("${dailySlider.toInt()} min / day", fontWeight = FontWeight.Bold, color = FamilyGuardColors.AccentBlue)
+                    }
+                    Slider(
+                        value = dailySlider,
+                        onValueChange = { dailySlider = it },
+                        valueRange = 15f..360f,
+                        steps = 22,
+                        onValueChangeFinished = { onUpdateDailyLimit(dailySlider.toInt()) }
+                    )
+                }
+            }
+        }
+
+        // Bedtime Schedule Editor
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Bedtime Curfew Schedule", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                            Text("Locks device automatically during night curfew hours", fontSize = 11.sp, color = FamilyGuardColors.SecondaryText)
+                        }
+                        Switch(
+                            checked = bedtimeEnabled,
+                            onCheckedChange = { enabled ->
+                                bedtimeEnabled = enabled
+                                onUpdateBedtime(enabled, wkStart, wkEnd, wkndStart, wkndEnd)
+                            }
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = wkStart,
+                            onValueChange = { wkStart = it.take(5) },
+                            label = { Text("Weekday Start") },
+                            placeholder = { Text("21:00") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = wkEnd,
+                            onValueChange = { wkEnd = it.take(5) },
+                            label = { Text("Weekday End") },
+                            placeholder = { Text("07:00") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = wkndStart,
+                            onValueChange = { wkndStart = it.take(5) },
+                            label = { Text("Weekend Start") },
+                            placeholder = { Text("22:30") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = wkndEnd,
+                            onValueChange = { wkndEnd = it.take(5) },
+                            label = { Text("Weekend End") },
+                            placeholder = { Text("08:00") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                    }
+
+                    Button(
+                        onClick = { onUpdateBedtime(bedtimeEnabled, wkStart, wkEnd, wkndStart, wkndEnd) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Save Bedtime Schedule")
+                    }
+                }
+            }
+        }
+
+        // Category Daily Limits
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("App Category Daily Quotas", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                    Text("Enforced automatically across all matching apps installed on the Child phone.", fontSize = 11.sp, color = FamilyGuardColors.SecondaryText)
+
+                    listOf("GAMES", "SOCIAL", "ENTERTAINMENT", "EDUCATION").forEach { cat ->
+                        val currentMins = policy.categoryLimits[cat] ?: 45
+                        var catSlider by remember(cat, currentMins) { mutableFloatStateOf(currentMins.toFloat()) }
+                        Column {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(cat, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = FamilyGuardColors.PrimaryNavy)
+                                Text(
+                                    text = if (catSlider.toInt() == 0) "BLOCKED" else "${catSlider.toInt()} min / day",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (catSlider.toInt() == 0) FamilyGuardColors.ErrorText else FamilyGuardColors.AccentBlue
+                                )
+                            }
+                            Slider(
+                                value = catSlider,
+                                onValueChange = { catSlider = it },
+                                valueRange = 0f..240f,
+                                steps = 15,
+                                onValueChangeFinished = { onUpdateCategoryLimit(cat, catSlider.toInt()) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Real Installed App Picker Header + Search
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Real Installed App Picker & Quotas (${mergedApps.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = FamilyGuardColors.PrimaryNavy
+                )
+                OutlinedTextField(
+                    value = appSearch,
+                    onValueChange = { appSearch = it },
+                    label = { Text("Search installed apps or package...") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+            }
+        }
+
+        items(mergedApps.take(40)) { app ->
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(app.appName, fontWeight = FontWeight.SemiBold, color = FamilyGuardColors.PrimaryNavy)
+                                if (app.installedOnChild) {
+                                    Text(
+                                        text = "ON PHONE",
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = FamilyGuardColors.StatusEnforcedText,
+                                        modifier = Modifier
+                                            .background(FamilyGuardColors.SuccessSurface, RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "${app.category} • ${app.packageName}" + if (app.usedMinutesToday > 0) " • ${app.usedMinutesToday}m today" else "",
+                                fontSize = 11.sp,
+                                color = FamilyGuardColors.MutedText
+                            )
+                        }
+                        val badgeText = when {
+                            app.blocked -> "BLOCKED"
+                            app.dailyLimitMinutes != null -> "${app.dailyLimitMinutes}m/d"
+                            else -> "Allowed"
+                        }
+                        Text(
+                            text = badgeText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (app.blocked) FamilyGuardColors.ErrorText else FamilyGuardColors.AccentBlue
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(
+                            onClick = { onUpsertAppRule(app.packageName, app.appName, app.category, 1, false) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("1m Test", fontSize = 11.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { onUpsertAppRule(app.packageName, app.appName, app.category, 30, false) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("30m", fontSize = 11.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { onUpsertAppRule(app.packageName, app.appName, app.category, null, false) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("Allow", fontSize = 11.sp)
+                        }
+                        Button(
+                            onClick = { onUpsertAppRule(app.packageName, app.appName, app.category, app.dailyLimitMinutes, !app.blocked) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (app.blocked) FamilyGuardColors.SuccessText else FamilyGuardColors.ErrorText
+                            )
+                        ) {
+                            Text(if (app.blocked) "Unblock" else "Block", fontSize = 11.sp, color = Color.White)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Add Custom App Package Rule
+        item {
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Add Custom Android Package Rule", fontWeight = FontWeight.SemiBold, color = FamilyGuardColors.PrimaryNavy)
+                    OutlinedTextField(
+                        value = customPkg,
+                        onValueChange = { customPkg = it },
+                        label = { Text("Package Name (e.g. com.whatsapp)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = customAppLabel,
+                            onValueChange = { customAppLabel = it },
+                            label = { Text("App Name") },
+                            modifier = Modifier.weight(2f),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = customLimitInput,
+                            onValueChange = { customLimitInput = it.filter { ch -> ch.isDigit() }.take(3) },
+                            label = { Text("Min/day") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                onUpsertAppRule(customPkg, customAppLabel, "GENERAL", customLimitInput.toIntOrNull() ?: 15, false)
+                                customPkg = ""
+                                customAppLabel = ""
+                            },
+                            enabled = customPkg.contains("."),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Save Quota")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onUpsertAppRule(customPkg, customAppLabel, "GENERAL", null, true)
+                                customPkg = ""
+                                customAppLabel = ""
+                            },
+                            enabled = customPkg.contains("."),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Block App", color = FamilyGuardColors.ErrorText)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Local VPN Web Protection Section
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Local VPN Web Shield", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                            Text("Filters DNS UDP 53 locally (Zero TLS decryption)", fontSize = 11.sp, color = FamilyGuardColors.SecondaryText)
+                        }
+                        Switch(
+                            checked = policy.vpnFilterEnabled,
+                            onCheckedChange = onToggleVpnFilter
+                        )
+                    }
+
+                    HorizontalDivider()
+
+                    Text("Always Blocked Safety Categories (Mandatory)", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = FamilyGuardColors.PrimaryNavy)
+                    Text(
+                        text = ParentOfflineStateStore.MANDATORY_WEB_CATEGORIES.joinToString(" • "),
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.StatusEnforcedText,
+                        fontWeight = FontWeight.Medium
+                    )
+
+                    Text("Optional Content Categories", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = FamilyGuardColors.PrimaryNavy)
+                    ParentOfflineStateStore.OPTIONAL_WEB_CATEGORIES.forEach { category ->
+                        val isBlocked = policy.blockedCategories.contains(category)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(category.replace("_", " "), fontSize = 13.sp)
+                            Switch(
+                                checked = isBlocked,
+                                onCheckedChange = { onToggleWebCategory(category, it) }
+                            )
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    Text("Custom Blocked Domains", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = FamilyGuardColors.PrimaryNavy)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = domainBlockInput,
+                            onValueChange = { domainBlockInput = it },
+                            label = { Text("Block domain (e.g. reddit.com)") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                        Button(
+                            onClick = {
+                                onAddBlockedDomain(domainBlockInput)
+                                domainBlockInput = ""
+                            },
+                            enabled = domainBlockInput.contains(".")
+                        ) {
+                            Text("Block")
+                        }
+                    }
+                    policy.customBlockedDomains.forEach { domain ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FamilyGuardColors.ErrorSurface, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(domain, fontSize = 13.sp, color = FamilyGuardColors.ErrorText, fontWeight = FontWeight.Medium)
+                            IconButton(onClick = { onRemoveBlockedDomain(domain) }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Remove", tint = FamilyGuardColors.ErrorText, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    Text("Always Allowed Domains", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = FamilyGuardColors.PrimaryNavy)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = domainAllowInput,
+                            onValueChange = { domainAllowInput = it },
+                            label = { Text("Allow domain (e.g. bbc.co.uk)") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                onAddAllowedDomain(domainAllowInput)
+                                domainAllowInput = ""
+                            },
+                            enabled = domainAllowInput.contains(".")
+                        ) {
+                            Text("Allow")
+                        }
+                    }
+                    policy.customAllowedDomains.forEach { domain ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FamilyGuardColors.SuccessSurface, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(domain, fontSize = 13.sp, color = FamilyGuardColors.SuccessText, fontWeight = FontWeight.Medium)
+                            IconButton(onClick = { onRemoveAllowedDomain(domain) }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Remove", tint = FamilyGuardColors.SuccessText, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ParentRequestsScreen(
+    uiState: ParentAppUiState,
+    isSyncing: Boolean,
+    onRefresh: () -> Unit,
+    onApprove: (OfflineExtraTimeRequest, Int) -> Unit,
+    onReject: (OfflineExtraTimeRequest) -> Unit
+) {
+    val pending = uiState.telemetry?.pendingRequests?.filter { it.status == "PENDING" } ?: emptyList()
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Extra-Time Requests",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = FamilyGuardColors.PrimaryNavy,
+                    fontWeight = FontWeight.Bold
+                )
+                OutlinedButton(onClick = onRefresh, enabled = !isSyncing) {
+                    Text(if (isSyncing) "Checking..." else "Pull from Child")
+                }
+            }
+        }
+
+        if (pending.isEmpty()) {
+            item {
+                EmptyStateView(
+                    title = "No Pending Requests",
+                    description = "When ${uiState.childName} taps 'Ask Parent for +15 Min' on a blocked app overlay, tap Pull from Child (or wait for 25s auto-sync) to approve it here.",
+                    actionButtonText = "Check Child Phone",
+                    onActionClick = onRefresh
+                )
+            }
+        } else {
+            items(pending) { req ->
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "${req.appName} (+${req.requestedMinutes} min)",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = FamilyGuardColors.PrimaryNavy
+                        )
+                        Text(req.packageName, fontSize = 11.sp, color = FamilyGuardColors.MutedText)
+                        if (!req.reason.isNullOrBlank()) {
+                            Text("Child note: ${req.reason}", fontSize = 13.sp, color = FamilyGuardColors.BodyText)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onApprove(req, req.requestedMinutes.coerceAtLeast(15)) },
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.SuccessText)
+                            ) {
+                                Text("Approve +${req.requestedMinutes}m", color = Color.White)
+                            }
+                            OutlinedButton(
+                                onClick = { onReject(req) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Reject", color = FamilyGuardColors.ErrorText)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ParentSettingsScreen(
+    uiState: ParentAppUiState,
+    isDeletingFamily: Boolean,
+    onUpdateNames: (familyName: String, childName: String) -> Unit,
+    onUpdateGuardianPin: (String) -> Unit,
+    onRemoveActiveChild: () -> Unit,
+    onExportPrivacyJson: () -> String,
+    onDeleteEntireFamily: () -> Unit,
+    onResetFamily: () -> Unit,
+    onShowAbout: () -> Unit,
+    onSwitchRole: () -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    var famName by remember(uiState.familyName) { mutableStateOf(uiState.familyName) }
+    var childLabel by remember(uiState.childName) { mutableStateOf(uiState.childName) }
+    var newPin by remember { mutableStateOf("") }
+    var pinSavedNotice by remember { mutableStateOf(false) }
+    var severityFilter by remember { mutableStateOf("ALL") }
+    var privacyExportNotice by remember { mutableStateOf<String?>(null) }
+    var showDeleteFamilyConfirm by remember { mutableStateOf(false) }
+
+    val blockedDns = uiState.telemetry?.dnsBlockedEvents ?: emptyList()
+    val filteredAudits = remember(uiState.auditLogs, severityFilter) {
+        if (severityFilter == "ALL") uiState.auditLogs else uiState.auditLogs.filter { it.severity == severityFilter }
+    }
+    val timeFmt = remember { SimpleDateFormat("dd MMM HH:mm:ss", Locale.getDefault()) }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Guardian Anti-Tamper PIN Update Card
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Guardian Anti-Tamper PIN", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                    Text(
+                        text = if (uiState.guardianPinHash.isNotBlank()) {
+                            "Active (SHA-256 hash: ${uiState.guardianPinHash.take(12)}...)"
+                        } else {
+                            "No PIN configured yet — set a 4–6 digit PIN to lock Child settings."
+                        },
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.SecondaryText
+                    )
+                    OutlinedTextField(
+                        value = newPin,
+                        onValueChange = {
+                            newPin = it.filter { ch -> ch.isDigit() }.take(6)
+                            pinSavedNotice = false
+                        },
+                        label = { Text("New 4–6 Digit Guardian PIN") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    Button(
+                        onClick = {
+                            onUpdateGuardianPin(newPin)
+                            newPin = ""
+                            pinSavedNotice = true
+                        },
+                        enabled = newPin.length in 4..6,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Update & Sync Guardian PIN")
+                    }
+                    if (pinSavedNotice) {
+                        Text("PIN updated and queued for Child devices.", fontSize = 11.sp, color = FamilyGuardColors.StatusEnforcedText)
+                    }
+                }
+            }
+        }
+
+        // Guardian & Tamper Audit Log Viewer
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Guardian & Anti-Tamper Audit Log", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(listOf("ALL", "CRITICAL", "WARNING", "INFO")) { sev ->
+                            FilterChip(
+                                selected = severityFilter == sev,
+                                onClick = { severityFilter = sev },
+                                label = { Text(sev, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+
+                    if (filteredAudits.isEmpty()) {
+                        Text("No audit entries matching $severityFilter.", fontSize = 12.sp, color = FamilyGuardColors.SecondaryText)
+                    } else {
+                        filteredAudits.take(15).forEach { entry ->
+                            val bg = when (entry.severity) {
+                                "CRITICAL" -> FamilyGuardColors.ErrorSurface
+                                "WARNING" -> Color(0xFFFEF3C7)
+                                else -> FamilyGuardColors.NeutralBackground
+                            }
+                            val fg = when (entry.severity) {
+                                "CRITICAL" -> FamilyGuardColors.ErrorText
+                                "WARNING" -> Color(0xFFB45309)
+                                else -> FamilyGuardColors.PrimaryNavy
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(bg, RoundedCornerShape(10.dp))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("${entry.severity} • ${entry.action}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = fg)
+                                    Text(timeFmt.format(Date(entry.timestampMillis)), fontSize = 10.sp, color = FamilyGuardColors.MutedText)
+                                }
+                                Text(entry.details, fontSize = 12.sp, color = FamilyGuardColors.BodyText)
+                                Text("Actor: ${entry.actorType} • Target: ${entry.target}", fontSize = 10.sp, color = FamilyGuardColors.SecondaryText)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Family Profile Labels & Multi-Child Removal
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Family & Active Child Labels", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                    OutlinedTextField(
+                        value = famName,
+                        onValueChange = { famName = it },
+                        label = { Text("Family Name") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = childLabel,
+                        onValueChange = { childLabel = it },
+                        label = { Text("Active Child Display Name") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    Button(
+                        onClick = { onUpdateNames(famName, childLabel) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Save Profile Labels")
+                    }
+                    if (uiState.children.size > 1) {
+                        OutlinedButton(
+                            onClick = onRemoveActiveChild,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Remove Profile (${uiState.childName})", color = FamilyGuardColors.ErrorText)
+                        }
+                    }
+                }
+            }
+        }
+
+        // DPDP Consent & Hybrid Diagnostics
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("DPDP Compliance & Sync Diagnostics", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                    Text(
+                        text = if (uiState.dpdpConsentAccepted) {
+                            "DPDP Act 2023 Consent: VERIFIED (${timeFmt.format(Date(uiState.dpdpConsentTimestampMillis))})"
+                        } else {
+                            "DPDP Consent: Pending"
+                        },
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.StatusEnforcedText,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text("Family ID: ${uiState.familyId} · Children: ${uiState.children.size}", fontSize = 12.sp, color = FamilyGuardColors.SecondaryText)
+                    Text("Policy Lifecycle: Published v${uiState.policy.version} · Received v${uiState.receivedPolicyVersion} · Enforced v${uiState.enforcedPolicyVersion}", fontSize = 12.sp, color = FamilyGuardColors.SecondaryText)
+                    Text(
+                        text = "SHA-256: ${uiState.policy.checksumSha256().take(24)}...",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = FamilyGuardColors.MutedText
+                    )
+                    Text("Keystore Storage: ${if (uiState.keystoreBacked) "AndroidKeyStore AES-256-GCM" else "Local Private"} · LAN: AES-256-GCM + Replay Guard", fontSize = 11.sp, color = FamilyGuardColors.SecondaryText)
+                    Text("Child LAN Endpoint: ${uiState.childHostIp.ifBlank { "Not configured" }}:${uiState.childPort}", fontSize = 12.sp, color = FamilyGuardColors.SecondaryText)
+                    Text("Cloud Session: ${uiState.parentCloudSession?.projectId ?: "Offline LAN Only"}", fontSize = 12.sp, color = FamilyGuardColors.SecondaryText)
+                }
+            }
+        }
+
+        item {
+            Text(
+                text = "Recent Blocked Domains on Child Phone",
+                style = MaterialTheme.typography.titleMedium,
+                color = FamilyGuardColors.PrimaryNavy
+            )
+        }
+
+        if (blockedDns.isEmpty()) {
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)) {
+                    Text(
+                        text = "No blocked DNS attempts recorded yet. Try visiting tiktok.com on the Child phone with VPN Web Shield active, then tap Sync Now.",
+                        modifier = Modifier.padding(14.dp),
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.SecondaryText
+                    )
+                }
+            }
+        } else {
+            items(blockedDns) { evt ->
+                Card(
+                    shape = RoundedCornerShape(10.dp),
+                    colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(evt.domain, fontWeight = FontWeight.SemiBold, color = FamilyGuardColors.PrimaryNavy)
+                            Text("${evt.reason} (${evt.category ?: "POLICY"})", fontSize = 11.sp, color = FamilyGuardColors.SecondaryText)
+                        }
+                        Text(evt.action, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = FamilyGuardColors.ErrorText)
+                    }
+                }
+            }
+        }
+
+        // FG30-FR-030 Privacy Export & Verifiable Family Deletion
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Privacy Export & Data Rights (DPDP Act 2023)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = FamilyGuardColors.PrimaryNavy
+                    )
+                    Text(
+                        text = "Export your family metadata, policy summary, and audit logs as a secret-scrubbed JSON snapshot (zero tokens, zero PIN hashes, zero private keys).",
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.SecondaryText
+                    )
+                    Button(
+                        onClick = {
+                            val json = onExportPrivacyJson()
+                            clipboard.setText(AnnotatedString(json))
+                            privacyExportNotice = "Copied secret-scrubbed Privacy JSON (${json.length} bytes) to clipboard."
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Export Secret-Scrubbed Privacy JSON")
+                    }
+                    if (privacyExportNotice != null) {
+                        Text(privacyExportNotice!!, fontSize = 11.sp, color = FamilyGuardColors.StatusEnforcedText)
+                    }
+                    OutlinedButton(
+                        onClick = { showDeleteFamilyConfirm = true },
+                        enabled = !isDeletingFamily,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            text = if (isDeletingFamily) "Deleting Family..." else "Delete Entire Family (Cloud + Local)",
+                            color = FamilyGuardColors.ErrorText
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onResetFamily,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Reset Local Family Data Only", color = FamilyGuardColors.SecondaryText)
+                    }
+                }
+            }
+        }
+
+        // Rev 1.3 IP/Copyright & Unified Role Switcher Card
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Device Role & Legal Notices",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = FamilyGuardColors.PrimaryNavy
+                    )
+                    Text(
+                        text = "${IpLegalNotice.PRODUCT_NAME} v${IpLegalNotice.APP_VERSION} · ${IpLegalNotice.COPYRIGHT_LINE}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = FamilyGuardColors.BodyText
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = onShowAbout,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("About & IP", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = onSwitchRole,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Switch Role", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showDeleteFamilyConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteFamilyConfirm = false },
+            title = { Text("Delete Entire Family?", color = FamilyGuardColors.ErrorText, fontWeight = FontWeight.Bold) },
+            text = {
+                Text("This permanently deletes your family, child profiles, policies, audit logs, and sync cursors from Cloud Firestore (if linked) and wipes this phone's local Parent store.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteFamilyConfirm = false
+                        onDeleteEntireFamily()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.ErrorText)
+                ) {
+                    Text("Delete Permanently", color = Color.White)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showDeleteFamilyConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SignedPolicyQrDialog(
+    uiState: ParentAppUiState,
+    onDismiss: () -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    val signedQrPayload = remember(uiState.policy, uiState.invite.hmacSecretHex) {
+        uiState.policy.toSignedQrString(uiState.invite.hmacSecretHex)
+    }
+    val qrBitmap = remember(signedQrPayload) {
+        QrCodeGenerator.generateQrBitmap(signedQrPayload, 560)
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Signed Offline Policy QR (v${uiState.policy.version})",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = FamilyGuardColors.PrimaryNavy
+                )
+                Text(
+                    text = "Open Child App → Device Status → 'Scan Policy QR' to apply these rules even without Wi-Fi.",
+                    fontSize = 12.sp,
+                    color = FamilyGuardColors.SecondaryText
+                )
+                if (qrBitmap != null) {
+                    Image(
+                        bitmap = qrBitmap.asImageBitmap(),
+                        contentDescription = "Signed Policy QR",
+                        modifier = Modifier
+                            .size(230.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(1.dp, FamilyGuardColors.DividerBorder, RoundedCornerShape(10.dp))
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { clipboard.setText(AnnotatedString(signedQrPayload)) }) {
+                        Text("Copy FGP1", fontSize = 12.sp)
+                    }
+                    Button(onClick = onDismiss) {
+                        Text("Done", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PolicyHistoryDialog(
+    childName: String,
+    currentVersion: Int,
+    history: List<PolicyHistoryEntry>,
+    onDismiss: () -> Unit,
+    onRestore: (PolicyHistoryEntry) -> Unit
+) {
+    val timeFmt = remember { SimpleDateFormat("dd MMM HH:mm", Locale.getDefault()) }
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite),
+            modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp)
+        ) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Policy History & Rollback ($childName)",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = FamilyGuardColors.PrimaryNavy
+                )
+                Text(
+                    text = "Active version: v$currentVersion. Restoring a prior snapshot publishes a new immutable version (v${currentVersion + 1}).",
+                    fontSize = 11.sp,
+                    color = FamilyGuardColors.SecondaryText
+                )
+                if (history.isEmpty()) {
+                    Text(
+                        text = "No revisions recorded yet. Edit any rule or tap Sync Now to load cloud revision history.",
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.MutedText,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(history.take(15)) { entry ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(FamilyGuardColors.NeutralBackground, RoundedCornerShape(10.dp))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "v${entry.version} · ${entry.publishedByActor}",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = FamilyGuardColors.PrimaryNavy
+                                    )
+                                    Text(
+                                        text = timeFmt.format(Date(entry.createdAtMillis)),
+                                        fontSize = 10.sp,
+                                        color = FamilyGuardColors.MutedText
+                                    )
+                                }
+                                Text(entry.summary, fontSize = 12.sp, color = FamilyGuardColors.BodyText)
+                                Text(
+                                    text = "Daily: ${entry.dailyTotalLimitMinutes}m · Bedtime: ${if (entry.bedtimeEnabled) "${entry.bedtimeWeekdayStart}–${entry.bedtimeWeekdayEnd}" else "Off"} · VPN: ${if (entry.vpnFilterEnabled) "On" else "Off"}",
+                                    fontSize = 11.sp,
+                                    color = FamilyGuardColors.SecondaryText
+                                )
+                                if (entry.version != currentVersion) {
+                                    OutlinedButton(
+                                        onClick = { onRestore(entry) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("Restore v${entry.version} as v${currentVersion + 1}", fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
+                    Text("Close")
+                }
+            }
+        }
+    }
+}
+

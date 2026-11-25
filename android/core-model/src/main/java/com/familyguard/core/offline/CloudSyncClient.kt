@@ -324,7 +324,7 @@ object CloudSyncClient {
                 if (doc != null) {
                     val existingFid = doc.optString("name", "").substringAfterLast('/')
                     val fFields = doc.optJSONObject("fields")
-                    val existingFamName = fsString(fFields, "name") ?: familyName
+                    val existingFamName = fsString(fFields, "familyName") ?: fsString(fFields, "name") ?: familyName
                     val existingSyncCode = fsString(fFields, "syncCode") ?: "SYNC30"
                     val existingHmac = fsString(fFields, "hmacSecretHex")?.takeIf { it.length >= 32 }
                         ?: OfflineCryptoHelper.generateSecretHex(32)
@@ -425,12 +425,13 @@ object CloudSyncClient {
 
             val famFields = JSONObject()
                 .put("ownerUid", strVal(auth.uid))
-                .put("ownerEmail", strVal(auth.email.ifBlank { "guardian@familyguard.local" }))
-                .put("ownerName", strVal(safeOwnerName))
-                .put("name", strVal(safeFamilyName))
+                .put("familyName", strVal(safeFamilyName))
+                .put("guardianDisplayName", strVal(safeOwnerName))
+                .put("dpdpConsentAccepted", boolVal(true))
+                .put("dpdpConsentVersion", strVal("DPDP-2023-v3.0"))
+                .put("guardianPinHash", strVal(guardianPinHash))
                 .put("syncCode", strVal(newSyncCode))
                 .put("hmacSecretHex", strVal(newHmac))
-                .put("guardianPinHash", strVal(guardianPinHash))
                 .put("policyPublicKeySpkiB64", strVal(policyPublicKeySpkiB64))
                 .put("schemaVersion", intVal(3))
 
@@ -438,7 +439,7 @@ object CloudSyncClient {
                 .put("familyId", strVal(newFamilyId))
                 .put("ownerUid", strVal(auth.uid))
                 .put("displayName", strVal(safeChildName))
-                .put("ageBand", strVal("AGE_8_12"))
+                .put("ageBand", strVal("9_TO_12"))
                 .put("policyVersion", intVal(1))
                 .put("dailyTotalLimitMinutes", intVal(initialPolicy.dailyTotalLimitMinutes))
                 .put("instantLockActive", boolVal(false))
@@ -453,6 +454,8 @@ object CloudSyncClient {
                 .put("blockedDomains", buildStringArrayValue(initialPolicy.customBlockedDomains))
                 .put("allowedDomains", buildStringArrayValue(initialPolicy.customAllowedDomains))
                 .put("vpnFilterEnabled", boolVal(true))
+                .put("activeBonusMinutes", intVal(0))
+                .put("activeBonusExpiresAtMs", intVal(0))
                 .put("guardianPinHash", strVal(guardianPinHash))
                 .put("policyChecksum", strVal(initialPolicy.policyChecksum.take(64)))
                 .put("policySignature", strVal(initialPolicy.policySignature.take(256)))
@@ -797,9 +800,10 @@ object CloudSyncClient {
             val blockedArr = buildStringArrayValue(signed.customBlockedDomains)
             val allowedArr = buildStringArrayValue(signed.customAllowedDomains)
 
+            val safeAgeBand = if (ageBand in listOf("UNDER_9", "9_TO_12", "13_TO_15", "16_PLUS")) ageBand else "9_TO_12"
             val childUpdateFields = JSONObject()
                 .put("displayName", strVal(displayName.take(60)))
-                .put("ageBand", strVal(ageBand))
+                .put("ageBand", strVal(safeAgeBand))
                 .put("policyVersion", intVal(signed.version.coerceAtLeast(1)))
                 .put("dailyTotalLimitMinutes", intVal(signed.dailyTotalLimitMinutes.coerceIn(15, 720)))
                 .put("instantLockActive", boolVal(signed.instantLockActive))
@@ -1535,6 +1539,9 @@ object CloudSyncClient {
             var active = ensureFreshChildSession(session)
             val safeDev = active.deviceId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
             val fullName = docPath(active.projectId, active.databaseId, "families/${active.familyId}/syncCursors/$safeDev")
+            val safeTransport = transportMode.uppercase().let {
+                if (it in listOf("CLOUD", "LAN", "HYBRID", "OFFLINE")) it else "CLOUD"
+            }
             val fields = JSONObject()
                 .put("familyId", strVal(active.familyId))
                 .put("ownerUid", strVal(active.ownerUid))
@@ -1542,9 +1549,10 @@ object CloudSyncClient {
                 .put("role", strVal("CHILD"))
                 .put("lastReconciledPolicyVersion", intVal(lastReconciledPolicyVersion.coerceAtLeast(0)))
                 .put("lastPolicyChecksum", strVal(lastPolicyChecksum.take(64)))
-                .put("lastAckedEventId", strVal(lastAckedEventId.take(64)))
-                .put("pendingOutboxCount", intVal(pendingOutboxCount.coerceIn(0, 10000)))
-                .put("transportMode", strVal(transportMode.take(16)))
+                .put("lastAckedEventId", strVal(lastAckedEventId.take(128)))
+                .put("pendingOutboxCount", intVal(pendingOutboxCount.coerceIn(0, 1000)))
+                .put("transportMode", strVal(safeTransport))
+                .put("schemaVersion", intVal(3))
             val commitBody = JSONObject().put(
                 "writes",
                 JSONArray().put(
@@ -1593,6 +1601,9 @@ object CloudSyncClient {
             var active = ensureFreshParentSession(parentSession)
             val safeDev = "parent_${active.ownerUid.take(24)}".replace(Regex("[^a-zA-Z0-9_-]"), "_")
             val fullName = docPath(active.projectId, active.databaseId, "families/${active.familyId}/syncCursors/$safeDev")
+            val safeTransport = transportMode.uppercase().let {
+                if (it in listOf("CLOUD", "LAN", "HYBRID", "OFFLINE")) it else "CLOUD"
+            }
             val fields = JSONObject()
                 .put("familyId", strVal(active.familyId))
                 .put("ownerUid", strVal(active.ownerUid))
@@ -1600,9 +1611,10 @@ object CloudSyncClient {
                 .put("role", strVal("PARENT"))
                 .put("lastReconciledPolicyVersion", intVal(lastReconciledPolicyVersion.coerceAtLeast(0)))
                 .put("lastPolicyChecksum", strVal(lastPolicyChecksum.take(64)))
-                .put("lastAckedEventId", strVal(lastAckedEventId.take(64)))
-                .put("pendingOutboxCount", intVal(pendingOutboxCount.coerceIn(0, 10000)))
-                .put("transportMode", strVal(transportMode.take(16)))
+                .put("lastAckedEventId", strVal(lastAckedEventId.take(128)))
+                .put("pendingOutboxCount", intVal(pendingOutboxCount.coerceIn(0, 1000)))
+                .put("transportMode", strVal(safeTransport))
+                .put("schemaVersion", intVal(3))
             val commitBody = JSONObject().put(
                 "writes",
                 JSONArray().put(
