@@ -10,6 +10,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   onSnapshot,
   query,
@@ -40,15 +41,19 @@ import {
   Lock,
   LogIn,
   LogOut,
+  MessageSquare,
   Moon,
+  Pencil,
   Plus,
   QrCode,
   RotateCcw,
   Search,
+  Send,
   Shield,
   ShieldAlert,
   Sliders,
   Smartphone,
+  Ticket,
   Trash2,
   Unlock,
   Users,
@@ -56,14 +61,21 @@ import {
 } from 'lucide-react';
 import {
   CanonicalScheduleWindow,
+  DIAGNOSTIC_CONSENT_VERSION_V31,
+  DevicePermissionMatrix,
   FIREBASE_API_KEY,
   FIREBASE_DATABASE_ID,
   FIREBASE_PROJECT_ID,
   OperationType,
+  PRIVACY_NOTICE_VERSION_V31,
+  SCHEMA_VERSION_V31,
   auth,
+  buildSanitizedDiagnosticPayload,
+  computePilotInviteHash,
   computeV30PairingClaimHash,
   createUserWithEmailAndPassword,
   db,
+  derivePilotInviteDocId,
   generateHmacSecretHex,
   generatePairingSecret256Hex,
   generateSixDigitCode,
@@ -71,14 +83,41 @@ import {
   googleProvider,
   handleFirestoreError,
   hashGuardianPin,
+  normalizePilotInviteCode,
   sanitizeFirestoreId,
   sendEmailVerification,
+  sendPasswordResetEmail,
+  sha256Hex,
   signInWithEmailAndPassword,
   signPolicySnapshot,
 } from '../firebase';
 
 type AgeBand = 'UNDER_9' | '9_TO_12' | '13_TO_15' | '16_PLUS';
-type ConsoleSection = 'overview' | 'analytics' | 'rules' | 'history' | 'requests' | 'devices' | 'audit';
+type ConsoleSection =
+  | 'overview'
+  | 'analytics'
+  | 'rules'
+  | 'history'
+  | 'requests'
+  | 'devices'
+  | 'feedback'
+  | 'audit';
+
+type FeedbackCategory =
+  | 'BUG_REPORT'
+  | 'FEATURE_REQUEST'
+  | 'USABILITY'
+  | 'PERFORMANCE'
+  | 'DEVICE_COMPATIBILITY'
+  | 'GENERAL_FEEDBACK';
+
+type FeedbackStatus =
+  | 'SUBMITTED'
+  | 'UNDER_REVIEW'
+  | 'PLANNED'
+  | 'IN_PROGRESS'
+  | 'RESOLVED'
+  | 'CLOSED';
 
 interface CategoryLimits {
   GAMES: number;
@@ -136,14 +175,51 @@ interface FamilyDoc {
   ownerUid: string;
   familyName: string;
   guardianDisplayName: string;
+  status?: 'ACTIVE' | 'SUSPENDED' | 'CLOSING' | 'DELETED';
   dpdpConsentAccepted: boolean;
   dpdpConsentVersion: string;
+  privacyNoticeVersion?: string;
+  pilotInvitationId?: string;
   guardianPinHash: string;
   syncCode: string;
   hmacSecretHex?: string;
   policyPublicKeySpkiB64?: string;
+  schemaVersion?: number;
   planTier?: 'FREE_STARTER' | 'FAMILY_PLUS_PREVIEW';
   notificationPrefs?: GuardianNotificationPrefs;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+interface FamilyMemberDoc {
+  id: string;
+  familyId: string;
+  ownerUid: string;
+  uid: string;
+  displayName?: string;
+  role: 'PRIMARY_GUARDIAN' | 'GUARDIAN' | 'READ_ONLY_GUARDIAN';
+  status: 'ACTIVE' | 'INVITED' | 'REVOKED';
+  invitedBy: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+interface FeedbackEntryDoc {
+  id: string;
+  familyId: string;
+  ownerUid: string;
+  submittedByUid: string;
+  category: FeedbackCategory;
+  description: string;
+  appVersion: string;
+  buildNumber: string;
+  platform: 'ANDROID_PARENT' | 'WEB_CONSOLE';
+  osVersion: string;
+  deviceModelCoarse?: string;
+  diagnosticsOptIn: boolean;
+  diagnosticReportId?: string;
+  status: FeedbackStatus;
+  triageNote?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -154,6 +230,8 @@ interface ChildProfileDoc {
   ownerUid: string;
   displayName: string;
   ageBand: AgeBand;
+  avatarId?: string;
+  status?: 'ACTIVE' | 'ARCHIVED';
   policyVersion: number;
   dailyTotalLimitMinutes: number;
   instantLockActive: boolean;
@@ -213,9 +291,11 @@ interface PairingSessionDoc {
   childId: string;
   childName: string;
   claimCodeHash: string;
+  numericCodeHash?: string;
   claimProof: string;
-  pairingProtocol?: 'FGCHILD30' | 'FGCHILD21';
-  status: 'PENDING' | 'OPEN' | 'CLAIMED' | 'EXPIRED';
+  pairingProtocol?: 'FGCHILD31' | 'FGCHILD30' | 'FGCHILD21';
+  createdByUid?: string;
+  status: 'PENDING' | 'OPEN' | 'CLAIMED' | 'EXPIRED' | 'CANCELLED';
   claimedByDeviceUid: string;
   claimedDeviceId: string;
   expiresAt?: Timestamp;
@@ -245,9 +325,12 @@ interface ChildDeviceDoc {
   deviceAuthUid?: string;
   provisioningMode?: 'STANDARD_COMPANION' | 'MANAGED_DEVICE_OWNER' | 'INCOMPLETE';
   deviceName: string;
+  deviceLabel?: string;
+  model?: string;
   osVersion: string;
   agentVersion: string;
   syncTransport: 'CLOUD' | 'LAN' | 'HYBRID' | 'OFFLINE';
+  connectivity?: 'CLOUD_ONLINE' | 'LAN_ONLY' | 'HYBRID_ONLINE' | 'OFFLINE';
   status: 'ACTIVE' | 'DEGRADED' | 'REVOKED';
   batteryPercent: number;
   charging?: boolean;
@@ -256,6 +339,7 @@ interface ChildDeviceDoc {
   overlayGranted: boolean;
   vpnRunning: boolean;
   batteryUnoptimized: boolean;
+  permissions?: DevicePermissionMatrix;
   privateDnsActive?: boolean;
   privateDnsServer?: string;
   appliedPolicyVersion: number;
@@ -286,7 +370,7 @@ interface AuditLogDoc {
   id: string;
   familyId: string;
   ownerUid: string;
-  actorType: 'GUARDIAN' | 'CHILD_DEVICE' | 'SYSTEM';
+  actorType: 'GUARDIAN' | 'CHILD_DEVICE' | 'SYSTEM' | 'SUPPORT_ADMIN';
   action: string;
   severity: 'INFO' | 'WARNING' | 'CRITICAL';
   target: string;
@@ -646,6 +730,8 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   const [auditLogs, setAuditLogs] = useState<AuditLogDoc[]>([]);
   const [syncCursors, setSyncCursors] = useState<SyncCursorDoc[]>([]);
   const [telemetryEvents, setTelemetryEvents] = useState<TelemetryEventDoc[]>([]);
+  const [members, setMembers] = useState<FamilyMemberDoc[]>([]);
+  const [feedbackList, setFeedbackList] = useState<FeedbackEntryDoc[]>([]);
 
   // Email/Password Auth State (matches Parent Mode in-app sign-in)
   const [emailInput, setEmailInput] = useState('');
@@ -657,22 +743,39 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   const [activeSection, setActiveSection] = useState<ConsoleSection>('overview');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  // Onboarding wizard state
+  // Onboarding wizard state (v3.1 Pilot Gate)
   const [dpdpAccepted, setDpdpAccepted] = useState(false);
   const [onboardFamilyName, setOnboardFamilyName] = useState('My Family');
+  const [onboardPilotCode, setOnboardPilotCode] = useState('');
   const [onboardPin, setOnboardPin] = useState('2468');
   const [onboardChildName, setOnboardChildName] = useState('Aarav');
   const [onboardAgeBand, setOnboardAgeBand] = useState<AgeBand>('9_TO_12');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // Add Child Modal
+  // Add & Edit Child Modal
   const [showAddChild, setShowAddChild] = useState(false);
   const [newChildName, setNewChildName] = useState('');
   const [newChildAgeBand, setNewChildAgeBand] = useState<AgeBand>('9_TO_12');
+  const [editingChild, setEditingChild] = useState<ChildProfileDoc | null>(null);
+  const [editChildName, setEditChildName] = useState('');
+  const [editChildAgeBand, setEditChildAgeBand] = useState<AgeBand>('9_TO_12');
+  const [editChildStatus, setEditChildStatus] = useState<'ACTIVE' | 'ARCHIVED'>('ACTIVE');
 
-  // Separated v2.1 Pairing Modals
-  // 1) Isolated Single-Use 15-Min Child Pairing Session (FGCHILD21: - ZERO Guardian tokens)
+  // Device Rename inline state
+  const [renamingDeviceId, setRenamingDeviceId] = useState<string | null>(null);
+  const [renameDeviceDraft, setRenameDeviceDraft] = useState('');
+
+  // v3.1 Parent Feedback Centre state (FR-11 & FR-12)
+  const [fbCategory, setFbCategory] = useState<FeedbackCategory>('BUG_REPORT');
+  const [fbDescription, setFbDescription] = useState('');
+  const [fbDiagnosticsOptIn, setFbDiagnosticsOptIn] = useState(false);
+  const [fbDiagnosticsConsent, setFbDiagnosticsConsent] = useState(false);
+  const [fbErrorCode, setFbErrorCode] = useState('');
+  const [fbDiagnosticNote, setFbDiagnosticNote] = useState('');
+
+  // Separated v3.1 Pairing Modals
+  // 1) Isolated Single-Use 15-Min Child Pairing Session (FGCHILD31: - ZERO Guardian tokens)
   const [showChildPairModal, setShowChildPairModal] = useState(false);
   const [activeChildPairPayload, setActiveChildPairPayload] = useState<string>('');
   const [activeChildPairCode, setActiveChildPairCode] = useState<string>('');
@@ -960,6 +1063,49 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       }
     );
 
+    const membersPath = `families/${fid}/members`;
+    const unsubMembers = onSnapshot(
+      query(
+        collection(db, membersPath),
+        where('ownerUid', '==', user.uid),
+        where('familyId', '==', fid)
+      ),
+      (snap) => {
+        setMembers(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<FamilyMemberDoc, 'id'>),
+          }))
+        );
+      },
+      () => {
+        // Non-fatal for grandfathered v3.0 families before members doc backfill
+      }
+    );
+
+    const feedbackPath = `families/${fid}/feedback`;
+    const unsubFeedback = onSnapshot(
+      query(
+        collection(db, feedbackPath),
+        where('ownerUid', '==', user.uid),
+        where('familyId', '==', fid)
+      ),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<FeedbackEntryDoc, 'id'>),
+          }))
+          .sort(
+            (a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0)
+          );
+        setFeedbackList(list);
+      },
+      () => {
+        // Non-fatal if feedback collection is empty
+      }
+    );
+
     return () => {
       unsubChildren();
       unsubDevices();
@@ -969,6 +1115,8 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       unsubAudit();
       unsubCursors();
       unsubTelemetry();
+      unsubMembers();
+      unsubFeedback();
     };
   }, [authReady, user, family]);
 
@@ -1144,6 +1292,24 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     }
   };
 
+  const handleForgotPassword = async () => {
+    const email = emailInput.trim();
+    if (!email) {
+      setAuthError('Enter your Guardian email address above, then click Forgot Password.');
+      return;
+    }
+    setAuthError(null);
+    setBusyAction('reset_pwd');
+    try {
+      await sendPasswordResetEmail(auth, email);
+      showToast(`Password reset link sent to ${email}.`);
+    } catch (err: any) {
+      setAuthError(err?.message || 'Unable to send password reset email.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleSignOut = async () => {
     await signOut(auth);
   };
@@ -1222,6 +1388,9 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         'syncCursors',
         'pairingSessions',
         'telemetry',
+        'diagnosticReports',
+        'feedback',
+        'members',
         'auditLogs',
         'requests',
         'policies',
@@ -1257,7 +1426,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     e.preventDefault();
     if (!user) return;
     if (!dpdpAccepted) {
-      setAuthError('Please accept the DPDP Act 2023 parental notice to continue.');
+      setAuthError('Please accept the privacy & DPDP parental consent notice to continue.');
       return;
     }
     const cleanPin = onboardPin.replace(/\D/g, '');
@@ -1269,6 +1438,51 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     setBusyAction('onboard');
 
     try {
+      // Check if user is a platform admin (can bootstrap without invite code) or validate single-use Pilot Invite Code
+      let isAdminBootstrap =
+        user.email?.toLowerCase() === 'gunjan.bhatjiwale@gmail.com' && user.emailVerified;
+      if (!isAdminBootstrap) {
+        try {
+          const adminSnap = await getDoc(doc(db, 'platformAdmin', user.uid));
+          isAdminBootstrap = adminSnap.exists() && adminSnap.data()?.active === true;
+        } catch {
+          isAdminBootstrap = false;
+        }
+      }
+
+      const normalizedInvite = normalizePilotInviteCode(onboardPilotCode);
+      let invDocId: string | null = null;
+      let invCodeHash: string | null = null;
+
+      if (normalizedInvite.length > 0) {
+        if (normalizedInvite.length < 6) {
+          setAuthError('Pilot invitation code appears incomplete. Enter the full code (e.g. FG31-XXXX-XXXX-XXXX).');
+          return;
+        }
+        invCodeHash = await computePilotInviteHash(normalizedInvite);
+        invDocId = await derivePilotInviteDocId(normalizedInvite);
+        const invSnap = await getDoc(doc(db, 'pilotInvitations', invDocId));
+        if (!invSnap.exists()) {
+          setAuthError('Invalid pilot invitation code. Check the code provided by the pilot coordinator.');
+          return;
+        }
+        const invData = invSnap.data();
+        if (invData.status !== 'AVAILABLE') {
+          setAuthError(`This pilot invitation code is no longer available (status: ${invData.status}).`);
+          return;
+        }
+        const expMs = (invData.expiresAt as Timestamp | undefined)?.toMillis() ?? 0;
+        if (expMs > 0 && expMs < Date.now()) {
+          setAuthError('This pilot invitation code has expired. Request a new code from the pilot coordinator.');
+          return;
+        }
+      } else if (!isAdminBootstrap) {
+        setAuthError(
+          'A single-use Pilot Invitation Code is required for new v3.1 family enrollment (100-family pilot cap).'
+        );
+        return;
+      }
+
       const fid = sanitizeFirestoreId(`fam_${user.uid.slice(0, 14)}`);
       const childId = sanitizeFirestoreId(`child_${Date.now()}`);
       const pinHash = await hashGuardianPin(cleanPin);
@@ -1299,33 +1513,71 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         hmacSecretHex
       );
 
+      // Commit 1 (Atomic): Claim single-use pilot invitation + Create family root + Create PRIMARY_GUARDIAN member
       const familyPath = `families/${fid}`;
       try {
-        await setDoc(doc(db, 'families', fid), {
+        const commit1 = writeBatch(db);
+        if (invDocId && invCodeHash) {
+          commit1.update(doc(db, 'pilotInvitations', invDocId), {
+            status: 'CLAIMED',
+            claimProof: invCodeHash,
+            claimedByUid: user.uid,
+            claimedFamilyId: fid,
+            claimedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        const familyDocPayload: Record<string, unknown> = {
           ownerUid: user.uid,
           familyName: (onboardFamilyName.trim() || 'My Family').slice(0, 80),
           guardianDisplayName: (user.displayName || 'Primary Guardian').slice(0, 80),
+          status: 'ACTIVE',
           dpdpConsentAccepted: true,
-          dpdpConsentVersion: 'DPDP-IN-2023-v2.1',
+          dpdpConsentVersion: 'DPDP-IN-2023-v3.1',
+          privacyNoticeVersion: PRIVACY_NOTICE_VERSION_V31,
+          consentTimestamp: serverTimestamp(),
           guardianPinHash: pinHash,
           syncCode,
           hmacSecretHex,
+          schemaVersion: SCHEMA_VERSION_V31,
+          planTier: 'FREE_STARTER',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        if (invDocId) {
+          familyDocPayload.pilotInvitationId = invDocId;
+        }
+        commit1.set(doc(db, 'families', fid), familyDocPayload);
+
+        commit1.set(doc(db, 'families', fid, 'members', user.uid), {
+          familyId: fid,
+          ownerUid: user.uid,
+          uid: user.uid,
+          displayName: (user.displayName || user.email || 'Primary Guardian').slice(0, 80),
+          role: 'PRIMARY_GUARDIAN',
+          status: 'ACTIVE',
+          invitedBy: user.uid,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+
+        await commit1.commit();
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, familyPath);
       }
 
+      // Commit 2: Create initial child profile + immutable policy v1 (families/{fid} now exists for isFamilyOwnerByDoc)
       const childPath = `families/${fid}/children/${childId}`;
       const policyId = sanitizeFirestoreId(`${childId}_v1_${Date.now()}`);
       try {
-        const batch = writeBatch(db);
-        batch.set(doc(db, 'families', fid, 'children', childId), {
+        const commit2 = writeBatch(db);
+        commit2.set(doc(db, 'families', fid, 'children', childId), {
           familyId: fid,
           ownerUid: user.uid,
           displayName: (onboardChildName.trim() || 'Aarav').slice(0, 60),
           ageBand: onboardAgeBand,
+          status: 'ACTIVE',
           policyVersion: 1,
           dailyTotalLimitMinutes: preset.dailyLimit,
           instantLockActive: false,
@@ -1346,10 +1598,11 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           policyChecksum,
           policySignature,
           publishedByActor: 'WEB_CONSOLE',
+          schemaVersion: SCHEMA_VERSION_V31,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-        batch.set(doc(db, 'families', fid, 'policies', policyId), {
+        commit2.set(doc(db, 'families', fid, 'policies', policyId), {
           familyId: fid,
           ownerUid: user.uid,
           childId,
@@ -1359,6 +1612,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           rollbackFromVersion: 0,
           policyChecksum,
           policySignature,
+          schemaVersion: SCHEMA_VERSION_V31,
           dailyTotalLimitMinutes: preset.dailyLimit,
           instantLockActive: false,
           bedtimeEnabled: true,
@@ -1373,7 +1627,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           vpnFilterEnabled: true,
           createdAt: serverTimestamp(),
         });
-        await batch.commit();
+        await commit2.commit();
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, childPath);
       }
@@ -1381,12 +1635,12 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       await appendAudit(
         fid,
         user.uid,
-        'FAMILY_ONBOARDED',
+        'FAMILY_ONBOARDED_V31',
         'INFO',
         onboardChildName.trim() || 'Aarav',
-        `DPDP Act 2023 consent accepted, PBKDF2-HMAC-SHA256 Guardian PIN configured, and initial signed policy v1 created (${onboardAgeBand}).`
+        `v3.1 privacy consent accepted${invDocId ? ` (pilot invite ${invDocId} claimed atomically)` : ''}, PRIMARY_GUARDIAN role initialized, and signed policy v1 created (${onboardAgeBand}).`
       );
-      showToast('Family workspace created with v2.1 cryptographic policy signing.');
+      showToast('FamilyGuard™ v3.1 family workspace created.');
     } finally {
       setBusyAction(null);
     }
@@ -2040,6 +2294,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       const batch = writeBatch(db);
       batch.update(doc(db, 'families', family.id, 'devices', dev.id), {
         status: 'REVOKED',
+        revokedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
       if (dev.deviceAuthUid) {
@@ -2060,6 +2315,168 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       showToast(`Device ${dev.deviceName} revoked immediately in Cloud.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRenameDevice = async (dev: ChildDeviceDoc) => {
+    if (!user || !family) return;
+    const trimmed = renameDeviceDraft.trim().slice(0, 80);
+    if (!trimmed) return;
+    setBusyAction(`rename_${dev.id}`);
+    const path = `families/${family.id}/devices/${dev.id}`;
+    try {
+      await updateDoc(doc(db, 'families', family.id, 'devices', dev.id), {
+        deviceName: trimmed,
+        deviceLabel: trimmed,
+        updatedAt: serverTimestamp(),
+      });
+      await appendAudit(
+        family.id,
+        user.uid,
+        'DEVICE_RENAMED',
+        'INFO',
+        trimmed,
+        `Renamed child device ${dev.id} from "${dev.deviceName}" to "${trimmed}".`
+      );
+      setRenamingDeviceId(null);
+      setRenameDeviceDraft('');
+      showToast(`Device renamed to "${trimmed}".`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveChildProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !family || !editingChild) return;
+    const trimmed = editChildName.trim().slice(0, 60);
+    if (!trimmed) return;
+    setBusyAction('edit_child');
+    const path = `families/${family.id}/children/${editingChild.id}`;
+    try {
+      await updateDoc(doc(db, 'families', family.id, 'children', editingChild.id), {
+        displayName: trimmed,
+        ageBand: editChildAgeBand,
+        status: editChildStatus,
+        updatedAt: serverTimestamp(),
+      });
+      await appendAudit(
+        family.id,
+        user.uid,
+        'CHILD_PROFILE_UPDATED',
+        'INFO',
+        trimmed,
+        `Updated child profile (${editingChild.id}): age band ${editChildAgeBand}, status ${editChildStatus}.`
+      );
+      setEditingChild(null);
+      showToast(`Updated ${trimmed}'s profile.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSubmitFeedback = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !family) return;
+    const cleanDesc = fbDescription.trim();
+    if (cleanDesc.length < 5) {
+      showToast('Please enter at least 5 characters describing your feedback.');
+      return;
+    }
+    if (fbDiagnosticsOptIn && !fbDiagnosticsConsent) {
+      showToast('Please confirm diagnostic opt-in consent before attaching diagnostics.');
+      return;
+    }
+
+    setBusyAction('submit_feedback');
+    const feedbackId = sanitizeFirestoreId(
+      `fb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+    );
+    const reportId = sanitizeFirestoreId(`diag_${feedbackId}`);
+    const fbPath = `families/${family.id}/feedback/${feedbackId}`;
+    try {
+      const batch = writeBatch(db);
+      const feedbackPayload: Record<string, unknown> = {
+        familyId: family.id,
+        ownerUid: user.uid,
+        submittedByUid: user.uid,
+        category: fbCategory,
+        description: cleanDesc.slice(0, 2000),
+        appVersion: '3.1.0',
+        buildNumber: '7',
+        platform: 'WEB_CONSOLE',
+        osVersion:
+          typeof navigator !== 'undefined'
+            ? String(navigator.platform || 'Web Browser').slice(0, 40)
+            : 'Web Browser',
+        deviceModelCoarse: 'Companion Web Console',
+        diagnosticsOptIn: fbDiagnosticsOptIn,
+        status: 'SUBMITTED',
+        triageNote: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (fbDiagnosticsOptIn) {
+        feedbackPayload.diagnosticReportId = reportId;
+      }
+
+      batch.set(doc(db, 'families', family.id, 'feedback', feedbackId), feedbackPayload);
+
+      if (fbDiagnosticsOptIn) {
+        const sanitizedPayload = buildSanitizedDiagnosticPayload({
+          appVersion: '3.1.0',
+          buildNumber: '7',
+          osVersion:
+            typeof navigator !== 'undefined'
+              ? String(navigator.platform || 'Web Browser').slice(0, 40)
+              : 'Web Browser',
+          deviceModelCoarse: 'Companion Web Console',
+          syncState: 'IN_SYNC',
+          connectivityState: 'CLOUD_ONLINE',
+          policyVersionNumber: selectedChild?.policyVersion ?? 0,
+          errorCode: fbErrorCode || 'NONE',
+          scrubbedStackTrace: fbDiagnosticNote || '',
+        });
+        const retentionUntilMs = Date.now() + 90 * 24 * 60 * 60_000;
+        batch.set(doc(db, 'families', family.id, 'diagnosticReports', reportId), {
+          familyId: family.id,
+          ownerUid: user.uid,
+          submittedByUid: user.uid,
+          feedbackId,
+          consentVersion: DIAGNOSTIC_CONSENT_VERSION_V31,
+          dataCategories: ['app_metadata', 'sync_state', 'policy_version', 'scrubbed_error'],
+          sanitizedPayload,
+          retentionUntil: Timestamp.fromMillis(retentionUntilMs),
+          deletionStatus: 'ACTIVE',
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+      await appendAudit(
+        family.id,
+        user.uid,
+        'FEEDBACK_SUBMITTED',
+        'INFO',
+        fbCategory,
+        `Submitted ${fbCategory} feedback (${feedbackId})${
+          fbDiagnosticsOptIn ? ' with opt-in scrubbed diagnostics' : ' without diagnostics'
+        }.`
+      );
+      setFbDescription('');
+      setFbErrorCode('');
+      setFbDiagnosticNote('');
+      setFbDiagnosticsOptIn(false);
+      setFbDiagnosticsConsent(false);
+      showToast('Feedback submitted to Support Triage.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, fbPath);
     } finally {
       setBusyAction(null);
     }
@@ -2159,6 +2576,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       const pairingSecret256Hex = generatePairingSecret256Hex();
       const displaySixDigitCode = generateSixDigitCode();
       const claimCodeHash = await computeV30PairingClaimHash(sessionId, pairingSecret256Hex);
+      const numericCodeHash = await sha256Hex(`FG31_NUM:${sessionId}:${displaySixDigitCode}`);
       const expiresAtMs = Date.now() + 15 * 60_000;
 
       await setDoc(doc(db, 'families', family.id, 'pairingSessions', sessionId), {
@@ -2167,9 +2585,11 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         childId: selectedChild.id,
         childName: selectedChild.displayName.slice(0, 60),
         claimCodeHash,
+        numericCodeHash,
         claimProof: '',
-        pairingProtocol: 'FGCHILD30',
-        status: 'PENDING',
+        pairingProtocol: 'FGCHILD31',
+        createdByUid: user.uid,
+        status: 'OPEN',
         claimedByDeviceUid: '',
         claimedDeviceId: '',
         expiresAt: Timestamp.fromMillis(expiresAtMs),
@@ -2202,7 +2622,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       setActiveChildPairSessionId(sessionId);
       setActiveChildPairCode(displaySixDigitCode);
       setActiveChildPairExpiresAtMs(expiresAtMs);
-      setActiveChildPairPayload(`FGCHILD30:${JSON.stringify(qrObj)}`);
+      setActiveChildPairPayload(`FGCHILD31:${JSON.stringify(qrObj)}`);
       setShowChildPairModal(true);
 
       await appendAudit(
@@ -2211,7 +2631,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         'PAIRING_SESSION_ISSUED',
         'INFO',
         selectedChild.displayName,
-        `Issued 15-minute single-use 256-bit FGCHILD30 Child pairing session (${sessionId}).`
+        `Issued 15-minute single-use 256-bit FGCHILD31 Child pairing session (${sessionId}).`
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `families/${family.id}/pairingSessions`);
@@ -2220,19 +2640,21 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     }
   };
 
-  const handleExpireActivePairingSession = async () => {
+  const handleCancelActivePairingSession = async () => {
     if (!family || !activeChildPairSessionId) return;
     try {
       await updateDoc(
         doc(db, 'families', family.id, 'pairingSessions', activeChildPairSessionId),
         {
-          status: 'EXPIRED',
+          status: 'CANCELLED',
+          cancelledAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         }
       );
-      showToast('Pairing session expired.');
+      showToast('Pairing session cancelled immediately.');
+      setShowChildPairModal(false);
     } catch {
-      // May already be claimed
+      // May already be claimed or expired
     }
   };
 
@@ -2326,31 +2748,31 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             </div>
             <div className="space-y-2">
               <h2 className="text-xl font-bold text-white tracking-tight">
-                FamilyGuard™ v3.0 P0 — Zero-Cost Starter Tier Cloud Console
+                FamilyGuard™ v3.1 — Optional Companion Web Console
               </h2>
               <p className="text-sm text-slate-300 leading-relaxed">
-                Sign in with Google or Email/Password (shared directly with Parent Mode in the unified Android APK) to manage multiple children, issue 256-bit single-use <span className="font-mono text-indigo-300">FGCHILD30</span> Child pairing QRs, inspect P0-2 two-way sync cursors, and exercise FG30-FR-030 privacy export &amp; deletion.
+                Parents can onboard, pair child devices, and manage rules 100% independently inside the unified Android APK (Parent Mode). Use this optional web companion with your same Guardian account for desktop policy editing, 6-state permission diagnostics, privacy export/erasure, and feedback submission.
               </p>
             </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4 border-t border-slate-800 pt-5 text-xs">
             <div className="space-y-1">
-              <div className="font-semibold text-white">Unified Single APK (Rev 1.1)</div>
+              <div className="font-semibold text-white">Independent Mobile Parent Mode</div>
               <p className="text-slate-400">
-                Install one signed APK on both phones; Parent Mode signs in directly and issues 256-bit pairing QRs without requiring this Web Console.
+                Zero Web Console prerequisite: sign up, claim your 100-family pilot invite, and issue 256-bit <span className="font-mono">FGCHILD31</span> QRs directly on Android.
               </p>
             </div>
             <div className="space-y-1">
-              <div className="font-semibold text-white">Auto-Reconnect &amp; Resync (P0-2)</div>
+              <div className="font-semibold text-white">Multi-Family Tenant Isolation</div>
               <p className="text-slate-400">
-                ConnectivityManager callbacks, durable outbox, and two-way reconciliation converge automatically after offline periods.
+                Strict Firestore rules enforce single-use hashed pilot claims, v3.0 grandfathering, and isolated anonymous Child device bindings.
               </p>
             </div>
             <div className="space-y-1">
-              <div className="font-semibold text-white">ECDSA P-256 &amp; DPDP Ready</div>
+              <div className="font-semibold text-white">Privacy-First Feedback &amp; Erasure</div>
               <p className="text-slate-400">
-                Hardware-backed ECDSA policy signing, PBKDF2 PIN lockout, and secret-scrubbed privacy export &amp; verifiable deletion.
+                Opt-in redacted diagnostic reports (zero Storage cost), secret-scrubbed JSON export, and verifiable family deletion.
               </p>
             </div>
           </div>
@@ -2403,13 +2825,25 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                 onChange={(e) => setPasswordInput(e.target.value)}
                 className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white"
               />
-              <button
-                type="submit"
-                disabled={busyAction === 'email_auth'}
-                className="w-full px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
-              >
-                {emailAuthMode === 'signin' ? 'Sign In with Email' : 'Create Guardian Account'}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={busyAction === 'email_auth'}
+                  className="flex-1 px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+                >
+                  {emailAuthMode === 'signin' ? 'Sign In with Email' : 'Create Guardian Account'}
+                </button>
+                {emailAuthMode === 'signin' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleForgotPassword()}
+                    disabled={busyAction === 'reset_pwd'}
+                    className="px-3 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 text-xs font-medium cursor-pointer whitespace-nowrap"
+                  >
+                    {busyAction === 'reset_pwd' ? 'Sending...' : 'Forgot Password?'}
+                  </button>
+                )}
+              </div>
             </form>
           </div>
         </section>
@@ -2496,6 +2930,26 @@ export const LiveCloudFamilyConsole: React.FC = () => {
               <LogOut className="w-3.5 h-3.5" />
               <span>Sign Out</span>
             </button>
+          </div>
+
+          <div className="rounded-lg bg-slate-950 border border-slate-800 p-4 space-y-2">
+            <label className="space-y-1.5 block">
+              <span className="text-xs font-semibold text-indigo-300 flex items-center gap-1.5">
+                <Ticket className="w-3.5 h-3.5" />
+                <span>Pilot Invitation Code (100-Family Pilot Gate — FR-02)</span>
+              </span>
+              <input
+                type="text"
+                maxLength={32}
+                value={onboardPilotCode}
+                onChange={(e) => setOnboardPilotCode(e.target.value.toUpperCase())}
+                placeholder="FG31-XXXX-XXXX-XXXX"
+                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono tracking-wider text-white focus:outline-none focus:border-indigo-500"
+              />
+            </label>
+            <p className="text-[11px] text-slate-400">
+              Required for new v3.1 pilot families. Claimed atomically in a single-use SHA-256 transaction. Existing v3.0 families sign in automatically without needing a code.
+            </p>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -2657,6 +3111,21 @@ export const LiveCloudFamilyConsole: React.FC = () => {
               <Plus className="w-3.5 h-3.5" />
               <span>Add Child</span>
             </button>
+            {selectedChild && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingChild(selectedChild);
+                  setEditChildName(selectedChild.displayName);
+                  setEditChildAgeBand(selectedChild.ageBand);
+                  setEditChildStatus(selectedChild.status === 'ARCHIVED' ? 'ARCHIVED' : 'ACTIVE');
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 text-xs font-medium cursor-pointer whitespace-nowrap"
+              >
+                <Pencil className="w-3 h-3" />
+                <span>Edit Profile</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -2736,6 +3205,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             icon: Clock,
           },
           { id: 'devices', label: `Devices (${devices.length})`, icon: Smartphone },
+          { id: 'feedback', label: `Feedback (${feedbackList.length})`, icon: MessageSquare },
           { id: 'audit', label: `Governance, Alerts & PIN (${auditLogs.length})`, icon: ShieldAlert },
         ].map((item) => {
           const Icon = item.icon;
@@ -4131,78 +4601,165 @@ export const LiveCloudFamilyConsole: React.FC = () => {
 
           {devices.length === 0 ? (
             <div className="py-8 text-center text-xs text-slate-400 border-t border-slate-800">
-              No devices enrolled yet. Issue a 15-minute single-use Child Pairing QR and scan it in FamilyGuard Child v2.1.
+              No devices enrolled yet. Issue a 15-minute single-use FGCHILD31 Pairing QR (here or directly in Android Parent Mode) and scan it in FamilyGuard™ v3.1 Child Mode.
             </div>
           ) : (
             <div className="divide-y divide-slate-800 border-t border-slate-800">
               {devices.map((dev) => {
                 const conn = getConnectivityStatus(dev, nowMs);
+                const permMatrix: DevicePermissionMatrix = dev.permissions || {
+                  usageAccess: dev.usageAccessGranted ? 'GRANTED' : 'REQUIRED',
+                  overlay: dev.overlayGranted ? 'GRANTED' : 'REQUIRED',
+                  vpn: dev.vpnRunning ? 'GRANTED' : 'REQUIRED',
+                  batteryOptimization: dev.batteryUnoptimized ? 'GRANTED' : 'REQUIRED',
+                  accessibility: 'NOT_APPLICABLE',
+                  deviceAdmin:
+                    dev.provisioningMode === 'MANAGED_DEVICE_OWNER' ? 'GRANTED' : 'NOT_REQUESTED',
+                };
+                const permEntries: Array<[string, string]> = [
+                  ['Usage Access', permMatrix.usageAccess],
+                  ['Overlay', permMatrix.overlay],
+                  ['Local VPN', permMatrix.vpn],
+                  ['Battery Exemption', permMatrix.batteryOptimization],
+                  ['Accessibility', permMatrix.accessibility],
+                  ['Device Admin', permMatrix.deviceAdmin],
+                ];
                 return (
-                  <div
-                    key={dev.id}
-                    className="py-4 flex flex-wrap items-center justify-between gap-4 text-xs"
-                  >
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2 font-semibold text-white">
-                        <span>{dev.deviceName}</span>
-                        <span
-                          className={`font-mono text-[10px] ${
-                            dev.status === 'ACTIVE'
-                              ? 'text-emerald-400'
-                              : dev.status === 'DEGRADED'
-                              ? 'text-amber-400'
-                              : 'text-red-400'
-                          }`}
-                        >
-                          {dev.status}
-                        </span>
-                        <span className="text-slate-500">·</span>
-                        <span
-                          className={`font-mono text-[10px] ${
-                            conn.tone === 'emerald'
-                              ? 'text-emerald-400'
-                              : conn.tone === 'amber'
-                              ? 'text-amber-400'
-                              : 'text-red-400'
-                          }`}
-                        >
-                          {conn.label}
-                        </span>
-                        <span className="text-slate-500">·</span>
-                        <span className="font-mono text-[10px] text-slate-400">
-                          {formatProvisioningMode(dev.provisioningMode)}
-                        </span>
+                  <div key={dev.id} className="py-4 space-y-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-4">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 font-semibold text-white">
+                          {renamingDeviceId === dev.id ? (
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                maxLength={80}
+                                value={renameDeviceDraft}
+                                onChange={(e) => setRenameDeviceDraft(e.target.value)}
+                                className="bg-slate-950 border border-indigo-500 rounded px-2 py-1 text-xs text-white"
+                              />
+                              <button
+                                type="button"
+                                disabled={busyAction === `rename_${dev.id}`}
+                                onClick={() => void handleRenameDevice(dev)}
+                                className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-xs cursor-pointer"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setRenamingDeviceId(null)}
+                                className="px-2 py-1 rounded bg-slate-800 text-slate-300 text-xs cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <span>{dev.deviceLabel || dev.deviceName}</span>
+                              {dev.status !== 'REVOKED' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRenamingDeviceId(dev.id);
+                                    setRenameDeviceDraft(dev.deviceLabel || dev.deviceName);
+                                  }}
+                                  className="text-slate-400 hover:text-indigo-300 cursor-pointer"
+                                  title="Rename device"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+                              )}
+                            </>
+                          )}
+                          <span
+                            className={`font-mono text-[10px] ${
+                              dev.status === 'ACTIVE'
+                                ? 'text-emerald-400'
+                                : dev.status === 'DEGRADED'
+                                ? 'text-amber-400'
+                                : 'text-red-400'
+                            }`}
+                          >
+                            {dev.status}
+                          </span>
+                          <span className="text-slate-500">·</span>
+                          <span
+                            className={`font-mono text-[10px] ${
+                              conn.tone === 'emerald'
+                                ? 'text-emerald-400'
+                                : conn.tone === 'amber'
+                                ? 'text-amber-400'
+                                : 'text-red-400'
+                            }`}
+                          >
+                            {dev.connectivity || conn.label}
+                          </span>
+                          <span className="text-slate-500">·</span>
+                          <span className="font-mono text-[10px] text-slate-400">
+                            {formatProvisioningMode(dev.provisioningMode)}
+                          </span>
+                        </div>
+                        <div className="font-mono tabular-nums text-slate-400">
+                          {dev.model ? `${dev.model} · ` : ''}
+                          {dev.osVersion} · {dev.agentVersion} · Battery {dev.batteryPercent}%
+                          {dev.charging ? ' ⚡' : ''} · Enforced v
+                          {dev.enforcedPolicyVersion ?? dev.appliedPolicyVersion} ·{' '}
+                          {dev.installedApps?.length || 0} apps
+                          {dev.privateDnsActive
+                            ? ` · Private DNS: ${dev.privateDnsServer || 'ON'}`
+                            : ''}
+                        </div>
                       </div>
-                      <div className="font-mono tabular-nums text-slate-400">
-                        {dev.osVersion} · {dev.agentVersion} · Battery {dev.batteryPercent}%{dev.charging ? ' ⚡' : ''} · Enforced v{dev.enforcedPolicyVersion ?? dev.appliedPolicyVersion} · {dev.installedApps?.length || 0} apps
-                        {dev.privateDnsActive ? ` · Private DNS: ${dev.privateDnsServer || 'ON'}` : ''}
+
+                      <div className="flex items-center gap-2">
+                        <select
+                          value={dev.childId}
+                          disabled={dev.status === 'REVOKED'}
+                          onChange={(e) => void handleReassignDevice(dev, e.target.value)}
+                          className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white disabled:opacity-50"
+                        >
+                          {children.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.displayName}
+                            </option>
+                          ))}
+                        </select>
+
+                        {dev.status !== 'REVOKED' && (
+                          <button
+                            type="button"
+                            disabled={busyAction === `revoke_${dev.id}`}
+                            onClick={() => void handleRevokeDevice(dev)}
+                            className="px-3 py-1.5 rounded-lg bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/30 font-semibold cursor-pointer"
+                          >
+                            Revoke / Unpair
+                          </button>
+                        )}
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      <select
-                        value={dev.childId}
-                        disabled={dev.status === 'REVOKED'}
-                        onChange={(e) => void handleReassignDevice(dev, e.target.value)}
-                        className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white disabled:opacity-50"
-                      >
-                        {children.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.displayName}
-                          </option>
-                        ))}
-                      </select>
-
-                      {dev.status !== 'REVOKED' && (
-                        <button
-                          type="button"
-                          disabled={busyAction === `revoke_${dev.id}`}
-                          onClick={() => handleRevokeDevice(dev)}
-                          className="px-3 py-1.5 rounded-lg bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/30 font-semibold cursor-pointer"
+                    {/* 6-State Android OS Permission Matrix (FR-08) */}
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-1">
+                      {permEntries.map(([label, state]) => (
+                        <div
+                          key={label}
+                          className="rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5"
                         >
-                          Revoke / Unpair
-                        </button>
-                      )}
+                          <div className="text-[10px] text-slate-500">{label}</div>
+                          <div
+                            className={`font-mono text-[11px] font-semibold ${
+                              state === 'GRANTED'
+                                ? 'text-emerald-400'
+                                : state === 'REVOKED' || state === 'REQUIRED'
+                                ? 'text-amber-300'
+                                : 'text-slate-400'
+                            }`}
+                          >
+                            {state}
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   </div>
                 );
@@ -4244,9 +4801,260 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         </section>
       )}
 
+      {/* SECTION: PARENT FEEDBACK & OPT-IN DIAGNOSTICS CENTRE (FR-11, FR-12) */}
+      {activeSection === 'feedback' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <form
+            onSubmit={handleSubmitFeedback}
+            className="lg:col-span-6 rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4"
+          >
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <MessageSquare className="w-4 h-4 text-indigo-400" />
+                <span>Submit Product Feedback or Issue Report</span>
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Feedback routes to Support Triage with zero child activity exposure. Technical diagnostics are disabled by default and strictly opt-in per submission.
+              </p>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-300">Category</span>
+              <select
+                value={fbCategory}
+                onChange={(e) => setFbCategory(e.target.value as FeedbackCategory)}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white"
+              >
+                <option value="BUG_REPORT">Bug Report</option>
+                <option value="FEATURE_REQUEST">Feature Request</option>
+                <option value="USABILITY">Usability</option>
+                <option value="PERFORMANCE">Performance</option>
+                <option value="DEVICE_COMPATIBILITY">Device Compatibility</option>
+                <option value="GENERAL_FEEDBACK">General Feedback</option>
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-300">
+                Description (5–2,000 characters)
+              </span>
+              <textarea
+                rows={4}
+                required
+                minLength={5}
+                maxLength={2000}
+                placeholder="Describe what happened, expected behavior, or your suggestion..."
+                value={fbDescription}
+                onChange={(e) => setFbDescription(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+              />
+            </label>
+
+            {/* Opt-In Sanitized Diagnostics Toggle & Preview (FR-12) */}
+            <div className="rounded-lg bg-slate-950 border border-slate-800 p-4 space-y-3">
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <span className="text-xs font-semibold text-white">
+                  Attach Optional Sanitized Technical Diagnostics (OFF by default)
+                </span>
+                <input
+                  type="checkbox"
+                  checked={fbDiagnosticsOptIn}
+                  onChange={(e) => {
+                    setFbDiagnosticsOptIn(e.target.checked);
+                    if (!e.target.checked) setFbDiagnosticsConsent(false);
+                  }}
+                  className="rounded border-slate-700 bg-slate-900 text-indigo-600"
+                />
+              </label>
+
+              {fbDiagnosticsOptIn && (
+                <div className="space-y-3 pt-2 border-t border-slate-800 text-xs">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <input
+                      type="text"
+                      maxLength={80}
+                      placeholder="Optional error code (e.g. SYNC_409)"
+                      value={fbErrorCode}
+                      onChange={(e) => setFbErrorCode(e.target.value)}
+                      className="bg-slate-900 border border-slate-800 rounded px-2.5 py-1.5 text-xs text-white"
+                    />
+                    <input
+                      type="text"
+                      maxLength={300}
+                      placeholder="Optional technical note (auto-scrubbed)"
+                      value={fbDiagnosticNote}
+                      onChange={(e) => setFbDiagnosticNote(e.target.value)}
+                      className="bg-slate-900 border border-slate-800 rounded px-2.5 py-1.5 text-xs text-white"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold text-indigo-300">
+                      Exact Redacted Payload Preview (90-Day Retention, Zero Storage Cost)
+                    </div>
+                    <pre className="p-2.5 rounded bg-slate-900 border border-slate-800 font-mono text-[11px] text-slate-300 overflow-x-auto">
+                      {JSON.stringify(
+                        buildSanitizedDiagnosticPayload({
+                          appVersion: '3.1.0',
+                          buildNumber: '7',
+                          osVersion:
+                            typeof navigator !== 'undefined'
+                              ? String(navigator.platform || 'Web Browser').slice(0, 40)
+                              : 'Web Browser',
+                          deviceModelCoarse: 'Companion Web Console',
+                          syncState: 'IN_SYNC',
+                          connectivityState: 'CLOUD_ONLINE',
+                          policyVersionNumber: selectedChild?.policyVersion ?? 0,
+                          errorCode: fbErrorCode || 'NONE',
+                          scrubbedStackTrace: fbDiagnosticNote || '',
+                        }),
+                        null,
+                        2
+                      )}
+                    </pre>
+                    <p className="text-[11px] text-slate-400">
+                      Excluded automatically: emails, Bearer/JWT tokens, URLs, hex secrets, Guardian PINs, child names, messages, and browsing history.
+                    </p>
+                  </div>
+
+                  <label className="flex items-start gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={fbDiagnosticsConsent}
+                      onChange={(e) => setFbDiagnosticsConsent(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-700 bg-slate-900 text-indigo-600"
+                    />
+                    <span className="text-[11px] text-slate-200">
+                      I have reviewed the redacted diagnostic preview above and explicitly consent to attach it to this submission (auto-expires after 90 days).
+                    </span>
+                  </label>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="submit"
+              disabled={busyAction === 'submit_feedback'}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>{busyAction === 'submit_feedback' ? 'Submitting...' : 'Submit Feedback'}</span>
+            </button>
+          </form>
+
+          {/* My Family Feedback History */}
+          <section className="lg:col-span-6 rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                My Feedback History ({feedbackList.length})
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Live status updates and support notes for submissions from Android Parent Mode and this companion console.
+              </p>
+            </div>
+
+            {feedbackList.length === 0 ? (
+              <div className="py-10 text-center text-xs text-slate-500 border-t border-slate-800">
+                No feedback submissions yet for this family workspace.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-800 border-t border-slate-800">
+                {feedbackList.map((item) => (
+                  <div key={item.id} className="py-3.5 space-y-1.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
+                        <span className="text-white font-semibold">{item.category}</span>
+                        <span>·</span>
+                        <span>{item.platform}</span>
+                        <span>·</span>
+                        <span>v{item.appVersion}</span>
+                        {item.diagnosticsOptIn && (
+                          <>
+                            <span>·</span>
+                            <span className="text-indigo-300">Diagnostics attached</span>
+                          </>
+                        )}
+                      </div>
+                      <span
+                        className={`font-mono text-[11px] font-semibold ${
+                          item.status === 'RESOLVED' || item.status === 'CLOSED'
+                            ? 'text-emerald-400'
+                            : item.status === 'IN_PROGRESS' || item.status === 'PLANNED'
+                            ? 'text-indigo-300'
+                            : 'text-amber-300'
+                        }`}
+                      >
+                        {item.status}
+                      </span>
+                    </div>
+                    <p className="text-slate-300 leading-relaxed">{item.description}</p>
+                    {item.triageNote && (
+                      <div className="rounded bg-slate-950 border border-slate-800 px-3 py-2 text-[11px] text-emerald-300">
+                        Support Note: {item.triageNote}
+                      </div>
+                    )}
+                    <div className="text-[11px] font-mono tabular-nums text-slate-500">
+                      Submitted {formatTimestamp(item.createdAt)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
       {/* SECTION: IMMUTABLE AUDIT LOG & GUARDIAN PIN */}
       {activeSection === 'audit' && (
         <div className="space-y-6">
+          {/* Guardian Memberships Viewer (FR-04) */}
+          <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                  <Users className="w-4 h-4 text-indigo-400" />
+                  <span>Guardian Memberships &amp; Family Schema (FR-04)</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Multi-guardian role records bound to this tenant boundary. Schema v{family.schemaVersion || 30}
+                  {family.pilotInvitationId ? ` · Pilot Invite ${family.pilotInvitationId}` : ' · Grandfathered v3.0 / Owner Workspace'}.
+                </p>
+              </div>
+            </div>
+            {members.length === 0 ? (
+              <div className="rounded-lg bg-slate-950 border border-slate-800 px-4 py-3 text-xs text-slate-300 flex items-center justify-between">
+                <span>{family.guardianDisplayName} ({user.email})</span>
+                <span className="font-mono text-emerald-400">PRIMARY_GUARDIAN · ACTIVE</span>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg bg-slate-950">
+                {members.map((m) => (
+                  <div
+                    key={m.id}
+                    className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div>
+                      <span className="font-semibold text-white">
+                        {m.displayName || m.uid}
+                      </span>
+                      <span className="text-slate-500 font-mono ml-2">({m.uid.slice(0, 12)}…)</span>
+                    </div>
+                    <div className="font-mono text-[11px] flex items-center gap-2">
+                      <span className="text-indigo-300">{m.role}</span>
+                      <span className="text-slate-600">·</span>
+                      <span
+                        className={
+                          m.status === 'ACTIVE' ? 'text-emerald-400' : 'text-amber-300'
+                        }
+                      >
+                        {m.status}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
           {/* Guardian Anti-Tamper PIN Update */}
           <form
             onSubmit={handleUpdateGuardianPin}
@@ -4644,7 +5452,84 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         </div>
       )}
 
-      {/* MODAL 1: ISOLATED 15-MINUTE SINGLE-USE CHILD PAIRING QR (FGCHILD21:) */}
+      {/* MODAL: EDIT / ARCHIVE CHILD PROFILE (FR-05) */}
+      {editingChild && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveChildProfile}
+            className="w-full max-w-md rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-white">Edit Child Profile</h3>
+              <button
+                type="button"
+                onClick={() => setEditingChild(null)}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <label className="space-y-1.5 block">
+              <span className="text-xs font-semibold text-slate-300">Child Name</span>
+              <input
+                type="text"
+                required
+                maxLength={60}
+                value={editChildName}
+                onChange={(e) => setEditChildName(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm text-white"
+              />
+            </label>
+
+            <label className="space-y-1.5 block">
+              <span className="text-xs font-semibold text-slate-300">DPDP Age Band</span>
+              <select
+                value={editChildAgeBand}
+                onChange={(e) => setEditChildAgeBand(e.target.value as AgeBand)}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm text-white"
+              >
+                {(Object.keys(AGE_BAND_PRESETS) as AgeBand[]).map((band) => (
+                  <option key={band} value={band}>
+                    {AGE_BAND_PRESETS[band].label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-1.5 block">
+              <span className="text-xs font-semibold text-slate-300">Profile Status</span>
+              <select
+                value={editChildStatus}
+                onChange={(e) => setEditChildStatus(e.target.value as 'ACTIVE' | 'ARCHIVED')}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm text-white"
+              >
+                <option value="ACTIVE">Active</option>
+                <option value="ARCHIVED">Archived</option>
+              </select>
+            </label>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingChild(null)}
+                className="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyAction === 'edit_child'}
+                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+              >
+                {busyAction === 'edit_child' ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL 1: ISOLATED 15-MINUTE SINGLE-USE CHILD PAIRING QR (FGCHILD31:) */}
       {showChildPairModal && selectedChild && (
         <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-lg rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-5 max-h-[92vh] overflow-y-auto">
@@ -4706,10 +5591,10 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                 <div className="rounded-lg bg-slate-950 border border-slate-800 p-3.5 space-y-2 text-xs text-slate-300">
                   <div className="flex items-center gap-2 text-emerald-300 font-semibold">
                     <Shield className="w-3.5 h-3.5 shrink-0" />
-                    <span>Rev 1.2 — 256-Bit Single-Use Child Pairing (FGCHILD30)</span>
+                    <span>256-Bit Single-Use Child Pairing (FGCHILD31)</span>
                   </div>
                   <p className="text-slate-400 leading-relaxed">
-                    1. Scan this QR (or paste the <span className="font-mono text-slate-200">FGCHILD30:</span> payload) in <strong>FamilyGuard™ v3.0 (Child Mode)</strong>. You can also generate this exact 256-bit QR directly inside Parent Mode on Android without using the Web Console.
+                    1. Scan this QR (or paste the <span className="font-mono text-slate-200">FGCHILD31:</span> payload) in <strong>FamilyGuard™ v3.1 (Child Mode)</strong>. You can also generate this exact 256-bit QR directly inside Parent Mode on Android with zero Web Console dependency.
                   </p>
                   <p className="text-slate-400 leading-relaxed">
                     2. Ensure <strong>Anonymous Sign-In</strong> and <strong>Email/Password</strong> are enabled in Firebase Console (Authentication &rarr; Sign-in method) for project <span className="font-mono text-slate-200">{FIREBASE_PROJECT_ID}</span>.
@@ -4723,14 +5608,14 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                     className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
                   >
                     {copiedPair ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedPair ? 'FGCHILD30 Token Copied' : 'Copy FGCHILD30 Token'}</span>
+                    <span>{copiedPair ? 'FGCHILD31 Token Copied' : 'Copy FGCHILD31 Token'}</span>
                   </button>
                   <button
                     type="button"
-                    onClick={handleExpireActivePairingSession}
+                    onClick={() => void handleCancelActivePairingSession()}
                     className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-red-600/80 text-slate-300 hover:text-white text-xs font-semibold cursor-pointer"
                   >
-                    Expire Now
+                    Cancel Session
                   </button>
                   <button
                     type="button"

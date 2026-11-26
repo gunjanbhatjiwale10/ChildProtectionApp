@@ -4,6 +4,7 @@ import {
   getAuth,
   GoogleAuthProvider,
   sendEmailVerification,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
@@ -12,6 +13,7 @@ import firebaseConfig from '../firebase-applet-config.json';
 export {
   createUserWithEmailAndPassword,
   sendEmailVerification,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
 };
 
@@ -324,3 +326,110 @@ export function generateSyncCode(): string {
   }
   return out;
 }
+
+export const SCHEMA_VERSION_V31 = 31;
+export const PRIVACY_NOTICE_VERSION_V31 = 'v3.1-dpdp-2026-11';
+export const DIAGNOSTIC_CONSENT_VERSION_V31 = 'v3.1-diag-optin-90d';
+
+export type AndroidPermissionState =
+  | 'NOT_REQUESTED'
+  | 'REQUIRED'
+  | 'GRANTED'
+  | 'REVOKED'
+  | 'NOT_APPLICABLE'
+  | 'UNKNOWN';
+
+export interface DevicePermissionMatrix {
+  usageAccess: AndroidPermissionState;
+  overlay: AndroidPermissionState;
+  vpn: AndroidPermissionState;
+  batteryOptimization: AndroidPermissionState;
+  accessibility: AndroidPermissionState;
+  deviceAdmin: AndroidPermissionState;
+}
+
+/**
+ * Normalizes a human-typed pilot invite code (uppercase, stripped whitespace/hyphens).
+ */
+export function normalizePilotInviteCode(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+/**
+ * Computes the SHA-256 proof hash for a pilot invitation code (never stored in plaintext).
+ * Byte-for-byte identical to Android PilotInvitationClaimHelper.computeInviteHash().
+ */
+export async function computePilotInviteHash(rawCode: string): Promise<string> {
+  const normalized = normalizePilotInviteCode(rawCode);
+  return sha256Hex(`FG31_PILOT_INVITE:${normalized}`);
+}
+
+/**
+ * Derives a deterministic Firestore document ID for O(1) pilot invitation lookup without collection listing.
+ * Byte-for-byte identical to Android PilotInvitationClaimHelper.deriveInvitationDocId().
+ */
+export async function derivePilotInviteDocId(rawCode: string): Promise<string> {
+  const hash = await computePilotInviteHash(rawCode);
+  return `inv_${hash.slice(0, 24)}`;
+}
+
+/**
+ * Generates a human-friendly high-entropy pilot invitation code (e.g. FG31-XXXX-XXXX-XXXX).
+ */
+export function generatePilotInviteCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  let raw = '';
+  for (let i = 0; i < bytes.length; i++) {
+    raw += chars[bytes[i] % chars.length];
+  }
+  return `FG31-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
+}
+
+export interface SanitizedDiagnosticPayload {
+  appVersion: string;
+  buildNumber: string;
+  osVersion: string;
+  deviceModelCoarse: string;
+  syncState: string;
+  connectivityState: string;
+  policyVersionNumber: number;
+  errorCode: string;
+  scrubbedStackTrace: string;
+  capturedAtIso: string;
+}
+
+/**
+ * Automated sensitive-value scrubber for opt-in diagnostic reports (FR-12).
+ * Strips emails, Bearer/JWT tokens, URLs, hex secrets, and numeric PINs before upload.
+ */
+export function scrubSensitiveDiagnosticText(raw: string, maxLen = 1800): string {
+  if (!raw) return '';
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+/g, '[REDACTED_JWT]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]')
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[REDACTED_URL]')
+    .replace(/\b[a-f0-9]{32,}\b/gi, '[REDACTED_SECRET]')
+    .replace(/(pin|password|secret|token|apikey)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
+    .slice(0, maxLen);
+}
+
+export function buildSanitizedDiagnosticPayload(
+  input: Partial<SanitizedDiagnosticPayload>
+): SanitizedDiagnosticPayload {
+  return {
+    appVersion: String(input.appVersion || '3.1.0').slice(0, 40),
+    buildNumber: String(input.buildNumber || '7').slice(0, 20),
+    osVersion: String(input.osVersion || 'Web Browser').slice(0, 40),
+    deviceModelCoarse: String(input.deviceModelCoarse || 'Desktop Web').slice(0, 80),
+    syncState: String(input.syncState || 'IN_SYNC').slice(0, 40),
+    connectivityState: String(input.connectivityState || 'CLOUD_ONLINE').slice(0, 40),
+    policyVersionNumber: Math.max(0, Math.min(1_000_000, Math.trunc(input.policyVersionNumber ?? 0))),
+    errorCode: scrubSensitiveDiagnosticText(String(input.errorCode || 'NONE'), 80),
+    scrubbedStackTrace: scrubSensitiveDiagnosticText(String(input.scrubbedStackTrace || ''), 1800),
+    capturedAtIso: new Date().toISOString().slice(0, 30),
+  };
+}
+

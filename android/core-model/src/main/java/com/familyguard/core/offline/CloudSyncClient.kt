@@ -55,6 +55,14 @@ data class GuardianBootstrapResult(
     val success: Boolean,
     val session: ParentCloudSession? = null,
     val emailVerificationRequired: Boolean = false,
+    val pilotInvitationRequired: Boolean = false,
+    val message: String = ""
+)
+
+data class FeedbackHistoryFetchResult(
+    val success: Boolean,
+    val items: List<FeedbackRecord> = emptyList(),
+    val refreshedSession: ParentCloudSession? = null,
     val message: String = ""
 )
 
@@ -106,7 +114,7 @@ object CloudSyncClient {
 
     private const val TIMEOUT_MS = 9000
     private const val REFRESH_BUFFER_MS = 180_000L
-    const val AGENT_VERSION = "v3.0.0"
+    const val AGENT_VERSION = "v3.1.0"
 
     // Default Firebase Starter Tier configuration matching firebase-applet-config.json
     const val DEFAULT_PROJECT_ID = "steam-tine-083d0"
@@ -226,6 +234,35 @@ object CloudSyncClient {
         }
     }
 
+    /**
+     * FR-01: In-app Guardian password reset via Firebase Identity Toolkit REST API.
+     */
+    suspend fun sendGuardianPasswordResetEmail(
+        email: String,
+        apiKey: String = DEFAULT_API_KEY
+    ): CloudSyncResult = withContext(Dispatchers.IO) {
+        val cleanEmail = email.trim()
+        if (cleanEmail.isBlank() || !cleanEmail.contains("@")) {
+            return@withContext CloudSyncResult(false, message = "Enter a valid Guardian email address first.")
+        }
+        try {
+            val url = URL("https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=$apiKey")
+            val bodyJson = JSONObject()
+                .put("requestType", "PASSWORD_RESET")
+                .put("email", cleanEmail)
+                .toString()
+            val (code, body) = executeRawRequest(url, "POST", mapOf("Content-Type" to "application/json"), bodyJson)
+            if (code in 200..299) {
+                CloudSyncResult(true, statusCode = code, message = "Password reset link sent to $cleanEmail.")
+            } else {
+                val err = runCatching { JSONObject(body).optJSONObject("error")?.optString("message", "") }.getOrNull().orEmpty()
+                CloudSyncResult(false, statusCode = code, message = friendlyAuthError(err.ifBlank { "HTTP_$code" }))
+            }
+        } catch (t: Throwable) {
+            CloudSyncResult(false, message = "Password reset unreachable (${t.message ?: "offline"})")
+        }
+    }
+
     suspend fun lookupGuardianAccount(
         idToken: String,
         apiKey: String = DEFAULT_API_KEY
@@ -254,8 +291,8 @@ object CloudSyncClient {
     }
 
     /**
-     * Fetches the Guardian's existing family in Firestore (ownerUid == uid) or provisions a fresh
-     * family + primary child profile directly from Parent Mode on Android (zero Web Console needed).
+     * Fetches the Guardian's existing family in Firestore (ownerUid == uid, including grandfathered v3.0 families)
+     * or provisions a fresh v3.1 family atomically claiming a single-use pilot invitation + primary guardian membership.
      */
     suspend fun bootstrapOrFetchGuardianFamily(
         auth: AuthTokenResult,
@@ -265,7 +302,9 @@ object CloudSyncClient {
         policyPublicKeySpkiB64: String,
         projectId: String = DEFAULT_PROJECT_ID,
         databaseId: String = DEFAULT_DATABASE_ID,
-        apiKey: String = DEFAULT_API_KEY
+        apiKey: String = DEFAULT_API_KEY,
+        pilotInvitationCode: String = "",
+        privacyNoticeVersion: String = PilotInvitationClaimHelper.PRIVACY_NOTICE_VERSION_V31
     ): GuardianBootstrapResult = withContext(Dispatchers.IO) {
         if (!auth.success || auth.uid.isBlank() || auth.idToken.isBlank()) {
             return@withContext GuardianBootstrapResult(false, message = auth.message.ifBlank { "Guardian authentication required" })
@@ -298,7 +337,7 @@ object CloudSyncClient {
             )
         }
         try {
-            // 1) Check if Guardian already owns a family
+            // 1) Check if Guardian already owns a family (grandfathers existing v3.0 families cleanly!)
             val queryUrl = URL("${baseUrl(projectId, databaseId)}:runQuery")
             val queryBody = JSONObject().put(
                 "structuredQuery",
@@ -325,13 +364,12 @@ object CloudSyncClient {
                     val existingFid = doc.optString("name", "").substringAfterLast('/')
                     val fFields = doc.optJSONObject("fields")
                     val existingFamName = fsString(fFields, "familyName") ?: fsString(fFields, "name") ?: familyName
-                    val existingSyncCode = fsString(fFields, "syncCode") ?: "SYNC30"
+                    val existingSyncCode = fsString(fFields, "syncCode") ?: "SYNC31"
                     val existingHmac = fsString(fFields, "hmacSecretHex")?.takeIf { it.length >= 32 }
                         ?: OfflineCryptoHelper.generateSecretHex(32)
                     val existingPin = fsString(fFields, "guardianPinHash")?.takeIf { it.isNotBlank() } ?: guardianPinHash
                     val remotePubKey = fsString(fFields, "policyPublicKeySpkiB64") ?: ""
 
-                    // Publish Guardian's AndroidKeyStore ECDSA public key to family doc if not yet set
                     val effectivePubKey = if (policyPublicKeySpkiB64.isNotBlank()) policyPublicKeySpkiB64 else remotePubKey
                     if (policyPublicKeySpkiB64.isNotBlank() && remotePubKey != policyPublicKeySpkiB64) {
                         val famPath = docPath(projectId, databaseId, "families/$existingFid")
@@ -347,7 +385,7 @@ object CloudSyncClient {
                                                 "fields",
                                                 JSONObject()
                                                     .put("policyPublicKeySpkiB64", strVal(policyPublicKeySpkiB64))
-                                                    .put("schemaVersion", intVal(3))
+                                                    .put("schemaVersion", intVal(PilotInvitationClaimHelper.SCHEMA_VERSION_V31))
                                             )
                                     )
                                     .put(
@@ -404,7 +442,26 @@ object CloudSyncClient {
                 }
             }
 
-            // 2) Provision a brand-new family + primary child profile atomically
+            // 2) New v3.1 family enrollment: validate single-use pilot invitation code (unless platform admin)
+            val isBootstrappedOwner = auth.email.trim().equals("gunjan.bhatjiwale@gmail.com", ignoreCase = true)
+            val invitePair = if (pilotInvitationCode.isNotBlank()) {
+                PilotInvitationClaimHelper.deriveDocIdAndHash(pilotInvitationCode)
+                    ?: return@withContext GuardianBootstrapResult(
+                        success = false,
+                        pilotInvitationRequired = true,
+                        message = "Invalid Pilot Invitation Code format. Enter the full code provided by your pilot administrator (e.g., FG31-XXXX-XXXX-XXXX)."
+                    )
+            } else {
+                if (!isBootstrappedOwner) {
+                    return@withContext GuardianBootstrapResult(
+                        success = false,
+                        pilotInvitationRequired = true,
+                        message = "Pilot Invitation Code required to create a new FamilyGuard™ v3.1 family workspace."
+                    )
+                }
+                null
+            }
+
             val newFamilyId = "fam_${System.currentTimeMillis().toString(36)}_${OfflineCryptoHelper.generateSecretHex(3)}"
             val newChildId = "child-primary-01"
             val newSyncCode = OfflineCryptoHelper.generateSixDigitCode()
@@ -421,25 +478,116 @@ object CloudSyncClient {
             ).signAsymmetric(newHmac, actor = "PARENT_ANDROID")
 
             val famPath = docPath(projectId, databaseId, "families/$newFamilyId")
+            val memberPath = docPath(projectId, databaseId, "families/$newFamilyId/members/${auth.uid}")
             val childPath = docPath(projectId, databaseId, "families/$newFamilyId/children/$newChildId")
 
             val famFields = JSONObject()
                 .put("ownerUid", strVal(auth.uid))
                 .put("familyName", strVal(safeFamilyName))
                 .put("guardianDisplayName", strVal(safeOwnerName))
+                .put("status", strVal(FamilyGovernanceConstants.FAMILY_ACTIVE))
                 .put("dpdpConsentAccepted", boolVal(true))
-                .put("dpdpConsentVersion", strVal("DPDP-2023-v3.0"))
+                .put("dpdpConsentVersion", strVal("DPDP-2023-v3.1"))
+                .put("privacyNoticeVersion", strVal(privacyNoticeVersion.take(32)))
                 .put("guardianPinHash", strVal(guardianPinHash))
                 .put("syncCode", strVal(newSyncCode))
                 .put("hmacSecretHex", strVal(newHmac))
                 .put("policyPublicKeySpkiB64", strVal(policyPublicKeySpkiB64))
-                .put("schemaVersion", intVal(3))
+                .put("schemaVersion", intVal(PilotInvitationClaimHelper.SCHEMA_VERSION_V31))
+                .put("planTier", strVal("FREE_STARTER"))
+            if (invitePair != null) {
+                famFields.put("pilotInvitationId", strVal(invitePair.first))
+            }
 
+            val memberFields = JSONObject()
+                .put("familyId", strVal(newFamilyId))
+                .put("ownerUid", strVal(auth.uid))
+                .put("uid", strVal(auth.uid))
+                .put("displayName", strVal(safeOwnerName))
+                .put("role", strVal(FamilyGovernanceConstants.ROLE_PRIMARY_GUARDIAN))
+                .put("status", strVal("ACTIVE"))
+                .put("invitedBy", strVal(auth.uid))
+
+            // Commit 1: Atomically claim pilotInvitation (if provided) + create families/{fid} + create members/{uid}
+            val setupWrites = JSONArray()
+            if (invitePair != null) {
+                val (invDocId, invHash) = invitePair
+                val invPath = docPath(projectId, databaseId, "pilotInvitations/$invDocId")
+                val invFields = JSONObject()
+                    .put("status", strVal("CLAIMED"))
+                    .put("claimProof", strVal(invHash))
+                    .put("claimedByUid", strVal(auth.uid))
+                    .put("claimedFamilyId", strVal(newFamilyId))
+                setupWrites.put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", invPath).put("fields", invFields))
+                        .put(
+                            "updateMask",
+                            JSONObject().put(
+                                "fieldPaths",
+                                JSONArray()
+                                    .put("status")
+                                    .put("claimProof")
+                                    .put("claimedByUid")
+                                    .put("claimedFamilyId")
+                            )
+                        )
+                        .put("currentDocument", JSONObject().put("exists", true))
+                        .put(
+                            "updateTransforms",
+                            JSONArray()
+                                .put(serverTimeTransform("claimedAt"))
+                                .put(serverTimeTransform("updatedAt"))
+                        )
+                )
+            }
+            setupWrites.put(
+                JSONObject()
+                    .put("update", JSONObject().put("name", famPath).put("fields", famFields))
+                    .put("currentDocument", JSONObject().put("exists", false))
+                    .put(
+                        "updateTransforms",
+                        JSONArray()
+                            .put(serverTimeTransform("consentTimestamp"))
+                            .put(serverTimeTransform("createdAt"))
+                            .put(serverTimeTransform("updatedAt"))
+                    )
+            )
+            setupWrites.put(
+                JSONObject()
+                    .put("update", JSONObject().put("name", memberPath).put("fields", memberFields))
+                    .put("currentDocument", JSONObject().put("exists", false))
+                    .put(
+                        "updateTransforms",
+                        JSONArray()
+                            .put(serverTimeTransform("createdAt"))
+                            .put(serverTimeTransform("updatedAt"))
+                    )
+            )
+
+            val commitUrl = URL("${baseUrl(projectId, databaseId)}:commit")
+            val (code, body) = executeRequest(commitUrl, "POST", auth.idToken, JSONObject().put("writes", setupWrites).toString())
+            if (code !in 200..299) {
+                val msg = if ((code == 403 || code == 404) && invitePair != null) {
+                    "Pilot Invitation Code was rejected (invalid, already claimed, revoked, or expired). Verify your code with the pilot administrator."
+                } else {
+                    friendlyFirestoreError(code, body)
+                }
+                return@withContext GuardianBootstrapResult(
+                    success = false,
+                    pilotInvitationRequired = invitePair != null && (code == 403 || code == 404),
+                    message = msg
+                )
+            }
+
+            // Commit 2: Create initial primary child profile now that families/{newFamilyId} exists
             val childFields = JSONObject()
                 .put("familyId", strVal(newFamilyId))
                 .put("ownerUid", strVal(auth.uid))
                 .put("displayName", strVal(safeChildName))
                 .put("ageBand", strVal("9_TO_12"))
+                .put("avatarId", strVal("avatar_default"))
+                .put("status", strVal(FamilyGovernanceConstants.CHILD_ACTIVE))
                 .put("policyVersion", intVal(1))
                 .put("dailyTotalLimitMinutes", intVal(initialPolicy.dailyTotalLimitMinutes))
                 .put("instantLockActive", boolVal(false))
@@ -461,58 +609,41 @@ object CloudSyncClient {
                 .put("policySignature", strVal(initialPolicy.policySignature.take(256)))
                 .put("policyAlgorithm", strVal(initialPolicy.policyAlgorithm))
                 .put("publishedByActor", strVal("PARENT_ANDROID"))
-                .put("schemaVersion", intVal(3))
+                .put("schemaVersion", intVal(PilotInvitationClaimHelper.SCHEMA_VERSION_V31))
 
-            val writes = JSONArray()
-                .put(
-                    JSONObject()
-                        .put("update", JSONObject().put("name", famPath).put("fields", famFields))
-                        .put("currentDocument", JSONObject().put("exists", false))
-                        .put(
-                            "updateTransforms",
-                            JSONArray()
-                                .put(serverTimeTransform("createdAt"))
-                                .put(serverTimeTransform("updatedAt"))
-                        )
-                )
-                .put(
-                    JSONObject()
-                        .put("update", JSONObject().put("name", childPath).put("fields", childFields))
-                        .put("currentDocument", JSONObject().put("exists", false))
-                        .put(
-                            "updateTransforms",
-                            JSONArray()
-                                .put(serverTimeTransform("createdAt"))
-                                .put(serverTimeTransform("updatedAt"))
-                        )
-                )
+            val childWrites = JSONArray().put(
+                JSONObject()
+                    .put("update", JSONObject().put("name", childPath).put("fields", childFields))
+                    .put("currentDocument", JSONObject().put("exists", false))
+                    .put(
+                        "updateTransforms",
+                        JSONArray()
+                            .put(serverTimeTransform("createdAt"))
+                            .put(serverTimeTransform("updatedAt"))
+                    )
+            )
+            executeRequest(commitUrl, "POST", auth.idToken, JSONObject().put("writes", childWrites).toString())
 
-            val commitUrl = URL("${baseUrl(projectId, databaseId)}:commit")
-            val (code, body) = executeRequest(commitUrl, "POST", auth.idToken, JSONObject().put("writes", writes).toString())
-            if (code in 200..299) {
-                val session = ParentCloudSession(
-                    projectId = projectId,
-                    databaseId = databaseId,
-                    apiKey = apiKey,
-                    familyId = newFamilyId,
-                    familyName = safeFamilyName,
-                    ownerUid = auth.uid,
-                    childId = newChildId,
-                    childName = safeChildName,
-                    syncCode = newSyncCode,
-                    hmacSecretHex = newHmac,
-                    guardianPinHash = guardianPinHash,
-                    refreshToken = auth.refreshToken,
-                    idToken = auth.idToken,
-                    idTokenExpiresAtMs = auth.expiresAtMs,
-                    policyPublicKeySpkiB64 = policyPublicKeySpkiB64,
-                    email = auth.email,
-                    emailVerified = true
-                )
-                GuardianBootstrapResult(true, session = session, message = "Provisioned family '$safeFamilyName' directly from Parent Mode")
-            } else {
-                GuardianBootstrapResult(false, message = friendlyFirestoreError(code, body))
-            }
+            val session = ParentCloudSession(
+                projectId = projectId,
+                databaseId = databaseId,
+                apiKey = apiKey,
+                familyId = newFamilyId,
+                familyName = safeFamilyName,
+                ownerUid = auth.uid,
+                childId = newChildId,
+                childName = safeChildName,
+                syncCode = newSyncCode,
+                hmacSecretHex = newHmac,
+                guardianPinHash = guardianPinHash,
+                refreshToken = auth.refreshToken,
+                idToken = auth.idToken,
+                idTokenExpiresAtMs = auth.expiresAtMs,
+                policyPublicKeySpkiB64 = policyPublicKeySpkiB64,
+                email = auth.email,
+                emailVerified = true
+            )
+            GuardianBootstrapResult(true, session = session, message = "Provisioned family '$safeFamilyName' directly from Parent Mode")
         } catch (t: Throwable) {
             GuardianBootstrapResult(false, message = "Family bootstrap offline (${t.message ?: "network"})")
         }
@@ -680,10 +811,10 @@ object CloudSyncClient {
         try {
             var active = ensureFreshParentSession(parentSession)
             val sessionId = "pair_${System.currentTimeMillis().toString(36)}_${OfflineCryptoHelper.generateSecretHex(6)}"
-            // Rev 1.2: 256-bit cryptographically random secret (never stored in Firestore; only its SHA-256 hash is stored)
             val pairingSecret256Hex = OfflineCryptoHelper.generateSecretHex(32)
-            val shortDisplayCode = pairingSecret256Hex.take(8).uppercase()
+            val sixDigitFallback = OfflineCryptoHelper.generateSixDigitCode()
             val claimCodeHash = OfflineCryptoHelper.computeV30PairingClaimHash(sessionId, pairingSecret256Hex)
+            val numericCodeHash = OfflineCryptoHelper.computePairingClaimHash(sessionId, sixDigitFallback)
             val expiresAtMs = System.currentTimeMillis() + 15 * 60_000L
 
             val fullName = docPath(active.projectId, active.databaseId, "families/${active.familyId}/pairingSessions/$sessionId")
@@ -693,9 +824,11 @@ object CloudSyncClient {
                 .put("childId", strVal(childId))
                 .put("childName", strVal(childName.take(60)))
                 .put("claimCodeHash", strVal(claimCodeHash))
+                .put("numericCodeHash", strVal(numericCodeHash))
                 .put("claimProof", strVal(""))
-                .put("status", strVal("PENDING"))
-                .put("pairingProtocol", strVal(ChildPairingPayload.PROTOCOL_V30))
+                .put("status", strVal("OPEN"))
+                .put("pairingProtocol", strVal(ChildPairingPayload.PROTOCOL_V31))
+                .put("createdByUid", strVal(active.ownerUid))
                 .put("claimedByDeviceUid", strVal(""))
                 .put("claimedDeviceId", strVal(""))
                 .put("expiresAt", timestampVal(expiresAtMs))
@@ -734,25 +867,71 @@ object CloudSyncClient {
                     childId = childId,
                     childName = childName,
                     sessionId = sessionId,
-                    sixDigitCode = shortDisplayCode,
+                    sixDigitCode = sixDigitFallback,
                     hmacSecretHex = active.hmacSecretHex,
                     guardianPinHash = active.guardianPinHash,
                     expiresAtMillis = expiresAtMs,
                     pairingSecretHex = pairingSecret256Hex,
                     policyPublicKeySpkiB64 = active.policyPublicKeySpkiB64,
-                    protocol = ChildPairingPayload.PROTOCOL_V30
+                    protocol = ChildPairingPayload.PROTOCOL_V31
                 )
                 PairingSessionIssueResult(
                     success = true,
                     payload = payload,
                     refreshedSession = active,
-                    message = "15-minute 256-bit single-use Child pairing QR created (FGCHILD30)"
+                    message = "15-minute single-use Child pairing QR created (FGCHILD31)"
                 )
             } else {
                 PairingSessionIssueResult(false, refreshedSession = active, message = friendlyFirestoreError(code, body))
             }
         } catch (t: Throwable) {
             PairingSessionIssueResult(false, message = "Pairing issue offline (${t.message ?: "network"})")
+        }
+    }
+
+    /**
+     * FR-06: Cancel an active OPEN/PENDING pairing session immediately so it can never be claimed.
+     */
+    suspend fun cancelPairingSession(
+        parentSession: ParentCloudSession,
+        sessionId: String
+    ): CloudSyncResult = withContext(Dispatchers.IO) {
+        try {
+            var active = ensureFreshParentSession(parentSession)
+            val safeSid = sessionId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(128)
+            val fullName = docPath(active.projectId, active.databaseId, "families/${active.familyId}/pairingSessions/$safeSid")
+            val commitBody = JSONObject().put(
+                "writes",
+                JSONArray().put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", fullName).put("fields", JSONObject().put("status", strVal("CANCELLED"))))
+                        .put("updateMask", JSONObject().put("fieldPaths", JSONArray().put("status")))
+                        .put(
+                            "updateTransforms",
+                            JSONArray()
+                                .put(serverTimeTransform("cancelledAt"))
+                                .put(serverTimeTransform("updatedAt"))
+                        )
+                )
+            ).toString()
+            val commitUrl = URL("${baseUrl(active.projectId, active.databaseId)}:commit")
+            var (code, body) = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+            if (code == 401 && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+                code = retry.first
+                body = retry.second
+            }
+            CloudSyncResult(
+                success = code in 200..299,
+                statusCode = code,
+                refreshedToken = active.idToken,
+                refreshedRefreshToken = active.refreshToken,
+                refreshedExpiresAtMs = active.idTokenExpiresAtMs,
+                message = if (code in 200..299) "Pairing session cancelled" else friendlyFirestoreError(code, body)
+            )
+        } catch (t: Throwable) {
+            CloudSyncResult(false, message = "Cancel pairing offline (${t.message ?: "network"})")
         }
     }
 
@@ -984,33 +1163,166 @@ object CloudSyncClient {
                 val fields = doc.optJSONObject("fields") ?: continue
                 val devId = doc.optString("name", "").substringAfterLast('/')
                 val applied = fsInt(fields, "appliedPolicyVersion") ?: 0
+                val usageGranted = fsBool(fields, "usageAccessGranted") ?: false
+                val overlayGranted = fsBool(fields, "overlayGranted") ?: false
+                val vpnRunning = fsBool(fields, "vpnRunning") ?: false
+                val batteryUnopt = fsBool(fields, "batteryUnoptimized") ?: false
+                val provMode = fsString(fields, "provisioningMode") ?: "STANDARD_COMPANION"
+                val parsedPerms = parseDevicePermissions(
+                    fields = fields,
+                    usageAccessGranted = usageGranted,
+                    overlayGranted = overlayGranted,
+                    vpnRunning = vpnRunning,
+                    batteryUnoptimized = batteryUnopt,
+                    provisioningMode = provMode
+                )
+                val devName = fsString(fields, "deviceName") ?: devId
                 devices.add(
                     CloudDeviceStatus(
                         deviceId = devId,
                         deviceAuthUid = fsString(fields, "deviceAuthUid") ?: "",
                         childId = fsString(fields, "childId") ?: "",
-                        deviceName = fsString(fields, "deviceName") ?: devId,
+                        deviceName = devName,
                         status = fsString(fields, "status") ?: "ACTIVE",
-                        provisioningMode = fsString(fields, "provisioningMode") ?: "STANDARD_COMPANION",
+                        provisioningMode = provMode,
                         syncTransport = fsString(fields, "syncTransport") ?: "HYBRID",
                         batteryPercent = fsInt(fields, "batteryPercent") ?: 100,
                         charging = fsBool(fields, "charging") ?: false,
                         todayUsedMinutes = fsInt(fields, "todayUsedMinutes") ?: 0,
-                        usageAccessGranted = fsBool(fields, "usageAccessGranted") ?: false,
-                        overlayGranted = fsBool(fields, "overlayGranted") ?: false,
-                        vpnRunning = fsBool(fields, "vpnRunning") ?: false,
-                        batteryUnoptimized = fsBool(fields, "batteryUnoptimized") ?: false,
+                        usageAccessGranted = usageGranted,
+                        overlayGranted = overlayGranted,
+                        vpnRunning = vpnRunning,
+                        batteryUnoptimized = batteryUnopt,
                         privateDnsActive = fsBool(fields, "privateDnsActive") ?: false,
                         privateDnsServer = fsString(fields, "privateDnsServer") ?: "",
                         receivedPolicyVersion = fsInt(fields, "receivedPolicyVersion") ?: applied,
                         enforcedPolicyVersion = fsInt(fields, "enforcedPolicyVersion") ?: applied,
-                        lastSeenAtMillis = fsTimestampMs(fields, "lastSeenAt")
+                        lastSeenAtMillis = fsTimestampMs(fields, "lastSeenAt"),
+                        deviceLabel = fsString(fields, "deviceLabel") ?: devName,
+                        model = fsString(fields, "model") ?: "",
+                        connectivity = fsString(fields, "connectivity") ?: FamilyGovernanceConstants.CONN_HYBRID_ONLINE,
+                        permissions = parsedPerms
                     )
                 )
             }
             FamilyDevicesFetchResult(true, devices = devices, refreshedSession = active, message = "Fetched ${devices.size} devices")
         } catch (t: Throwable) {
             FamilyDevicesFetchResult(false, message = "Devices offline (${t.message ?: "network"})")
+        }
+    }
+
+    /**
+     * FR-08: Rename a paired Child device from Parent Mode (updates deviceName + deviceLabel).
+     */
+    suspend fun renameDeviceInCloud(
+        parentSession: ParentCloudSession,
+        deviceId: String,
+        newName: String
+    ): CloudSyncResult = withContext(Dispatchers.IO) {
+        val cleanName = newName.trim().take(80)
+        if (cleanName.isBlank()) {
+            return@withContext CloudSyncResult(false, message = "Device name cannot be empty.")
+        }
+        try {
+            var active = ensureFreshParentSession(parentSession)
+            val safeDev = deviceId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
+            val devPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}/devices/$safeDev")
+            val fields = JSONObject()
+                .put("deviceName", strVal(cleanName))
+                .put("deviceLabel", strVal(cleanName))
+            val commitBody = JSONObject().put(
+                "writes",
+                JSONArray().put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", devPath).put("fields", fields))
+                        .put("updateMask", JSONObject().put("fieldPaths", JSONArray().put("deviceName").put("deviceLabel")))
+                        .put("updateTransforms", JSONArray().put(serverTimeTransform("updatedAt")))
+                )
+            ).toString()
+            val commitUrl = URL("${baseUrl(active.projectId, active.databaseId)}:commit")
+            var (code, body) = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+            if (code == 401 && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+                code = retry.first
+                body = retry.second
+            }
+            CloudSyncResult(
+                success = code in 200..299,
+                statusCode = code,
+                refreshedToken = active.idToken,
+                refreshedRefreshToken = active.refreshToken,
+                refreshedExpiresAtMs = active.idTokenExpiresAtMs,
+                message = if (code in 200..299) "Device renamed to '$cleanName'" else friendlyFirestoreError(code, body)
+            )
+        } catch (t: Throwable) {
+            CloudSyncResult(false, message = "Device rename offline (${t.message ?: "network"})")
+        }
+    }
+
+    /**
+     * FR-05: Update child profile display name, age band, avatar, or archive status.
+     */
+    suspend fun updateChildProfileMetadata(
+        parentSession: ParentCloudSession,
+        childId: String,
+        displayName: String,
+        ageBand: String = "9_TO_12",
+        avatarId: String = "avatar_default",
+        status: String = FamilyGovernanceConstants.CHILD_ACTIVE
+    ): CloudSyncResult = withContext(Dispatchers.IO) {
+        val cleanName = displayName.trim().take(60)
+        if (cleanName.isBlank()) {
+            return@withContext CloudSyncResult(false, message = "Child name cannot be empty.")
+        }
+        val safeAge = if (ageBand in listOf("UNDER_9", "9_TO_12", "13_TO_15", "16_PLUS")) ageBand else "9_TO_12"
+        val safeStatus = if (status == FamilyGovernanceConstants.CHILD_ARCHIVED) {
+            FamilyGovernanceConstants.CHILD_ARCHIVED
+        } else {
+            FamilyGovernanceConstants.CHILD_ACTIVE
+        }
+        try {
+            var active = ensureFreshParentSession(parentSession)
+            val safeChildId = childId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
+            val childPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}/children/$safeChildId")
+            val fields = JSONObject()
+                .put("displayName", strVal(cleanName))
+                .put("ageBand", strVal(safeAge))
+                .put("avatarId", strVal(avatarId.trim().take(40).ifBlank { "avatar_default" }))
+                .put("status", strVal(safeStatus))
+            val commitBody = JSONObject().put(
+                "writes",
+                JSONArray().put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", childPath).put("fields", fields))
+                        .put(
+                            "updateMask",
+                            JSONObject().put(
+                                "fieldPaths",
+                                JSONArray().put("displayName").put("ageBand").put("avatarId").put("status")
+                            )
+                        )
+                        .put("updateTransforms", JSONArray().put(serverTimeTransform("updatedAt")))
+                )
+            ).toString()
+            val commitUrl = URL("${baseUrl(active.projectId, active.databaseId)}:commit")
+            var (code, body) = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+            if (code == 401 && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+                code = retry.first
+                body = retry.second
+            }
+            CloudSyncResult(
+                success = code in 200..299,
+                statusCode = code,
+                refreshedToken = active.idToken,
+                refreshedRefreshToken = active.refreshToken,
+                refreshedExpiresAtMs = active.idTokenExpiresAtMs,
+                message = if (code in 200..299) "Updated child profile '$cleanName'" else friendlyFirestoreError(code, body)
+            )
+        } catch (t: Throwable) {
+            CloudSyncResult(false, message = "Profile update offline (${t.message ?: "network"})")
         }
     }
 
@@ -1031,7 +1343,12 @@ object CloudSyncClient {
                 JSONObject()
                     .put("update", JSONObject().put("name", devPath).put("fields", JSONObject().put("status", strVal("REVOKED"))))
                     .put("updateMask", JSONObject().put("fieldPaths", JSONArray().put("status")))
-                    .put("updateTransforms", JSONArray().put(serverTimeTransform("updatedAt")))
+                    .put(
+                        "updateTransforms",
+                        JSONArray()
+                            .put(serverTimeTransform("revokedAt"))
+                            .put(serverTimeTransform("updatedAt"))
+                    )
             )
             if (deviceAuthUid.isNotBlank()) {
                 val authPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}/deviceAuth/$deviceAuthUid")
@@ -1279,12 +1596,24 @@ object CloudSyncClient {
                 }
             }
 
+            val normalizedPerms = telemetry.permissions.normalized()
+            val coarseModel = telemetry.model.ifBlank { "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim() }.take(80)
+            val safeConnectivity = if (telemetry.connectivity in listOf(
+                    FamilyGovernanceConstants.CONN_CLOUD_ONLINE,
+                    FamilyGovernanceConstants.CONN_LAN_ONLY,
+                    FamilyGovernanceConstants.CONN_HYBRID_ONLINE,
+                    FamilyGovernanceConstants.CONN_OFFLINE
+                )
+            ) telemetry.connectivity else FamilyGovernanceConstants.CONN_HYBRID_ONLINE
+
             val docFields = JSONObject()
                 .put("deviceName", strVal(telemetry.deviceName.take(80)))
+                .put("model", strVal(coarseModel))
                 .put("osVersion", strVal("Android ${android.os.Build.VERSION.RELEASE}".take(40)))
                 .put("agentVersion", strVal(AGENT_VERSION))
                 .put("provisioningMode", strVal(telemetry.provisioningMode))
                 .put("syncTransport", strVal("HYBRID"))
+                .put("connectivity", strVal(safeConnectivity))
                 .put("status", strVal(statusStr))
                 .put("batteryPercent", intVal(telemetry.batteryPercent.coerceIn(0, 100)))
                 .put("charging", boolVal(telemetry.charging))
@@ -1293,6 +1622,7 @@ object CloudSyncClient {
                 .put("overlayGranted", boolVal(telemetry.overlayGranted))
                 .put("vpnRunning", boolVal(telemetry.vpnRunning))
                 .put("batteryUnoptimized", boolVal(telemetry.batteryUnoptimized))
+                .put("permissions", buildDevicePermissionsValue(normalizedPerms))
                 .put("privateDnsActive", boolVal(telemetry.privateDnsActive))
                 .put("privateDnsServer", strVal(telemetry.privateDnsServer.take(120)))
                 .put("appliedPolicyVersion", intVal(telemetry.enforcedPolicyVersion.coerceAtLeast(0)))
@@ -1302,11 +1632,19 @@ object CloudSyncClient {
 
             val maskPaths = JSONArray().apply {
                 listOf(
-                    "deviceName", "osVersion", "agentVersion", "provisioningMode", "syncTransport", "status",
-                    "batteryPercent", "charging", "todayUsedMinutes", "usageAccessGranted", "overlayGranted",
-                    "vpnRunning", "batteryUnoptimized", "privateDnsActive", "privateDnsServer",
-                    "appliedPolicyVersion", "receivedPolicyVersion", "enforcedPolicyVersion", "installedApps"
+                    "deviceName", "model", "osVersion", "agentVersion", "provisioningMode", "syncTransport",
+                    "connectivity", "status", "batteryPercent", "charging", "todayUsedMinutes",
+                    "usageAccessGranted", "overlayGranted", "vpnRunning", "batteryUnoptimized", "permissions",
+                    "privateDnsActive", "privateDnsServer", "appliedPolicyVersion", "receivedPolicyVersion",
+                    "enforcedPolicyVersion", "installedApps"
                 ).forEach { put(it) }
+            }
+
+            val transforms = JSONArray()
+                .put(serverTimeTransform("lastSeenAt"))
+                .put(serverTimeTransform("updatedAt"))
+            if (telemetry.enforcedPolicyVersion > 0) {
+                transforms.put(serverTimeTransform("enforcedAt"))
             }
 
             val commitBody = JSONObject().put(
@@ -1315,12 +1653,7 @@ object CloudSyncClient {
                     JSONObject()
                         .put("update", JSONObject().put("name", fullName).put("fields", docFields))
                         .put("updateMask", JSONObject().put("fieldPaths", maskPaths))
-                        .put(
-                            "updateTransforms",
-                            JSONArray()
-                                .put(serverTimeTransform("lastSeenAt"))
-                                .put(serverTimeTransform("updatedAt"))
-                        )
+                        .put("updateTransforms", transforms)
                 )
             ).toString()
 
@@ -2032,6 +2365,222 @@ object CloudSyncClient {
         } catch (t: Throwable) {
             PolicyPublishResult(false, message = "Saved locally; cloud notification sync offline (${t.message ?: "network"})")
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // FR-11 / FR-12: In-App Parent Feedback Centre & Opt-In Sanitized Diagnostics
+    // -------------------------------------------------------------------------
+
+    suspend fun submitFeedbackWithOptionalDiagnostics(
+        parentSession: ParentCloudSession,
+        record: FeedbackRecord,
+        diagnosticPayload: SanitizedDiagnosticPayload? = null
+    ): CloudSyncResult = withContext(Dispatchers.IO) {
+        val desc = record.description.trim().take(2000)
+        if (desc.length < 5) {
+            return@withContext CloudSyncResult(false, message = "Please describe your feedback in at least 5 characters.")
+        }
+        try {
+            var active = ensureFreshParentSession(parentSession)
+            val safeFeedbackId = record.feedbackId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(128)
+            val safeCategory = if (record.category in FeedbackCategory.ALL) record.category else FeedbackCategory.GENERAL_FEEDBACK
+            val attachDiag = record.diagnosticsOptIn && diagnosticPayload != null
+            val reportId = if (attachDiag) {
+                record.diagnosticReportId.ifBlank { FeedbackRecord.deterministicDiagnosticReportId(safeFeedbackId) }
+                    .replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                    .take(128)
+            } else {
+                ""
+            }
+
+            val fbPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}/feedback/$safeFeedbackId")
+            val fbFields = JSONObject()
+                .put("familyId", strVal(active.familyId))
+                .put("ownerUid", strVal(active.ownerUid))
+                .put("submittedByUid", strVal(active.ownerUid))
+                .put("category", strVal(safeCategory))
+                .put("description", strVal(desc))
+                .put("appVersion", strVal(record.appVersion.take(40).ifBlank { IpLegalNotice.VERSION_NAME }))
+                .put("buildNumber", strVal(record.buildNumber.take(20).ifBlank { IpLegalNotice.VERSION_CODE.toString() }))
+                .put("platform", strVal("ANDROID_PARENT"))
+                .put("osVersion", strVal(record.osVersion.take(40).ifBlank { "Android ${android.os.Build.VERSION.RELEASE}" }))
+                .put("deviceModelCoarse", strVal(record.deviceModelCoarse.take(80)))
+                .put("diagnosticsOptIn", boolVal(attachDiag))
+                .put("status", strVal(FeedbackStatus.SUBMITTED))
+            if (reportId.isNotBlank()) {
+                fbFields.put("diagnosticReportId", strVal(reportId))
+            }
+
+            val writes = JSONArray().put(
+                JSONObject()
+                    .put("update", JSONObject().put("name", fbPath).put("fields", fbFields))
+                    .put("currentDocument", JSONObject().put("exists", false))
+                    .put(
+                        "updateTransforms",
+                        JSONArray()
+                            .put(serverTimeTransform("createdAt"))
+                            .put(serverTimeTransform("updatedAt"))
+                    )
+            )
+
+            if (attachDiag && diagnosticPayload != null) {
+                val scrubbed = DiagnosticScrubber.sanitizePayload(diagnosticPayload)
+                val diagPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}/diagnosticReports/$reportId")
+                val retentionMs = System.currentTimeMillis() + 90L * 24L * 3_600_000L
+                val payloadFields = JSONObject()
+                    .put("appVersion", strVal(scrubbed.appVersion))
+                    .put("buildNumber", strVal(scrubbed.buildNumber))
+                    .put("osVersion", strVal(scrubbed.osVersion))
+                    .put("deviceModelCoarse", strVal(scrubbed.deviceModelCoarse))
+                    .put("syncState", strVal(scrubbed.syncState))
+                    .put("connectivityState", strVal(scrubbed.connectivityState))
+                    .put("policyVersionNumber", intVal(scrubbed.policyVersionNumber))
+                    .put("errorCode", strVal(scrubbed.errorCode))
+                    .put("scrubbedStackTrace", strVal(scrubbed.scrubbedStackTrace))
+                    .put("capturedAtIso", strVal(scrubbed.capturedAtIso))
+
+                val diagFields = JSONObject()
+                    .put("familyId", strVal(active.familyId))
+                    .put("ownerUid", strVal(active.ownerUid))
+                    .put("submittedByUid", strVal(active.ownerUid))
+                    .put("feedbackId", strVal(safeFeedbackId))
+                    .put("consentVersion", strVal(PilotInvitationClaimHelper.DIAGNOSTIC_CONSENT_VERSION_V31))
+                    .put(
+                        "dataCategories",
+                        buildStringArrayValue(
+                            listOf("APP_VERSION", "OS_AND_DEVICE_COARSE", "SYNC_AND_CONNECTIVITY", "POLICY_VERSION_NUMBER", "SCRUBBED_ERROR_TRACE")
+                        )
+                    )
+                    .put("sanitizedPayload", JSONObject().put("mapValue", JSONObject().put("fields", payloadFields)))
+                    .put("retentionUntil", timestampVal(retentionMs))
+                    .put("deletionStatus", strVal("ACTIVE"))
+
+                writes.put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", diagPath).put("fields", diagFields))
+                        .put("currentDocument", JSONObject().put("exists", false))
+                        .put("updateTransforms", JSONArray().put(serverTimeTransform("createdAt")))
+                )
+            }
+
+            val commitUrl = URL("${baseUrl(active.projectId, active.databaseId)}:commit")
+            val commitBody = JSONObject().put("writes", writes).toString()
+            var (code, body) = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+            if (code == 401 && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+                code = retry.first
+                body = retry.second
+            }
+            val idempotentSuccess = code in 200..299 || code == 409
+            CloudSyncResult(
+                success = idempotentSuccess,
+                statusCode = code,
+                refreshedToken = active.idToken,
+                refreshedRefreshToken = active.refreshToken,
+                refreshedExpiresAtMs = active.idTokenExpiresAtMs,
+                message = when {
+                    code == 409 -> "Feedback already submitted (idempotent sync)"
+                    code in 200..299 && attachDiag -> "Feedback & sanitized diagnostics submitted"
+                    code in 200..299 -> "Feedback submitted to FamilyGuard™ support"
+                    else -> friendlyFirestoreError(code, body)
+                }
+            )
+        } catch (t: Throwable) {
+            CloudSyncResult(false, message = "Saved in offline feedback queue (${t.message ?: "network"})")
+        }
+    }
+
+    suspend fun fetchFamilyFeedbackHistory(
+        parentSession: ParentCloudSession
+    ): FeedbackHistoryFetchResult = withContext(Dispatchers.IO) {
+        try {
+            var active = ensureFreshParentSession(parentSession)
+            val url = URL("${baseUrl(active.projectId, active.databaseId)}/families/${active.familyId}/feedback?pageSize=50")
+            var (code, body) = executeRequest(url, "GET", active.idToken, null)
+            if (code == 401 && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = executeRequest(url, "GET", active.idToken, null)
+                code = retry.first
+                body = retry.second
+            }
+            if (code !in 200..299) {
+                return@withContext FeedbackHistoryFetchResult(
+                    success = false,
+                    refreshedSession = active,
+                    message = friendlyFirestoreError(code, body)
+                )
+            }
+            val docs = JSONObject(body).optJSONArray("documents") ?: JSONArray()
+            val items = mutableListOf<FeedbackRecord>()
+            for (i in 0 until docs.length()) {
+                val doc = docs.optJSONObject(i) ?: continue
+                val fields = doc.optJSONObject("fields") ?: continue
+                val id = doc.optString("name", "").substringAfterLast('/')
+                items.add(
+                    FeedbackRecord(
+                        feedbackId = id,
+                        familyId = fsString(fields, "familyId") ?: active.familyId,
+                        category = fsString(fields, "category") ?: FeedbackCategory.GENERAL_FEEDBACK,
+                        description = fsString(fields, "description") ?: "",
+                        appVersion = fsString(fields, "appVersion") ?: IpLegalNotice.VERSION_NAME,
+                        buildNumber = fsString(fields, "buildNumber") ?: IpLegalNotice.VERSION_CODE.toString(),
+                        platform = fsString(fields, "platform") ?: "ANDROID_PARENT",
+                        osVersion = fsString(fields, "osVersion") ?: "",
+                        deviceModelCoarse = fsString(fields, "deviceModelCoarse") ?: "",
+                        diagnosticsOptIn = fsBool(fields, "diagnosticsOptIn") ?: false,
+                        diagnosticReportId = fsString(fields, "diagnosticReportId") ?: "",
+                        status = fsString(fields, "status") ?: FeedbackStatus.SUBMITTED,
+                        triageNote = fsString(fields, "triageNote") ?: "",
+                        createdAtMillis = fsTimestampMs(fields, "createdAt"),
+                        updatedAtMillis = fsTimestampMs(fields, "updatedAt"),
+                        syncedToCloud = true
+                    )
+                )
+            }
+            val sorted = items.sortedByDescending { it.createdAtMillis }
+            FeedbackHistoryFetchResult(true, items = sorted, refreshedSession = active, message = "Loaded ${sorted.size} feedback items")
+        } catch (t: Throwable) {
+            FeedbackHistoryFetchResult(false, message = "Feedback history offline (${t.message ?: "network"})")
+        }
+    }
+
+    private fun buildDevicePermissionsValue(perms: DevicePermissionMatrix): JSONObject {
+        val n = perms.normalized()
+        val fields = JSONObject()
+            .put("usageAccess", strVal(n.usageAccess))
+            .put("overlay", strVal(n.overlay))
+            .put("vpn", strVal(n.vpn))
+            .put("batteryOptimization", strVal(n.batteryOptimization))
+            .put("accessibility", strVal(n.accessibility))
+            .put("deviceAdmin", strVal(n.deviceAdmin))
+        return JSONObject().put("mapValue", JSONObject().put("fields", fields))
+    }
+
+    private fun parseDevicePermissions(
+        fields: JSONObject,
+        usageAccessGranted: Boolean,
+        overlayGranted: Boolean,
+        vpnRunning: Boolean,
+        batteryUnoptimized: Boolean,
+        provisioningMode: String
+    ): DevicePermissionMatrix {
+        val mapFields = fields.optJSONObject("permissions")?.optJSONObject("mapValue")?.optJSONObject("fields")
+            ?: return DevicePermissionMatrix.fromLegacyBooleans(
+                usageAccessGranted = usageAccessGranted,
+                overlayGranted = overlayGranted,
+                vpnRunning = vpnRunning,
+                batteryUnoptimized = batteryUnoptimized,
+                provisioningMode = provisioningMode
+            )
+        return DevicePermissionMatrix(
+            usageAccess = AndroidPermissionState.normalize(fsString(mapFields, "usageAccess")),
+            overlay = AndroidPermissionState.normalize(fsString(mapFields, "overlay")),
+            vpn = AndroidPermissionState.normalize(fsString(mapFields, "vpn")),
+            batteryOptimization = AndroidPermissionState.normalize(fsString(mapFields, "batteryOptimization")),
+            accessibility = AndroidPermissionState.normalize(fsString(mapFields, "accessibility")),
+            deviceAdmin = AndroidPermissionState.normalize(fsString(mapFields, "deviceAdmin"))
+        )
     }
 
     private fun executeRequest(

@@ -1,39 +1,50 @@
-# FamilyGuard v3.0 P0 Security Specification & Payload-First TDD
+# FamilyGuard™ v3.1 Security Specification & Payload-First TDD
 
 Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.
 
 ## 1. Data & Identity Separation Invariants
-1. **Strict Multi-Tenant Isolation**: No user or device may read or write any document outside its own `/families/{familyId}` hierarchy.
-2. **Unified App Role Isolation (Rev 1.1) & Guardian vs. Child Separation**:
-   - Guardians authenticate via verified Firebase Auth (`request.auth.token.email_verified == true`, supporting Google Sign-In on Web and Email/Password in-app on Android & Web) and match `families/{familyId}.ownerUid == request.auth.uid`.
-   - Child Mode devices authenticate via an isolated per-device Firebase Auth UID (`deviceAuthUid`), bound atomically during a single-use `pairingSessions/{sessionId}` claim to `/families/{familyId}/deviceAuth/{deviceAuthUid}` and `/families/{familyId}/devices/{deviceId}`.
-   - Child devices are **DENIED** reading `/families/{familyId}`, **DENIED** writing `children/{childId}` or `policies/{policyId}`, **DENIED** reading another child's policy, **DENIED** approving extra-time requests, **DENIED** deleting family data, and **DENIED** revoking devices.
-3. **Parent-App-Generated Pairing Credentials (Rev 1.2)**:
-   - Parent Mode generates a 256-bit `SecureRandom` secret and registers only its SHA-256 `claimCodeHash` with `status == 'PENDING'` (or backward-compatible `'OPEN'`) and finite `expiresAt`.
-   - Raw pairing secret is never stored in Firestore documents; Firestore Security Rules verify `claimProof == existing().claimCodeHash`, `request.time < existing().expiresAt`, single-use `PENDING/OPEN -> CLAIMED` transition, and atomic sibling creation of `deviceAuth/{uid}` and `devices/{deviceId}`.
-4. **Asymmetric Policy Signing (ADR-003)**:
-   - `families/{familyId}.policyPublicKeySpkiB64` stores only the Guardian's ECDSA P-256 public key; private signing key never leaves Guardian storage and is never present in Child Mode.
-   - `children/{childId}.policyVersion` is strictly monotonic (`incoming().policyVersion >= existing().policyVersion`).
-5. **Two-Way Reconciliation Cursors (`syncCursors/{deviceId}`, P0-2)**:
-   - Bound Child devices may create/update ONLY their own `syncCursors/{deviceId}` matching `isActiveBoundDevice(familyId, deviceId)`.
-   - Revoked devices lose `syncCursors` read/write immediately.
-6. **Verifiable Privacy Deletion (`FG30-FR-030`)**:
-   - Verified Family Owner (`ownerUid == request.auth.uid`) may delete family subcollection documents and root family document to execute full verifiable deletion; Child devices are strictly denied `delete` on every collection.
+1. **Strict Multi-Tenant Isolation (FR-03, FR-05)**: No user or device may read or write any document outside its own `/families/{familyId}` hierarchy. Client-supplied `familyId`, `ownerUid`, `role`, or `isAdmin` are never trusted without checking authoritative stored documents.
+2. **Controlled 100-Family Pilot Enrollment (FR-02)**:
+   - Up to 100 single-use invitations are pre-provisioned in `/pilotInvitations/{invitationId}` storing only `codeHash` (SHA-256 hex, never plaintext).
+   - Ordinary clients cannot list, create, delete, or alter invitation inventory.
+   - New v3.1 family creation atomically claims an `AVAILABLE` unexpired invitation (`AVAILABLE -> CLAIMED`, verifying `claimProof == codeHash`, `claimedByUid == request.auth.uid`, `claimedFamilyId == familyId`) while creating `/families/{familyId}` and `/families/{familyId}/members/{uid}` (`PRIMARY_GUARDIAN`).
+   - Existing grandfathered v3.0 families remain readable and updatable by their verified `ownerUid` without requiring a new invitation.
+3. **Guardian Membership Governance (FR-04)**:
+   - `/families/{familyId}/members/{memberUid}` enforces `PRIMARY_GUARDIAN`, `GUARDIAN`, and `READ_ONLY_GUARDIAN`.
+   - Unauthorized users cannot add themselves or self-promote to `PRIMARY_GUARDIAN`. Child device UIDs are never treated as guardian members.
+4. **Unified App Role Isolation & Child Device Separation (FR-06, FR-09)**:
+   - Child devices authenticate with isolated Firebase Anonymous Auth UIDs bound atomically during single-use `pairingSessions/{sessionId}` claims (`PENDING`/`OPEN` -> `CLAIMED`; `EXPIRED`/`CANCELLED` terminal).
+   - Child devices are strictly **DENIED** reading `/families/{familyId}`, `members`, `feedback`, `diagnosticReports`, other children, or other devices; **DENIED** publishing policies, approving requests, or deleting family data.
+   - Revoked devices (`devices/{deviceId}.status == 'REVOKED'` or `deviceAuth/{uid}.status == 'REVOKED'`) immediately lose all cloud write permissions.
+5. **Feedback Privacy & Support Triage Isolation (FR-11, FR-12, FR-13)**:
+   - Parents may create feedback (`status == 'SUBMITTED'` only) and read only their own family's feedback and opt-in sanitized `diagnosticReports`.
+   - Parents can never set feedback status to `RESOLVED` or self-assign `platformAdmin`.
+   - Cross-family Support Triage reads and status transitions are strictly restricted to verified `platformAdmin` allowlist entries (strictly non-writable by clients).
+6. **Immutability, Anti-Rollback & Verifiable Deletion (FR-08, FR-15)**:
+   - `policies/{policyId}` and `auditLogs/{logId}` deny client `update`; `children/{childId}.policyVersion` is strictly monotonic.
+   - Extra-time approvals enforce a 15-minute server-side TTL (`request.time <= existing().createdAt + duration.value(15, 'm')`).
+   - Only the verified Family Owner may execute verifiable family deletion.
 
-## 2. Adversarial "Dirty Dozen+" Payloads
-1. **Unauthenticated Family Read**: `GET /families/fam_1` with `auth = null` -> `PERMISSION_DENIED`.
+## 2. Adversarial Security Test Matrix ("Dirty Dozen+" — Covering Section 6.5 & T01–T40)
+1. **Unauthenticated Read/Write**: `GET /families/fam_1` with `auth = null` -> `PERMISSION_DENIED`.
 2. **Unverified Guardian Write**: `CREATE /families/fam_1` with `email_verified = false` -> `PERMISSION_DENIED`.
-3. **Cross-Tenant Family Read**: Guardian B (`uid_b`) reads `/families/fam_a/children/child_a` -> `PERMISSION_DENIED`.
-4. **Child Reads Family Profile (PII/PIN Leak)**: Active Child (`device_uid_1`) reads `/families/fam_a` -> `PERMISSION_DENIED`.
-5. **Child Publishes/Modifies Policy**: Active Child (`device_uid_1`) updates `/families/fam_a/children/child_a` -> `PERMISSION_DENIED`.
-6. **Child Reads Sibling Policy**: Child bound to `child_a` reads `/families/fam_a/children/child_b` -> `PERMISSION_DENIED`.
-7. **Revoked Device Telemetry / SyncCursor Write**: Revoked Child (`status == 'REVOKED'`) updates `/families/fam_a/devices/dev_1` or `syncCursors/dev_1` -> `PERMISSION_DENIED`.
-8. **Pairing Session Replay Attack**: Device 2 tries to claim already-`CLAIMED` `pairingSessions/sess_1` -> `PERMISSION_DENIED`.
-9. **Expired Pairing Claim**: Device tries to claim `pairingSessions/sess_exp` where `request.time >= expiresAt` -> `PERMISSION_DENIED`.
-10. **Pairing Brute Force (Wrong 256-Bit Secret Hash)**: Device claims `PENDING` session with mismatched `claimProof` -> `PERMISSION_DENIED`.
-11. **Shadow Field Injection**: Guardian or Child injects `"isAdmin": true` into `devices/dev_1`, `syncCursors/dev_1`, or `children/child_a` -> `PERMISSION_DENIED`.
-12. **Client Timestamp Forgery**: Payload supplies `updatedAt: 2020-01-01T00:00:00Z` instead of `request.time` -> `PERMISSION_DENIED`.
-13. **Child Deletes Family Data**: Bound Child attempts `delete` on `/families/fam_a` or any subcollection -> `PERMISSION_DENIED`.
-14. **Audit Log Modification**: Guardian or Child attempts `update` on `/families/fam_a/auditLogs/log_1` -> `PERMISSION_DENIED`.
-15. **Policy Version Downgrade**: Update `children/child_a` with `policyVersion = existing - 1` -> `PERMISSION_DENIED`.
-16. **Cross-Device SyncCursor Poisoning**: Child bound to `dev_1` attempts to write `syncCursors/dev_2` -> `PERMISSION_DENIED`.
+3. **Cross-Family Read**: Guardian B (`uid_b`) reads `/families/fam_a/children/child_a` -> `PERMISSION_DENIED`.
+4. **Cross-Family Write**: Guardian B (`uid_b`) updates `/families/fam_a/children/child_a` -> `PERMISSION_DENIED`.
+5. **Owner UID Reassignment**: Guardian A attempts to update `/families/fam_a` changing `ownerUid` -> `PERMISSION_DENIED`.
+6. **Member Role Self-Promotion**: Non-owner or `GUARDIAN` attempts to create/update `members/{uid}` to `PRIMARY_GUARDIAN` -> `PERMISSION_DENIED`.
+7. **Child Reads Family Profile / PII**: Active Child (`device_uid_1`) reads `/families/fam_a` or `/families/fam_a/members/uid_a` -> `PERMISSION_DENIED`.
+8. **Child Reads Other Devices or Sibling Policy**: Child bound to `child_a`/`dev_1` reads `children/child_b` or `devices/dev_2` -> `PERMISSION_DENIED`.
+9. **Child Publishes Policy**: Active Child (`device_uid_1`) updates `/families/fam_a/children/child_a` -> `PERMISSION_DENIED`.
+10. **Revoked Device Write**: Revoked Child (`status == 'REVOKED'`) writes `devices/dev_1`, `telemetry`, `syncCursors`, or `requests` -> `PERMISSION_DENIED`.
+11. **Expired / Cancelled / Replayed Pairing Claim**: Child attempts to claim `EXPIRED`, `CANCELLED`, or already-`CLAIMED` `pairingSessions/{sessionId}` -> `PERMISSION_DENIED`.
+12. **Simultaneous Pairing Claims**: Two child devices concurrently claim the same `OPEN` session -> Firestore transaction serialization permits strictly one winner; second fails with `PERMISSION_DENIED` / conflict.
+13. **Pilot Invitation Replay**: Parent B attempts to claim already-`CLAIMED` `/pilotInvitations/inv_1` -> `PERMISSION_DENIED`.
+14. **101st Pilot Family Enrollment**: Parent attempts to create `/families/fam_101` without an `AVAILABLE` unexpired invitation -> `PERMISSION_DENIED`.
+15. **Client Modifies Invitation Inventory**: Ordinary parent attempts `list`, `create`, `delete`, or status forge on `/pilotInvitations/*` -> `PERMISSION_DENIED`.
+16. **Feedback Cross-Family Read**: Family B reads `/families/fam_a/feedback/fb_1` or `/families/fam_a/diagnosticReports/diag_1` -> `PERMISSION_DENIED`.
+17. **Parent Self-Resolves Feedback**: Family A updates `/families/fam_a/feedback/fb_1` setting `status: 'RESOLVED'` -> `PERMISSION_DENIED`.
+18. **Parent Self-Assigns Support/Admin**: Parent writes `/platformAdmin/{uid}` or injects `isAdmin: true` into any document -> `PERMISSION_DENIED`.
+19. **Email Spoofing Without Verification**: Unverified user matching admin email attempts Support Triage read/write -> `PERMISSION_DENIED`.
+20. **Audit Log Update**: Guardian or Child updates `/families/fam_a/auditLogs/log_1` -> `PERMISSION_DENIED`.
+21. **Immutable Policy History Update**: Guardian or Child updates `/families/fam_a/policies/pol_1` -> `PERMISSION_DENIED`.
+22. **Unknown/Shadow Field Injection & Client Timestamp Forgery**: Payload adds ghost key or backdates `updatedAt != request.time` -> `PERMISSION_DENIED`.

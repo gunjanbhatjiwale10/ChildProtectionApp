@@ -6,10 +6,12 @@ import com.familyguard.core.offline.AsymmetricPolicySigner
 import com.familyguard.core.offline.ChildPairingPayload
 import com.familyguard.core.offline.CloudDeviceStatus
 import com.familyguard.core.offline.CloudSyncSession
+import com.familyguard.core.offline.DiagnosticScrubber
 import com.familyguard.core.offline.DomainRuleImportExportHelper
 import com.familyguard.core.offline.DomainRuleImportResult
 import com.familyguard.core.offline.DurableOutboxEntry
 import com.familyguard.core.offline.DurableOutboxQueue
+import com.familyguard.core.offline.FeedbackRecord
 import com.familyguard.core.offline.GuardianNotificationPrefs
 import com.familyguard.core.offline.IpLegalNotice
 import com.familyguard.core.offline.KeystoreEncryptedStore
@@ -25,6 +27,7 @@ import com.familyguard.core.offline.OfflineScheduleWindow
 import com.familyguard.core.offline.PairingInvitePayload
 import com.familyguard.core.offline.ParentCloudSession
 import com.familyguard.core.offline.PolicyHistoryEntry
+import com.familyguard.core.offline.SanitizedDiagnosticPayload
 import com.familyguard.core.offline.SyncConnectionState
 import com.familyguard.core.offline.SyncDiagnosticsSnapshot
 import kotlinx.coroutines.Dispatchers
@@ -117,7 +120,8 @@ data class ParentAppUiState(
     val lastSyncedCloudPolicyVersion: Int = 0,
     val notificationPrefs: GuardianNotificationPrefs = GuardianNotificationPrefs(),
     val planTier: String = "FREE_STARTER",
-    val syncStatusMessage: String = "v3.0 Hybrid Ready (Zero-Cost Starter Tier)",
+    val feedbackHistory: List<FeedbackRecord> = emptyList(),
+    val syncStatusMessage: String = "v3.1 Hybrid Ready (Zero-Cost Starter Tier)",
     val lastSyncedAtMillis: Long? = null
 ) {
     val activeChild: ManagedChildEntry
@@ -213,6 +217,7 @@ class ParentOfflineStateStore private constructor(context: Context) {
         private const val KEY_AUDIT_LOGS = "audit_logs_v2"
         private const val KEY_POLICY_HISTORY = "policy_history_v21"
         private const val KEY_NOTIFICATION_PREFS = "guardian_notification_prefs_v3"
+        private const val KEY_FEEDBACK_HISTORY = "feedback_history_v31"
 
         private const val LEGACY_CHILD_ID = "child_id"
         private const val LEGACY_CHILD_NAME = "child_name"
@@ -302,6 +307,17 @@ class ParentOfflineStateStore private constructor(context: Context) {
             }
         } ?: GuardianNotificationPrefs()
 
+        val savedFeedback = secureStore.getEncryptedString(KEY_FEEDBACK_HISTORY)?.let { raw ->
+            try {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) add(FeedbackRecord.fromJson(arr.getJSONObject(i)))
+                }
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        } ?: emptyList()
+
         return ParentAppUiState(
             onboardingCompleted = onboarded,
             dpdpConsentAccepted = dpdpAccepted,
@@ -319,6 +335,7 @@ class ParentOfflineStateStore private constructor(context: Context) {
             guardianPublicKeySpkiB64 = guardianPubKey,
             notificationPrefs = savedNotifPrefs,
             planTier = "FREE_STARTER",
+            feedbackHistory = savedFeedback,
             syncDiagnostics = SyncDiagnosticsSnapshot(
                 state = if (outboxQueue.size() > 0) SyncConnectionState.RECONNECTING else SyncConnectionState.OFFLINE,
                 pendingOutboxCount = outboxQueue.size(),
@@ -1513,6 +1530,70 @@ class ParentOfflineStateStore private constructor(context: Context) {
             target = _state.value.familyName,
             details = "Tamper=${prefs.tamperAlerts}, Requests=${prefs.extraTimeRequests}, QuietHours=${prefs.quietHoursEnabled} (${prefs.quietStart}-${prefs.quietEnd}), CriticalOverride=${prefs.criticalOverride}"
         )
+    }
+
+    // -------------------------------------------------------------------------
+    // v3.1 Operations: Device Rename, Feedback Centre & Sanitized Diagnostics
+    // -------------------------------------------------------------------------
+
+    @Synchronized
+    fun renameCloudDeviceLocally(deviceId: String, newName: String) {
+        val clean = newName.trim().take(80)
+        if (clean.isBlank()) return
+        val cur = _state.value
+        val updated = cur.cloudDevices.map { d ->
+            if (d.deviceId == deviceId) d.copy(deviceName = clean, deviceLabel = clean) else d
+        }
+        _state.value = cur.copy(
+            cloudDevices = updated,
+            syncStatusMessage = "Renamed device to '$clean'"
+        )
+        appendAudit("DEVICE_RENAMED", "INFO", clean, "Updated device label for $deviceId.")
+    }
+
+    fun buildSanitizedDiagnosticsPreview(): SanitizedDiagnosticPayload {
+        val cur = _state.value
+        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
+        val raw = SanitizedDiagnosticPayload(
+            appVersion = IpLegalNotice.VERSION_NAME,
+            buildNumber = IpLegalNotice.VERSION_CODE.toString(),
+            osVersion = "Android ${android.os.Build.VERSION.RELEASE}",
+            deviceModelCoarse = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim(),
+            syncState = cur.syncDiagnostics.state.name,
+            connectivityState = cur.connectivityLabel,
+            policyVersionNumber = cur.policy.version,
+            errorCode = cur.syncDiagnostics.lastErrorMessage.take(60).ifBlank { "NONE" },
+            scrubbedStackTrace = cur.syncDiagnostics.lastErrorMessage,
+            capturedAtIso = sdf.format(java.util.Date())
+        )
+        return DiagnosticScrubber.sanitizePayload(raw)
+    }
+
+    @Synchronized
+    fun recordFeedbackItem(record: FeedbackRecord) {
+        val cur = _state.value
+        val merged = (listOf(record) + cur.feedbackHistory.filterNot { it.feedbackId == record.feedbackId }).take(50)
+        persistFeedbackHistory(merged)
+        _state.value = cur.copy(feedbackHistory = merged)
+    }
+
+    @Synchronized
+    fun mergeCloudFeedbackHistory(remoteItems: List<FeedbackRecord>) {
+        val cur = _state.value
+        val unsyncedLocal = cur.feedbackHistory.filter { !it.syncedToCloud }
+        val byId = LinkedHashMap<String, FeedbackRecord>()
+        unsyncedLocal.forEach { byId[it.feedbackId] = it }
+        remoteItems.forEach { byId[it.feedbackId] = it }
+        val merged = byId.values.sortedByDescending { it.createdAtMillis }.take(50)
+        persistFeedbackHistory(merged)
+        _state.value = cur.copy(feedbackHistory = merged)
+    }
+
+    private fun persistFeedbackHistory(list: List<FeedbackRecord>) {
+        val arr = JSONArray().apply { list.forEach { put(it.toJson()) } }
+        secureStore.putEncryptedString(KEY_FEEDBACK_HISTORY, arr.toString())
     }
 
     private fun normalizeDomain(raw: String): String? {

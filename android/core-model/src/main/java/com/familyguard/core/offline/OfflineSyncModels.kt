@@ -229,7 +229,7 @@ data class ChildPairingPayload(
     val policyPublicKeySpkiB64: String = "",
     val protocol: String = PROTOCOL_V30
 ) {
-    fun isV30(): Boolean = protocol == PROTOCOL_V30 && pairingSecretHex.length >= 64
+    fun isV30(): Boolean = (protocol == PROTOCOL_V31 || protocol == PROTOCOL_V30) && pairingSecretHex.length >= 64
 
     fun computeClaimProof(): String = if (isV30()) {
         OfflineCryptoHelper.computeV30PairingClaimHash(sessionId, pairingSecretHex)
@@ -260,20 +260,30 @@ data class ChildPairingPayload(
             if (guardianPinHash.isNotBlank()) put("pin", guardianPinHash)
             put("exp", expiresAtMillis)
         }
-        return if (useV30) "FGCHILD30:$obj" else "FGCHILD21:$obj"
+        return when {
+            protocol == PROTOCOL_V31 && useV30 -> "FGCHILD31:$obj"
+            useV30 -> "FGCHILD30:$obj"
+            else -> "FGCHILD21:$obj"
+        }
     }
 
     companion object {
+        const val PROTOCOL_V31 = "FGCHILD31"
         const val PROTOCOL_V30 = "FGCHILD30"
         const val PROTOCOL_V21 = "FGCHILD21"
 
         fun fromQrString(raw: String): ChildPairingPayload? {
             return try {
                 val trimmed = raw.trim()
+                val isV31 = trimmed.startsWith("FGCHILD31:")
                 val isV30 = trimmed.startsWith("FGCHILD30:")
                 val isV21 = trimmed.startsWith("FGCHILD21:")
-                if (!isV30 && !isV21) return null
-                val prefix = if (isV30) "FGCHILD30:" else "FGCHILD21:"
+                if (!isV31 && !isV30 && !isV21) return null
+                val prefix = when {
+                    isV31 -> "FGCHILD31:"
+                    isV30 -> "FGCHILD30:"
+                    else -> "FGCHILD21:"
+                }
                 val obj = JSONObject(trimmed.removePrefix(prefix))
                 val pid = obj.getString("pid")
                 val db = obj.getString("db")
@@ -289,8 +299,8 @@ data class ChildPairingPayload(
                 ) {
                     return null
                 }
-                if (isV30 && psec.length < 64) return null
-                if (!isV30 && code.isBlank()) return null
+                if ((isV31 || isV30) && psec.length < 64) return null
+                if (!isV31 && !isV30 && code.isBlank()) return null
                 ChildPairingPayload(
                     projectId = pid,
                     databaseId = db,
@@ -307,7 +317,11 @@ data class ChildPairingPayload(
                     expiresAtMillis = obj.optLong("exp", System.currentTimeMillis() + 900_000L),
                     pairingSecretHex = psec,
                     policyPublicKeySpkiB64 = obj.optString("pub", ""),
-                    protocol = if (isV30) PROTOCOL_V30 else PROTOCOL_V21
+                    protocol = when {
+                        isV31 -> PROTOCOL_V31
+                        isV30 -> PROTOCOL_V30
+                        else -> PROTOCOL_V21
+                    }
                 )
             } catch (_: Throwable) {
                 null
@@ -519,7 +533,17 @@ data class CloudDeviceStatus(
     val privateDnsServer: String,
     val receivedPolicyVersion: Int,
     val enforcedPolicyVersion: Int,
-    val lastSeenAtMillis: Long
+    val lastSeenAtMillis: Long,
+    val deviceLabel: String = deviceName,
+    val model: String = "",
+    val connectivity: String = FamilyGovernanceConstants.CONN_HYBRID_ONLINE,
+    val permissions: DevicePermissionMatrix = DevicePermissionMatrix.fromLegacyBooleans(
+        usageAccessGranted = usageAccessGranted,
+        overlayGranted = overlayGranted,
+        vpnRunning = vpnRunning,
+        batteryUnoptimized = batteryUnoptimized,
+        provisioningMode = provisioningMode
+    )
 )
 
 data class PairingInvitePayload(
@@ -1098,7 +1122,16 @@ data class OfflineChildTelemetry(
     val charging: Boolean = false,
     val privateDnsActive: Boolean = false,
     val privateDnsServer: String = "",
-    val eventId: String = ""
+    val eventId: String = "",
+    val permissions: DevicePermissionMatrix = DevicePermissionMatrix.fromLegacyBooleans(
+        usageAccessGranted = usageAccessGranted,
+        overlayGranted = overlayGranted,
+        vpnRunning = vpnRunning,
+        batteryUnoptimized = batteryUnoptimized,
+        provisioningMode = provisioningMode
+    ),
+    val connectivity: String = FamilyGovernanceConstants.CONN_HYBRID_ONLINE,
+    val model: String = ""
 ) {
     fun toJsonObject(): JSONObject = JSONObject().apply {
         put("deviceId", deviceId)
@@ -1127,6 +1160,9 @@ data class OfflineChildTelemetry(
         put("tamperAlerts", JSONArray().apply { tamperAlerts.take(20).forEach { put(it.toJson()) } })
         put("timestampMillis", timestampMillis)
         put("eventId", eventId)
+        put("permissions", permissions.toJson())
+        put("connectivity", connectivity)
+        put("model", model)
     }
 
     companion object {
@@ -1152,19 +1188,32 @@ data class OfflineChildTelemetry(
                 for (i in 0 until alertArr.length()) add(OfflineAuditEntry.fromJson(alertArr.getJSONObject(i)))
             }
             val appliedVer = obj.optInt("appliedPolicyVersion", 0)
+            val usageGranted = obj.optBoolean("usageAccessGranted", false)
+            val overlayGranted = obj.optBoolean("overlayGranted", false)
+            val vpnRunning = obj.optBoolean("vpnRunning", false)
+            val batteryUnopt = obj.optBoolean("batteryUnoptimized", false)
+            val provMode = obj.optString("provisioningMode", "STANDARD_COMPANION")
+            val parsedPerms = obj.optJSONObject("permissions")?.let { DevicePermissionMatrix.fromJson(it) }
+                ?: DevicePermissionMatrix.fromLegacyBooleans(
+                    usageAccessGranted = usageGranted,
+                    overlayGranted = overlayGranted,
+                    vpnRunning = vpnRunning,
+                    batteryUnoptimized = batteryUnopt,
+                    provisioningMode = provMode
+                )
             return OfflineChildTelemetry(
                 deviceId = obj.getString("deviceId"),
                 deviceName = obj.getString("deviceName"),
                 childName = obj.getString("childName"),
-                provisioningMode = obj.optString("provisioningMode", "STANDARD_COMPANION"),
+                provisioningMode = provMode,
                 appliedPolicyVersion = appliedVer,
                 receivedPolicyVersion = obj.optInt("receivedPolicyVersion", appliedVer),
                 enforcedPolicyVersion = obj.optInt("enforcedPolicyVersion", appliedVer),
-                usageAccessGranted = obj.optBoolean("usageAccessGranted", false),
-                overlayGranted = obj.optBoolean("overlayGranted", false),
+                usageAccessGranted = usageGranted,
+                overlayGranted = overlayGranted,
                 vpnPrepared = obj.optBoolean("vpnPrepared", false),
-                vpnRunning = obj.optBoolean("vpnRunning", false),
-                batteryUnoptimized = obj.optBoolean("batteryUnoptimized", false),
+                vpnRunning = vpnRunning,
+                batteryUnoptimized = batteryUnopt,
                 batteryPercent = obj.optInt("batteryPercent", 100),
                 charging = obj.optBoolean("charging", false),
                 privateDnsActive = obj.optBoolean("privateDnsActive", false),
@@ -1178,7 +1227,10 @@ data class OfflineChildTelemetry(
                 pendingRequests = reqs,
                 tamperAlerts = alerts,
                 timestampMillis = obj.optLong("timestampMillis", System.currentTimeMillis()),
-                eventId = obj.optString("eventId", "")
+                eventId = obj.optString("eventId", ""),
+                permissions = parsedPerms,
+                connectivity = obj.optString("connectivity", FamilyGovernanceConstants.CONN_HYBRID_ONLINE),
+                model = obj.optString("model", "")
             )
         }
     }

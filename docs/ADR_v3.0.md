@@ -54,3 +54,35 @@
 
 ## ADR-008 — Verifiable Privacy Portability & Erasure (FG30-FR-030) and Rev 1.3 IP Governance
 - **Decision:** Provide one-click **secret-scrubbed JSON privacy export** (zero tokens, PIN hashes, or secrets) and **verifiable family deletion** (`allow delete` strictly for verified Guardian `isFamilyOwner`, explicitly denied for Child devices) across both Parent Mode and Web Console, alongside standardized Rev 1.3 copyright and unregistered trademark notices declaring **Gunjan Bhatjiwale** as owner.
+
+---
+
+# FamilyGuard™ v3.1 Addendum — Independent Parent Access & Multi-Family Pilot Platform (ADR-009 through ADR-012)
+
+**Release Scope:** FamilyGuard™ v3.1 (`versionName = "3.1.0"`, `versionCode = 7`, continuity package `com.familyguard.app` & signing certificate `52a4917c301392606585ddcb5ed0763867f6afff9a424eb56aa00d47b704adc7`)  
+**Status:** Accepted & Implemented
+
+## ADR-009 — Controlled 100-Family Pilot Invitation Gate with v3.0 Grandfathering (FR-02)
+- **Decision:** Gate new v3.1 family workspace creation on an atomic Firestore batch commit (`pilotInvitations/{invDocId}` + `families/{newFamilyId}` + `members/{uid}`) where `invDocId = "inv_" + SHA-256("FG31_PILOT_INVITE:" + normalizedCode)[0..23]`. Only the SHA-256 hash (`codeHash`) is stored in Firestore — never the plaintext code.
+- **Consequences:**
+  - Ordinary clients cannot list, enumerate, create, or revoke `pilotInvitations`; claiming requires presenting `claimProof == existing().codeHash` and atomically creating `families/{claimedFamilyId}` with `pilotInvitationId == invitationId`.
+  - Existing v3.0 families already present in `families/{familyId}` are **grandfathered** and recover seamlessly on sign-in without requiring re-enrollment or a pilot invitation code.
+  - Because `children/{childId}` creation verifies `isFamilyOwnerByDoc(familyId)` (`exists(...)`), brand-new family bootstrap uses a deterministic two-commit sequence (Commit 1: invitation claim + family root + primary guardian member; Commit 2: initial child profile + v1 policy).
+
+## ADR-010 — Independent Mobile Parent Access & Streamlined Companion Web Console (FR-01, FR-06, FR-14)
+- **Decision:** Parent Mode in the unified Android APK (`com.familyguard.app`) provides complete end-to-end Guardian lifecycle management — Sign-Up, Sign-In, Password Reset (`sendPasswordResetEmail`), Email Verification, Pilot Invite Claim, Child Profile management, 15-minute single-use `FGCHILD31` QR + 6-digit fallback pairing with instant **Cancel (`CANCELLED`)**, Device Rename, and synchronous Cloud+LAN Revocation — with **zero Web Console prerequisite**.
+- **Consequences:**
+  - The Web Console is streamlined to three live, zero-mock production surfaces: **Live Cloud Console** (optional companion), **Unified APK**, and conditionally **Support Triage** for verified platform administrators. Legacy mock/simulator tabs are removed from production navigation.
+
+## ADR-011 — Truthful 6-State Android OS Permission Matrix (FR-08)
+- **Decision:** Replace ambiguous boolean-only health summaries with a structured 6-state `DevicePermissionMatrix` (`NOT_REQUESTED`, `REQUIRED`, `GRANTED`, `REVOKED`, `NOT_APPLICABLE`, `UNKNOWN`) covering `usageAccess`, `overlay`, `vpn`, `batteryOptimization`, `accessibility`, and `deviceAdmin`, alongside explicit separation of connectivity (`CLOUD_ONLINE`, `LAN_ONLY`, `HYBRID_ONLINE`, `OFFLINE`) from last enforced policy version.
+- **Consequences:**
+  - Child Mode reports honest runtime OS checks on every heartbeat; legacy boolean fields remain populated additively for backward compatibility.
+
+## ADR-012 — Zero-Storage Opt-In Diagnostics & Console-Provisioned Support Triage (FR-11, FR-12, FR-13)
+- **Decision:** Store parent feedback in `/families/{familyId}/feedback/{feedbackId}` and optional scrubbed text-only diagnostics in `/families/{familyId}/diagnosticReports/{reportId}` (90-day `retentionUntil`, zero Firebase Storage cost). Gate cross-family Support Triage (`collectionGroup('feedback')`, `collectionGroup('diagnosticReports')`, and `pilotInvitations` management) strictly behind a non-client-writable Firebase Console allowlist (`platformAdmin/{adminUid}`, plus bootstrapped owner `gunjan.bhatjiwale@gmail.com`).
+- **Consequences:**
+  - Diagnostics are strictly opt-in per submission with a visible redacted preview and explicit consent confirmation before upload; automated scrubbers strip emails, Bearer/JWT tokens, URLs, hex secrets, and PINs.
+  - Every Support Triage status transition writes an immutable `SUPPORT_ADMIN` audit log entry into the target family's `auditLogs` subcollection.
+  - Ordinary parents and child devices receive `PERMISSION_DENIED` on any cross-family query or `platformAdmin` write attempt.
+

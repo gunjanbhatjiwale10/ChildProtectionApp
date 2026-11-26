@@ -1,6 +1,6 @@
 /*
  * Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.
- * FamilyGuard™ v3.0 P0 — Unified Single-APK Gradle Build Configuration.
+ * FamilyGuard™ v3.1 — Unified Single-APK Gradle Build Configuration.
  */
 import java.util.Properties
 
@@ -25,8 +25,8 @@ android {
         applicationId = "com.familyguard.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "3.0.0"
+        versionCode = 7
+        versionName = "3.1.0"
     }
 
     signingConfigs {

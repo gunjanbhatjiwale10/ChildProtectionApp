@@ -38,11 +38,15 @@ import com.familyguard.core.components.EmptyStateView
 import com.familyguard.core.components.MetricCard
 import com.familyguard.core.components.StatusChip
 import com.familyguard.core.components.UsageProgressBar
+import com.familyguard.core.offline.AndroidPermissionState
 import com.familyguard.core.offline.AsymmetricPolicySigner
 import com.familyguard.core.offline.AuthTokenResult
 import com.familyguard.core.offline.ChildPairingPayload
 import com.familyguard.core.offline.CloudSyncClient
 import com.familyguard.core.offline.DomainRuleImportResult
+import com.familyguard.core.offline.FeedbackCategory
+import com.familyguard.core.offline.FeedbackRecord
+import com.familyguard.core.offline.FeedbackStatus
 import com.familyguard.core.offline.GuardianNotificationPrefs
 import com.familyguard.core.offline.IpLegalNotice
 import com.familyguard.core.offline.NetworkRecoveryEventType
@@ -50,10 +54,12 @@ import com.familyguard.core.offline.NetworkRecoveryMonitor
 import com.familyguard.core.offline.OfflineCryptoHelper
 import com.familyguard.core.offline.OfflineExtraTimeRequest
 import com.familyguard.core.offline.OfflineScheduleWindow
+import com.familyguard.core.offline.PilotInvitationClaimHelper
 import com.familyguard.core.offline.PolicyHistoryEntry
 import com.familyguard.core.offline.QrCodeGenerator
 import com.familyguard.core.offline.ReconciliationEngine
 import com.familyguard.core.offline.ReconciliationHandshake
+import com.familyguard.core.offline.SanitizedDiagnosticPayload
 import com.familyguard.core.offline.ScheduleConflictEvaluator
 import com.familyguard.core.offline.SyncConnectionState
 import com.familyguard.core.offline.UsageSummaryAggregator
@@ -111,9 +117,12 @@ fun ParentAppRoot(
     var showAddChildDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var pendingAuthResult by remember { mutableStateOf<AuthTokenResult?>(null) }
+    var pendingPilotInviteCode by remember { mutableStateOf("") }
     var inAppAuthMessage by remember { mutableStateOf<String?>(null) }
     var isAuthBusy by remember { mutableStateOf(false) }
     var isDeletingFamily by remember { mutableStateOf(false) }
+    var isFeedbackBusy by remember { mutableStateOf(false) }
+    var feedbackBanner by remember { mutableStateOf<String?>(null) }
 
     val notifLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -469,9 +478,10 @@ fun ParentAppRoot(
         }
     }
 
-    fun handleInAppGuardianAuth(email: String, password: String, isSignUp: Boolean) {
+    fun handleInAppGuardianAuth(email: String, password: String, isSignUp: Boolean, pilotInviteCode: String) {
         scope.launch {
             isAuthBusy = true
+            pendingPilotInviteCode = pilotInviteCode.trim()
             inAppAuthMessage = if (isSignUp) "Creating Guardian account..." else "Signing in..."
             try {
                 val auth = if (isSignUp) {
@@ -492,10 +502,13 @@ fun ParentAppRoot(
                     familyName = snap.familyName,
                     childName = snap.childName,
                     guardianPinHash = snap.guardianPinHash,
-                    policyPublicKeySpkiB64 = pubKey
+                    policyPublicKeySpkiB64 = pubKey,
+                    pilotInvitationCode = pilotInviteCode.trim(),
+                    privacyNoticeVersion = PilotInvitationClaimHelper.PRIVACY_NOTICE_VERSION_V31
                 )
                 if (boot.success && boot.session != null) {
                     pendingAuthResult = null
+                    pendingPilotInviteCode = ""
                     stateStore.applyInAppGuardianSession(boot.session!!)
                     inAppAuthMessage = boot.message
                     syncNow(pushPolicy = true, pullTelemetry = false)
@@ -505,6 +518,18 @@ fun ParentAppRoot(
                 } else {
                     inAppAuthMessage = boot.message
                 }
+            } finally {
+                isAuthBusy = false
+            }
+        }
+    }
+
+    fun handlePasswordReset(email: String) {
+        scope.launch {
+            isAuthBusy = true
+            try {
+                val res = CloudSyncClient.sendGuardianPasswordResetEmail(email)
+                inAppAuthMessage = res.message
             } finally {
                 isAuthBusy = false
             }
@@ -524,11 +549,12 @@ fun ParentAppRoot(
         }
     }
 
-    fun handleRefreshVerification() {
+    fun handleRefreshVerification(pilotInviteCode: String) {
         val pending = pendingAuthResult ?: return
         scope.launch {
             isAuthBusy = true
             try {
+                val effectiveInvite = pilotInviteCode.trim().ifBlank { pendingPilotInviteCode }
                 val lookup = CloudSyncClient.lookupGuardianAccount(pending.idToken)
                 if (!lookup.success) {
                     inAppAuthMessage = lookup.message
@@ -548,10 +574,13 @@ fun ParentAppRoot(
                     familyName = snap.familyName,
                     childName = snap.childName,
                     guardianPinHash = snap.guardianPinHash,
-                    policyPublicKeySpkiB64 = pubKey
+                    policyPublicKeySpkiB64 = pubKey,
+                    pilotInvitationCode = effectiveInvite,
+                    privacyNoticeVersion = PilotInvitationClaimHelper.PRIVACY_NOTICE_VERSION_V31
                 )
                 if (boot.success && boot.session != null) {
                     pendingAuthResult = null
+                    pendingPilotInviteCode = ""
                     stateStore.applyInAppGuardianSession(boot.session!!)
                     inAppAuthMessage = "Email verified & Guardian Cloud active!"
                     syncNow(pushPolicy = true, pullTelemetry = false)
@@ -585,7 +614,7 @@ fun ParentAppRoot(
     fun issueCloudChildPairingSession() {
         val cloud = stateStore.state.value.parentCloudSession
         if (cloud == null) {
-            stateStore.setSyncStatus("Sign in with Guardian Email/Password (above) or link FGPARENT2: first to issue a 15-min 256-bit Child pairing QR.", isError = true)
+            stateStore.setSyncStatus("Sign in with Guardian Email/Password above to issue a 15-min single-use Child pairing QR.", isError = true)
             return
         }
         scope.launch {
@@ -606,6 +635,132 @@ fun ParentAppRoot(
                 }
             } finally {
                 isSyncing = false
+            }
+        }
+    }
+
+    fun cancelActivePairingSession() {
+        val cloud = stateStore.state.value.parentCloudSession
+        val activePair = stateStore.state.value.activeChildPairingPayload ?: return
+        scope.launch {
+            isSyncing = true
+            try {
+                if (cloud != null) {
+                    val res = CloudSyncClient.cancelPairingSession(cloud, activePair.sessionId)
+                    stateStore.setSyncStatus(res.message, isError = !res.success)
+                }
+                stateStore.setActiveChildPairingPayload(null)
+            } finally {
+                isSyncing = false
+            }
+        }
+    }
+
+    fun renameCloudDeviceNow(deviceId: String, newName: String) {
+        val cloud = stateStore.state.value.parentCloudSession ?: return
+        scope.launch {
+            isSyncing = true
+            try {
+                val res = CloudSyncClient.renameDeviceInCloud(cloud, deviceId, newName)
+                if (res.success) {
+                    stateStore.renameCloudDeviceLocally(deviceId, newName)
+                } else {
+                    stateStore.setSyncStatus(res.message, isError = true)
+                }
+            } finally {
+                isSyncing = false
+            }
+        }
+    }
+
+    fun submitFeedbackNow(category: String, description: String, attachDiagnostics: Boolean) {
+        val cleanDesc = description.trim()
+        if (cleanDesc.length < 5) {
+            feedbackBanner = "Please enter at least 5 characters describing your feedback."
+            return
+        }
+        scope.launch {
+            isFeedbackBusy = true
+            try {
+                val snap = stateStore.state.value
+                val now = System.currentTimeMillis()
+                val fbId = FeedbackRecord.deterministicFeedbackId(snap.familyId, now, cleanDesc)
+                val diagPayload = if (attachDiagnostics) stateStore.buildSanitizedDiagnosticsPreview() else null
+                val diagId = if (attachDiagnostics) FeedbackRecord.deterministicDiagnosticReportId(fbId) else ""
+                val record = FeedbackRecord(
+                    feedbackId = fbId,
+                    familyId = snap.familyId,
+                    category = category,
+                    description = cleanDesc,
+                    appVersion = IpLegalNotice.VERSION_NAME,
+                    buildNumber = IpLegalNotice.VERSION_CODE.toString(),
+                    platform = "ANDROID_PARENT",
+                    osVersion = "Android ${Build.VERSION.RELEASE}",
+                    deviceModelCoarse = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+                    diagnosticsOptIn = attachDiagnostics,
+                    diagnosticReportId = diagId,
+                    status = FeedbackStatus.SUBMITTED,
+                    createdAtMillis = now,
+                    updatedAtMillis = now,
+                    pendingDiagnosticPayload = diagPayload,
+                    syncedToCloud = false
+                )
+                stateStore.recordFeedbackItem(record)
+
+                val cloud = snap.parentCloudSession
+                if (cloud == null) {
+                    feedbackBanner = "Saved locally in offline feedback queue. Sign in to Guardian Cloud to upload."
+                    return@launch
+                }
+                val res = CloudSyncClient.submitFeedbackWithOptionalDiagnostics(cloud, record, diagPayload)
+                if (!res.refreshedToken.isNullOrBlank()) {
+                    stateStore.updateParentCloudSession(
+                        cloud.copy(
+                            idToken = res.refreshedToken!!,
+                            refreshToken = res.refreshedRefreshToken ?: cloud.refreshToken,
+                            idTokenExpiresAtMs = if (res.refreshedExpiresAtMs > 0L) res.refreshedExpiresAtMs else cloud.idTokenExpiresAtMs
+                        )
+                    )
+                }
+                if (res.success) {
+                    stateStore.recordFeedbackItem(record.copy(syncedToCloud = true, pendingDiagnosticPayload = null))
+                }
+                feedbackBanner = res.message
+            } finally {
+                isFeedbackBusy = false
+            }
+        }
+    }
+
+    fun refreshFeedbackHistoryNow() {
+        val cloud = stateStore.state.value.parentCloudSession ?: run {
+            feedbackBanner = "Sign in to Guardian Cloud to sync feedback history."
+            return
+        }
+        scope.launch {
+            isFeedbackBusy = true
+            try {
+                // Retry any offline queued feedback items first (idempotent via deterministic ID)
+                val queued = stateStore.state.value.feedbackHistory.filter { !it.syncedToCloud }
+                for (item in queued) {
+                    val retryRes = CloudSyncClient.submitFeedbackWithOptionalDiagnostics(
+                        parentSession = cloud,
+                        record = item,
+                        diagnosticPayload = item.pendingDiagnosticPayload
+                    )
+                    if (retryRes.success) {
+                        stateStore.recordFeedbackItem(item.copy(syncedToCloud = true, pendingDiagnosticPayload = null))
+                    }
+                }
+                val activeCloud = stateStore.state.value.parentCloudSession ?: cloud
+                val histRes = CloudSyncClient.fetchFamilyFeedbackHistory(activeCloud)
+                histRes.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
+                if (histRes.success) {
+                    stateStore.mergeCloudFeedbackHistory(histRes.items)
+                }
+                feedbackBanner = histRes.message
+            } finally {
+                isFeedbackBusy = false
             }
         }
     }
@@ -747,7 +902,7 @@ fun ParentAppRoot(
             containerColor = FamilyGuardColors.NeutralBackground,
             topBar = {
                 ParentTopBar(
-                    title = "${IpLegalNotice.PRODUCT_NAME} v3.0 · ${currentDestination.title}",
+                    title = "${IpLegalNotice.PRODUCT_NAME} v3.1 · ${currentDestination.title}",
                     selectedChildName = uiState.childName,
                     onNotificationClick = { currentDestination = ParentDestination.Requests }
                 )
@@ -799,11 +954,16 @@ fun ParentAppRoot(
                             isAuthBusy = isAuthBusy,
                             inAppAuthMessage = inAppAuthMessage,
                             awaitingEmailVerification = pendingAuthResult != null,
-                            onInAppAuth = { email, pwd, isSignUp -> handleInAppGuardianAuth(email, pwd, isSignUp) },
+                            onInAppAuth = { email, pwd, isSignUp, inviteCode ->
+                                handleInAppGuardianAuth(email, pwd, isSignUp, inviteCode)
+                            },
+                            onPasswordReset = { email -> handlePasswordReset(email) },
                             onResendVerification = { handleResendVerification() },
-                            onRefreshVerification = { handleRefreshVerification() },
+                            onRefreshVerification = { inviteCode -> handleRefreshVerification(inviteCode) },
                             onRegenerateInvite = { stateStore.regeneratePairingInvite() },
                             onIssueCloudChildPairing = { issueCloudChildPairingSession() },
+                            onCancelCloudChildPairing = { cancelActivePairingSession() },
+                            onRenameCloudDevice = { devId, newName -> renameCloudDeviceNow(devId, newName) },
                             onRefreshDiscovery = {
                                 syncClient.stopDiscovery()
                                 syncClient.startDiscovery()
@@ -859,7 +1019,27 @@ fun ParentAppRoot(
                         ParentDestination.Settings -> ParentSettingsScreen(
                             uiState = uiState,
                             isDeletingFamily = isDeletingFamily,
-                            onUpdateNames = { fam, child -> stateStore.updateProfileNames(fam, child) },
+                            isFeedbackBusy = isFeedbackBusy,
+                            feedbackBanner = feedbackBanner,
+                            diagnosticPreview = stateStore.buildSanitizedDiagnosticsPreview(),
+                            onSubmitFeedback = { cat, desc, attachDiag ->
+                                submitFeedbackNow(cat, desc, attachDiag)
+                            },
+                            onRefreshFeedbackHistory = { refreshFeedbackHistoryNow() },
+                            onUpdateNames = { fam, child ->
+                                stateStore.updateProfileNames(fam, child)
+                                val session = uiState.parentCloudSession
+                                if (session != null) {
+                                    scope.launch {
+                                        CloudSyncClient.updateChildProfileMetadata(
+                                            parentSession = session,
+                                            childId = uiState.childId,
+                                            displayName = child,
+                                            ageBand = uiState.activeChild.ageBand
+                                        )
+                                    }
+                                }
+                            },
                             onUpdateGuardianPin = { pin ->
                                 stateStore.updateGuardianPin(pin)
                                 syncNow(pushPolicy = true, pullTelemetry = false)
@@ -1792,11 +1972,14 @@ private fun ParentDevicesScreen(
     isAuthBusy: Boolean,
     inAppAuthMessage: String?,
     awaitingEmailVerification: Boolean,
-    onInAppAuth: (email: String, password: String, isSignUp: Boolean) -> Unit,
+    onInAppAuth: (email: String, password: String, isSignUp: Boolean, pilotInviteCode: String) -> Unit,
+    onPasswordReset: (email: String) -> Unit,
     onResendVerification: () -> Unit,
-    onRefreshVerification: () -> Unit,
+    onRefreshVerification: (pilotInviteCode: String) -> Unit,
     onRegenerateInvite: () -> Unit,
     onIssueCloudChildPairing: () -> Unit,
+    onCancelCloudChildPairing: () -> Unit,
+    onRenameCloudDevice: (deviceId: String, newName: String) -> Unit,
     onRefreshDiscovery: () -> Unit,
     onConnectPeer: (hostIp: String, port: Int) -> Unit,
     onRevokeChild: () -> Unit,
@@ -1810,6 +1993,9 @@ private fun ParentDevicesScreen(
     var showRevokeConfirm by remember { mutableStateOf(false) }
     var authEmail by remember { mutableStateOf(uiState.parentCloudSession?.email ?: "") }
     var authPassword by remember { mutableStateOf("") }
+    var pilotInviteCode by remember { mutableStateOf("") }
+    var renameDialogDeviceId by remember { mutableStateOf<String?>(null) }
+    var renameInput by remember { mutableStateOf("") }
 
     val qrString = remember(uiState.invite) { uiState.invite.toQrString() }
     val qrBitmap = remember(qrString) { QrCodeGenerator.generateQrBitmap(qrString, 560) }
@@ -1826,7 +2012,7 @@ private fun ParentDevicesScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Rev 1.2 Direct In-App Guardian Auth + 256-Bit Single-Use Child Pairing Issuer
+        // FR-01 / FR-02 / FR-06: Independent Guardian Auth, 100-Family Pilot Gate & Single-Use Pairing
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -1834,7 +2020,7 @@ private fun ParentDevicesScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Guardian Cloud Account (Zero Web Console Required)",
+                        text = "Guardian Cloud Account (Independent Parent Access)",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = FamilyGuardColors.PrimaryNavy
@@ -1848,7 +2034,7 @@ private fun ParentDevicesScreen(
                             color = FamilyGuardColors.StatusEnforcedText
                         )
                         Text(
-                            text = "ECDSA P-256 Policy Key: ${uiState.guardianPublicKeySpkiB64.take(20)}... · Publishes signed policies to Starter Tier Firestore & encrypted LAN.",
+                            text = "ECDSA P-256 Policy Key: ${uiState.guardianPublicKeySpkiB64.take(20)}... · Starter Tier Firestore + AES-GCM LAN.",
                             fontSize = 11.sp,
                             color = FamilyGuardColors.SecondaryText
                         )
@@ -1859,10 +2045,11 @@ private fun ParentDevicesScreen(
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.AccentBlue)
                         ) {
-                            Text("Generate 15-Min 256-Bit Child Pairing QR (FGCHILD30)")
+                            Text("Generate 15-Min Single-Use Child Pairing QR (FGCHILD31)")
                         }
 
                         if (cloudChildPair != null && cloudChildQrBmp != null) {
+                            val remainingMin = ((cloudChildPair.expiresAtMillis - System.currentTimeMillis()).coerceAtLeast(0L) / 60_000L)
                             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1870,13 +2057,13 @@ private fun ParentDevicesScreen(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = "Isolated 256-Bit Child Pairing QR (Expires in 15m)",
+                                    text = "Single-Use Child Pairing QR (${remainingMin}m remaining)",
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = FamilyGuardColors.PrimaryNavy
                                 )
                                 Text(
-                                    text = "Single-use proof-of-secret code: ${cloudChildPair.sixDigitCode} · Zero Guardian credentials included",
+                                    text = "6-Digit Fallback Code: ${cloudChildPair.sixDigitCode} · Zero Guardian credentials included",
                                     fontSize = 11.sp,
                                     color = FamilyGuardColors.SecondaryText
                                 )
@@ -1893,16 +2080,82 @@ private fun ParentDevicesScreen(
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }
-                                OutlinedButton(
-                                    onClick = { clipboard.setText(AnnotatedString(cloudChildQrStr!!)) }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = { clipboard.setText(AnnotatedString(cloudChildQrStr!!)) }
+                                    ) {
+                                        Text("Copy FGCHILD31 Token", fontSize = 12.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onCancelCloudChildPairing,
+                                        enabled = !isSyncing
+                                    ) {
+                                        Text("Cancel Session", fontSize = 12.sp, color = FamilyGuardColors.ErrorText)
+                                    }
+                                }
+                            }
+                        }
+
+                        // FR-08: Paired Cloud Devices with Rename & 6-State Android OS Permission Matrix
+                        val activeCloudDevices = uiState.cloudDevices.filter { it.status != "REVOKED" }
+                        if (activeCloudDevices.isNotEmpty()) {
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                            Text(
+                                text = "Paired Cloud Devices (${activeCloudDevices.size})",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = FamilyGuardColors.PrimaryNavy
+                            )
+                            activeCloudDevices.forEach { dev ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(FamilyGuardColors.NeutralBackground, RoundedCornerShape(10.dp))
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Text("Copy FGCHILD30 Token", fontSize = 12.sp)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = dev.deviceLabel.ifBlank { dev.deviceName },
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = FamilyGuardColors.PrimaryNavy
+                                            )
+                                            Text(
+                                                text = "Connectivity: ${dev.connectivity} · Enforced v${dev.enforcedPolicyVersion} (Recv v${dev.receivedPolicyVersion}) · Battery ${dev.batteryPercent}%",
+                                                fontSize = 11.sp,
+                                                color = FamilyGuardColors.SecondaryText
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                renameDialogDeviceId = dev.deviceId
+                                                renameInput = dev.deviceLabel.ifBlank { dev.deviceName }
+                                            }
+                                        ) {
+                                            Text("Rename", fontSize = 11.sp)
+                                        }
+                                    }
+                                    Text(
+                                        text = "OS Permissions · Usage: ${dev.permissions.usageAccess} · Overlay: ${dev.permissions.overlay} · VPN: ${dev.permissions.vpn} · Battery: ${dev.permissions.batteryOptimization} · Admin: ${dev.permissions.deviceAdmin}",
+                                        fontSize = 10.sp,
+                                        color = if (dev.permissions.isCoreEnforcementHealthy()) {
+                                            FamilyGuardColors.StatusEnforcedText
+                                        } else {
+                                            FamilyGuardColors.ErrorText
+                                        }
+                                    )
                                 }
                             }
                         }
                     } else {
                         Text(
-                            text = "Sign in or create your Guardian account directly inside this app to enable cross-network Cloud Sync and 256-bit Child QR pairing (no Web Console required).",
+                            text = "Sign in or create your Guardian account directly in this app (zero Web Console prerequisite). Existing v3.0 families sign in automatically; new v3.1 families enter a single-use Pilot Invitation Code.",
                             fontSize = 12.sp,
                             color = FamilyGuardColors.SecondaryText
                         )
@@ -1921,21 +2174,36 @@ private fun ParentDevicesScreen(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        OutlinedTextField(
+                            value = pilotInviteCode,
+                            onValueChange = { pilotInviteCode = it.uppercase() },
+                            label = { Text("Pilot Invitation Code (new families only)") },
+                            placeholder = { Text("FG31-XXXX-XXXX-XXXX") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
-                                onClick = { onInAppAuth(authEmail, authPassword, false) },
+                                onClick = { onInAppAuth(authEmail, authPassword, false, pilotInviteCode) },
                                 enabled = authEmail.contains("@") && authPassword.length >= 6 && !isAuthBusy,
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text(if (isAuthBusy) "Working..." else "Sign In", fontSize = 12.sp)
                             }
                             OutlinedButton(
-                                onClick = { onInAppAuth(authEmail, authPassword, true) },
+                                onClick = { onInAppAuth(authEmail, authPassword, true, pilotInviteCode) },
                                 enabled = authEmail.contains("@") && authPassword.length >= 6 && !isAuthBusy,
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text("Create Account", fontSize = 12.sp)
                             }
+                        }
+                        TextButton(
+                            onClick = { onPasswordReset(authEmail) },
+                            enabled = authEmail.contains("@") && !isAuthBusy,
+                            modifier = Modifier.align(Alignment.End)
+                        ) {
+                            Text("Forgot Password? Send Reset Email", fontSize = 11.sp)
                         }
                         if (awaitingEmailVerification) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1947,7 +2215,7 @@ private fun ParentDevicesScreen(
                                     Text("Resend Verification", fontSize = 11.sp)
                                 }
                                 Button(
-                                    onClick = onRefreshVerification,
+                                    onClick = { onRefreshVerification(pilotInviteCode) },
                                     enabled = !isAuthBusy,
                                     modifier = Modifier.weight(1f)
                                 ) {
@@ -1966,7 +2234,7 @@ private fun ParentDevicesScreen(
                     }
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                     Text(
-                        text = "Optional: Link via Web Console FGPARENT2: Token",
+                        text = "Optional: Link Existing Guardian Session (FGPARENT2: Token)",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = FamilyGuardColors.SecondaryText
@@ -2236,6 +2504,39 @@ private fun ParentDevicesScreen(
             },
             dismissButton = {
                 OutlinedButton(onClick = { showRevokeConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (renameDialogDeviceId != null) {
+        AlertDialog(
+            onDismissRequest = { renameDialogDeviceId = null },
+            title = { Text("Rename Child Device") },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it.take(80) },
+                    label = { Text("Device Label") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val targetId = renameDialogDeviceId!!
+                        renameDialogDeviceId = null
+                        onRenameCloudDevice(targetId, renameInput)
+                    },
+                    enabled = renameInput.trim().isNotBlank()
+                ) {
+                    Text("Save Label")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { renameDialogDeviceId = null }) {
                     Text("Cancel")
                 }
             }
@@ -3181,6 +3482,11 @@ private fun ParentRequestsScreen(
 private fun ParentSettingsScreen(
     uiState: ParentAppUiState,
     isDeletingFamily: Boolean,
+    isFeedbackBusy: Boolean,
+    feedbackBanner: String?,
+    diagnosticPreview: SanitizedDiagnosticPayload,
+    onSubmitFeedback: (category: String, description: String, attachDiagnostics: Boolean) -> Unit,
+    onRefreshFeedbackHistory: () -> Unit,
     onUpdateNames: (familyName: String, childName: String) -> Unit,
     onUpdateGuardianPin: (String) -> Unit,
     onUpdateNotificationPrefs: (GuardianNotificationPrefs) -> Unit,
@@ -3199,6 +3505,10 @@ private fun ParentSettingsScreen(
     var severityFilter by remember { mutableStateOf("ALL") }
     var privacyExportNotice by remember { mutableStateOf<String?>(null) }
     var showDeleteFamilyConfirm by remember { mutableStateOf(false) }
+    var feedbackCategory by remember { mutableStateOf(FeedbackCategory.BUG_REPORT) }
+    var feedbackDesc by remember { mutableStateOf("") }
+    var attachDiagnostics by remember { mutableStateOf(false) }
+    var diagnosticConsentConfirmed by remember { mutableStateOf(false) }
 
     val blockedDns = uiState.telemetry?.dnsBlockedEvents ?: emptyList()
     val filteredAudits = remember(uiState.auditLogs, severityFilter) {
@@ -3212,6 +3522,196 @@ private fun ParentSettingsScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // FR-11 & FR-12: In-App Parent Feedback Centre with Explicit Opt-In Sanitized Diagnostics
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Feedback & Support Centre",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = FamilyGuardColors.PrimaryNavy
+                            )
+                            Text(
+                                text = "Report issues or share ideas directly from Parent Mode (v${IpLegalNotice.VERSION_NAME})",
+                                fontSize = 11.sp,
+                                color = FamilyGuardColors.SecondaryText
+                            )
+                        }
+                        TextButton(
+                            onClick = onRefreshFeedbackHistory,
+                            enabled = !isFeedbackBusy
+                        ) {
+                            Text("Sync History", fontSize = 11.sp)
+                        }
+                    }
+
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(FeedbackCategory.ALL) { cat ->
+                            FilterChip(
+                                selected = feedbackCategory == cat,
+                                onClick = { feedbackCategory = cat },
+                                label = { Text(FeedbackCategory.labelFor(cat), fontSize = 11.sp) }
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = feedbackDesc,
+                        onValueChange = { feedbackDesc = it.take(2000) },
+                        label = { Text("Describe the issue or suggestion (min 5 chars)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 3,
+                        maxLines = 5
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Attach Technical Diagnostics (Optional)",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = FamilyGuardColors.PrimaryNavy
+                            )
+                            Text(
+                                text = "Off by default · Scrubbed text metadata only (90-day retention)",
+                                fontSize = 10.sp,
+                                color = FamilyGuardColors.SecondaryText
+                            )
+                        }
+                        Switch(
+                            checked = attachDiagnostics,
+                            onCheckedChange = {
+                                attachDiagnostics = it
+                                if (!it) diagnosticConsentConfirmed = false
+                            }
+                        )
+                    }
+
+                    if (attachDiagnostics) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FamilyGuardColors.NeutralBackground, RoundedCornerShape(10.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Sanitized Diagnostic Payload Preview",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = FamilyGuardColors.PrimaryNavy
+                            )
+                            diagnosticPreview.toPreviewMap().forEach { (k, v) ->
+                                Text("$k: $v", fontSize = 10.sp, color = FamilyGuardColors.BodyText)
+                            }
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                            Text(
+                                text = "Strictly Excluded:",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = FamilyGuardColors.StatusEnforcedText
+                            )
+                            SanitizedDiagnosticPayload.EXCLUDED_DATA_STATEMENT.forEach { excl ->
+                                Text("• $excl", fontSize = 10.sp, color = FamilyGuardColors.SecondaryText)
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Checkbox(
+                                    checked = diagnosticConsentConfirmed,
+                                    onCheckedChange = { diagnosticConsentConfirmed = it }
+                                )
+                                Text(
+                                    text = "I have reviewed this preview and consent to attach these sanitized technical diagnostics.",
+                                    fontSize = 10.sp,
+                                    color = FamilyGuardColors.PrimaryNavy
+                                )
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            onSubmitFeedback(feedbackCategory, feedbackDesc, attachDiagnostics && diagnosticConsentConfirmed)
+                            feedbackDesc = ""
+                            attachDiagnostics = false
+                            diagnosticConsentConfirmed = false
+                        },
+                        enabled = feedbackDesc.trim().length >= 5 &&
+                            !isFeedbackBusy &&
+                            (!attachDiagnostics || diagnosticConsentConfirmed),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (isFeedbackBusy) "Submitting..." else "Submit Feedback")
+                    }
+
+                    if (!feedbackBanner.isNullOrBlank()) {
+                        Text(
+                            text = feedbackBanner,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = FamilyGuardColors.AccentBlue
+                        )
+                    }
+
+                    if (uiState.feedbackHistory.isNotEmpty()) {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        Text(
+                            text = "My Feedback History (${uiState.feedbackHistory.size})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = FamilyGuardColors.PrimaryNavy
+                        )
+                        uiState.feedbackHistory.take(8).forEach { fb ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(FamilyGuardColors.NeutralBackground, RoundedCornerShape(10.dp))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "${FeedbackCategory.labelFor(fb.category)} · ${fb.status}",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = FamilyGuardColors.PrimaryNavy
+                                    )
+                                    Text(
+                                        text = if (fb.syncedToCloud) "Synced" else "Queued Offline",
+                                        fontSize = 10.sp,
+                                        color = if (fb.syncedToCloud) FamilyGuardColors.StatusEnforcedText else Color(0xFFB45309)
+                                    )
+                                }
+                                Text(fb.description.take(180), fontSize = 11.sp, color = FamilyGuardColors.BodyText)
+                                if (fb.triageNote.isNotBlank()) {
+                                    Text("Support note: ${fb.triageNote}", fontSize = 10.sp, color = FamilyGuardColors.AccentBlue)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Guardian Anti-Tamper PIN Update Card
         item {
             Card(

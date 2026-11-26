@@ -47,6 +47,7 @@ import com.familyguard.core.components.UsageProgressBar
 import com.familyguard.core.offline.ChildPairingPayload
 import com.familyguard.core.offline.CloudSyncClient
 import com.familyguard.core.offline.IpLegalNotice
+import com.familyguard.core.offline.NumericPairingRateLimiter
 import com.familyguard.core.offline.OfflineCryptoHelper
 import com.familyguard.core.offline.OfflinePolicySnapshot
 import com.familyguard.core.offline.PairingInvitePayload
@@ -79,6 +80,7 @@ fun ChildAppRoot(
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var isClaimingSession by remember { mutableStateOf(false) }
     var pendingPinAction by remember { mutableStateOf<ProtectedChildAction?>(null) }
+    val pairingRateLimiter = remember { NumericPairingRateLimiter() }
 
     val vpnLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -189,7 +191,7 @@ fun ChildAppRoot(
 
         // 0. Reject Guardian-only Parent tokens on Child phone (Security Boundary)
         if (trimmed.startsWith("FGPARENT2:") || trimmed.startsWith("FGCLOUD2:")) {
-            statusBanner = "Guardian tokens cannot be imported on a Child phone. Generate a 15-min Single-Use Child Pairing QR (FGCHILD30:) from the Parent app or Web Console."
+            statusBanner = "Guardian tokens cannot be imported on a Child phone. Generate a 15-min Single-Use Child Pairing QR (FGCHILD31:) from Parent Mode."
             return
         }
 
@@ -297,10 +299,19 @@ fun ChildAppRoot(
                         onQrScanned = { handleIncomingQrOrPayload(it) },
                         onManualPayload = { handleIncomingQrOrPayload(it) },
                         onManualPinPair = { pin, childName ->
-                            val derivedSecret = OfflineCryptoHelper.sha256Hex("FG-OFFLINE-PIN-$pin")
-                            stateStore.pairWithManualCode(pin, derivedSecret, childName)
-                            ensureMonitorRunning()
-                            statusBanner = "Paired over AES-256-GCM LAN via 6-digit code ($pin)."
+                            if (!pairingRateLimiter.canAttempt()) {
+                                val waitSec = pairingRateLimiter.remainingLockoutSeconds()
+                                statusBanner = "Too many pairing attempts. Wait ${waitSec}s or scan a fresh Parent QR code."
+                            } else if (pin.length != 6 || pin.any { !it.isDigit() }) {
+                                pairingRateLimiter.recordFailure()
+                                statusBanner = "Enter a valid 6-digit pairing code from the Parent app."
+                            } else {
+                                pairingRateLimiter.recordSuccess()
+                                val derivedSecret = OfflineCryptoHelper.sha256Hex("FG-OFFLINE-PIN-$pin")
+                                stateStore.pairWithManualCode(pin, derivedSecret, childName)
+                                ensureMonitorRunning()
+                                statusBanner = "LAN-Only Offline Paired via 6-digit code ($pin). Scan a Parent Cloud QR (FGCHILD31) anytime to enable remote Cloud sync."
+                            }
                         },
                         onSwitchRole = onSwitchRoleConfirmed,
                         onShowAbout = { showAboutDialog = true }
@@ -482,13 +493,13 @@ fun ChildPairingOnboardingScreen(
             ) {
                 Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Pair Child Phone (${IpLegalNotice.PRODUCT_NAME} v3.0)",
+                        text = "Pair Child Phone (${IpLegalNotice.PRODUCT_NAME} v3.1)",
                         style = MaterialTheme.typography.titleLarge,
                         color = Color.White,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Scan the 15-minute 256-bit single-use Child Pairing QR (FGCHILD30:) from the Parent Mode app or Web Console. Zero Guardian credentials are ever stored on this device.",
+                        text = "Scan the 15-minute single-use Child Pairing QR (FGCHILD31:) generated in Parent Mode. Zero Guardian credentials are ever stored on this device.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color(0xFFCBD5E1)
                     )
@@ -566,7 +577,7 @@ fun ChildPairingOnboardingScreen(
                     OutlinedTextField(
                         value = manualText,
                         onValueChange = { manualText = it },
-                        label = { Text("Paste Single-Use Cloud Token (FGCHILD30:...) or LAN (FG1:...)") },
+                        label = { Text("Paste Single-Use Cloud Token (FGCHILD31:...) or LAN (FG1:...)") },
                         modifier = Modifier.fillMaxWidth(),
                         maxLines = 3
                     )
@@ -765,16 +776,16 @@ fun ChildStatusDashboardScreen(
                         color = if (isDeviceOwner) FamilyGuardColors.StatusEnforcedText else FamilyGuardColors.SecondaryText
                     )
 
-                    val transportLabel = if (runtime.cloudSession != null) {
-                        "Isolated Cloud Identity + AES-256-GCM LAN (${runtime.localIpAddress ?: "Wi-Fi"}:${OfflineCryptoHelper.PEER_SYNC_PORT})"
+                    val enrollmentLabel = if (runtime.cloudSession != null) {
+                        "Cloud Enrolled (Isolated UID) · Hybrid Cloud + LAN (${runtime.localIpAddress ?: "Wi-Fi"}:${OfflineCryptoHelper.PEER_SYNC_PORT})"
                     } else {
-                        "AES-256-GCM LAN Peer: ${runtime.localIpAddress ?: "Wi-Fi/Hotspot"}:${OfflineCryptoHelper.PEER_SYNC_PORT}"
+                        "LAN-Only Offline Paired (Cloud Enrollment Pending) · ${runtime.localIpAddress ?: "Wi-Fi/Hotspot"}:${OfflineCryptoHelper.PEER_SYNC_PORT}"
                     }
                     Text(
-                        text = transportLabel,
+                        text = enrollmentLabel,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = FamilyGuardColors.AccentBlue
+                        color = if (runtime.cloudSession != null) FamilyGuardColors.StatusEnforcedText else Color(0xFFB45309)
                     )
 
                     Text(

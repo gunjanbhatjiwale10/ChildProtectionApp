@@ -1,80 +1,74 @@
 {
   "entities": {
-    "Family": {
-      "title": "Family",
-      "description": "Root multi-tenant family workspace owned by an authenticated guardian with DPDP consent, PBKDF2-HMAC-SHA256 Guardian PIN verifier, and Guardian ECDSA P-256 public key for asymmetric policy verification.",
+    "PilotInvitation": {
+      "title": "PilotInvitation",
+      "description": "Pre-provisioned single-use pilot invitation code for controlled 100-family enrollment (FR-02). Stores SHA-256 hash only, never plaintext code.",
       "type": "object",
       "properties": {
-        "ownerUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "familyName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 80
-        },
-        "guardianDisplayName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 80
-        },
-        "dpdpConsentAccepted": {
-          "type": "boolean"
-        },
-        "dpdpConsentVersion": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 32
-        },
+        "codeHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "claimProof": { "type": "string", "minLength": 0, "maxLength": 64, "pattern": "^([a-f0-9]{64})?$" },
+        "status": { "type": "string", "enum": ["AVAILABLE", "CLAIMED", "REVOKED", "EXPIRED"] },
+        "invitationVersion": { "type": "integer" },
+        "cohortLabel": { "type": "string", "minLength": 0, "maxLength": 40 },
+        "claimedByUid": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "claimedFamilyId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "claimedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "codeHash",
+        "claimProof",
+        "status",
+        "invitationVersion",
+        "claimedByUid",
+        "claimedFamilyId",
+        "expiresAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PlatformAdmin": {
+      "title": "PlatformAdmin",
+      "description": "Console-provisioned Support/Admin allowlist entry (FR-13). Strictly non-writable by client SDKs.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["PLATFORM_ADMIN", "SUPPORT_TRIAGE"] },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "role", "active"]
+    },
+    "Family": {
+      "title": "Family",
+      "description": "Root multi-tenant family workspace owned by an authenticated guardian with DPDP consent, PBKDF2-HMAC-SHA256 Guardian PIN verifier, ECDSA P-256 public key, and pilot enrollment linkage.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "familyName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "guardianDisplayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED", "CLOSING", "DELETED"] },
+        "dpdpConsentAccepted": { "type": "boolean" },
+        "dpdpConsentVersion": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "privacyNoticeVersion": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "consentTimestamp": { "type": "string", "format": "date-time" },
+        "pilotInvitationId": { "type": "string", "minLength": 0, "maxLength": 128 },
         "guardianPinHash": {
           "type": "string",
           "minLength": 0,
           "maxLength": 160,
-          "pattern": "^([a-f0-9]{64}|pbkdf2_sha256\\$[0-9]{5,6}\\$[a-f0-9]{32}\\$[a-f0-9]{64})?$",
-          "description": "Salted PBKDF2-HMAC-SHA256 verifier (or legacy SHA-256 hex during upgrade)."
+          "pattern": "^([a-f0-9]{64}|pbkdf2_sha256\\$[0-9]{5,6}\\$[a-f0-9]{32}\\$[a-f0-9]{64})?$"
         },
-        "syncCode": {
-          "type": "string",
-          "minLength": 6,
-          "maxLength": 16,
-          "pattern": "^[A-Z0-9]+$"
-        },
-        "hmacSecretHex": {
-          "type": "string",
-          "minLength": 0,
-          "maxLength": 64,
-          "pattern": "^([a-f0-9]{64})?$",
-          "description": "256-bit LAN AEAD derivation secret used for AES-256-GCM local peer transport."
-        },
-        "policyPublicKeySpkiB64": {
-          "type": "string",
-          "minLength": 0,
-          "maxLength": 256,
-          "description": "Guardian ECDSA P-256 X.509 SPKI Base64 public key for asymmetric policy verification (private key stays strictly on Guardian device)."
-        },
-        "schemaVersion": {
-          "type": "integer"
-        },
-        "planTier": {
-          "type": "string",
-          "enum": ["FREE_STARTER", "FAMILY_PLUS_PREVIEW"],
-          "description": "Zero-Cost Starter Tier entitlement label (default FREE_STARTER, read-only after creation)."
-        },
-        "notificationPrefs": {
-          "type": "object",
-          "description": "Guardian notification preferences and quiet hours configuration (FR-034)."
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "syncCode": { "type": "string", "minLength": 6, "maxLength": 16, "pattern": "^[A-Z0-9]+$" },
+        "hmacSecretHex": { "type": "string", "minLength": 0, "maxLength": 64, "pattern": "^([a-f0-9]{64})?$" },
+        "policyPublicKeySpkiB64": { "type": "string", "minLength": 0, "maxLength": 256 },
+        "schemaVersion": { "type": "integer" },
+        "planTier": { "type": "string", "enum": ["FREE_STARTER", "FAMILY_PLUS_PREVIEW"] },
+        "notificationPrefs": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
         "ownerUid",
@@ -88,76 +82,46 @@
         "updatedAt"
       ]
     },
-    "PairingSession": {
-      "title": "PairingSession",
-      "description": "Single-use, time-limited device pairing session generated by Parent Mode (256-bit SecureRandom secret hash only; raw secret never stored in Firestore).",
+    "FamilyMember": {
+      "title": "FamilyMember",
+      "description": "Explicit guardian membership record within a family workspace (FR-04). Child device UIDs are never members.",
       "type": "object",
       "properties": {
-        "familyId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "ownerUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "childId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "childName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 60
-        },
-        "claimCodeHash": {
-          "type": "string",
-          "minLength": 64,
-          "maxLength": 64,
-          "pattern": "^[a-f0-9]{64}$"
-        },
-        "claimProof": {
-          "type": "string",
-          "minLength": 0,
-          "maxLength": 64,
-          "pattern": "^([a-f0-9]{64})?$"
-        },
-        "status": {
-          "type": "string",
-          "enum": ["PENDING", "OPEN", "CLAIMED", "EXPIRED"]
-        },
-        "pairingProtocol": {
-          "type": "string",
-          "enum": ["FGCHILD30", "FGCHILD21"]
-        },
-        "claimedByDeviceUid": {
-          "type": "string",
-          "minLength": 0,
-          "maxLength": 128
-        },
-        "claimedDeviceId": {
-          "type": "string",
-          "minLength": 0,
-          "maxLength": 128
-        },
-        "expiresAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "type": "string", "enum": ["PRIMARY_GUARDIAN", "GUARDIAN", "READ_ONLY_GUARDIAN"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "INVITED", "REVOKED"] },
+        "invitedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "revokedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "ownerUid", "uid", "role", "status", "invitedBy", "createdAt", "updatedAt"]
+    },
+    "PairingSession": {
+      "title": "PairingSession",
+      "description": "Single-use, time-limited device pairing session generated by Parent Mode (256-bit secret hash or rate-limited 6-digit fallback hash; raw secret never stored).",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "childId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "childName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "claimCodeHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "numericCodeHash": { "type": "string", "minLength": 0, "maxLength": 64, "pattern": "^([a-f0-9]{64})?$" },
+        "claimProof": { "type": "string", "minLength": 0, "maxLength": 64, "pattern": "^([a-f0-9]{64})?$" },
+        "status": { "type": "string", "enum": ["PENDING", "OPEN", "CLAIMED", "EXPIRED", "CANCELLED"] },
+        "pairingProtocol": { "type": "string", "enum": ["FGCHILD31", "FGCHILD30", "FGCHILD21"] },
+        "createdByUid": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "claimedByDeviceUid": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "claimedDeviceId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "claimedAt": { "type": "string", "format": "date-time" },
+        "cancelledAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
         "familyId",
@@ -179,54 +143,15 @@
       "description": "Maps an isolated Child Firebase Auth UID to its bound family, childId, and deviceId for O(1) Firestore rules checks.",
       "type": "object",
       "properties": {
-        "familyId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "ownerUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "childId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "deviceId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "deviceAuthUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "pairingSessionId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "status": {
-          "type": "string",
-          "enum": ["ACTIVE", "REVOKED"]
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "childId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deviceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deviceAuthUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "pairingSessionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["ACTIVE", "REVOKED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
         "familyId",
@@ -242,13 +167,15 @@
     },
     "ChildProfile": {
       "title": "ChildProfile",
-      "description": "Managed child profile with active versioned asymmetrically signed parental policy and PBKDF2 PIN verifier.",
+      "description": "Managed child profile with active versioned asymmetrically signed parental policy, avatar, archive status, and PBKDF2 PIN verifier.",
       "type": "object",
       "properties": {
         "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
         "ageBand": { "type": "string", "enum": ["UNDER_9", "9_TO_12", "13_TO_15", "16_PLUS"] },
+        "avatarId": { "type": "string", "minLength": 0, "maxLength": 40 },
+        "status": { "type": "string", "enum": ["ACTIVE", "ARCHIVED"] },
         "policyVersion": { "type": "integer" },
         "dailyTotalLimitMinutes": { "type": "integer" },
         "instantLockActive": { "type": "boolean" },
@@ -260,7 +187,7 @@
         "bedtimeWeekendEnd": { "type": "string", "minLength": 5, "maxLength": 5, "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
         "categoryLimits": { "type": "object" },
         "appRules": { "type": "array" },
-        "scheduleWindows": { "type": "array", "description": "Recurring Focus/School/Homework time-window enforcement rules (FR-022, max 12)." },
+        "scheduleWindows": { "type": "array" },
         "blockedDomains": { "type": "array" },
         "allowedDomains": { "type": "array" },
         "vpnFilterEnabled": { "type": "boolean" },
@@ -325,7 +252,7 @@
         "bedtimeWeekendEnd": { "type": "string", "minLength": 5, "maxLength": 5 },
         "categoryLimits": { "type": "object" },
         "appRules": { "type": "array" },
-        "scheduleWindows": { "type": "array", "description": "Immutable snapshot of recurring Focus/School/Homework schedule windows (FR-022)." },
+        "scheduleWindows": { "type": "array" },
         "blockedDomains": { "type": "array" },
         "allowedDomains": { "type": "array" },
         "vpnFilterEnabled": { "type": "boolean" },
@@ -356,7 +283,7 @@
     },
     "ChildDevice": {
       "title": "ChildDevice",
-      "description": "Enrolled Android child device with isolated deviceAuthUid, provisioning mode, lifecycle acknowledgements, Private DNS risk, and permission health.",
+      "description": "Enrolled Android child device with isolated deviceAuthUid, provisioning mode, lifecycle acknowledgements, 6-state OS permission truthfulness, and Private DNS risk.",
       "type": "object",
       "properties": {
         "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -365,9 +292,12 @@
         "deviceAuthUid": { "type": "string", "minLength": 0, "maxLength": 128 },
         "provisioningMode": { "type": "string", "enum": ["STANDARD_COMPANION", "MANAGED_DEVICE_OWNER", "INCOMPLETE"] },
         "deviceName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "deviceLabel": { "type": "string", "minLength": 0, "maxLength": 80 },
+        "model": { "type": "string", "minLength": 0, "maxLength": 80 },
         "osVersion": { "type": "string", "minLength": 1, "maxLength": 40 },
         "agentVersion": { "type": "string", "minLength": 1, "maxLength": 40 },
         "syncTransport": { "type": "string", "enum": ["CLOUD", "LAN", "HYBRID", "OFFLINE"] },
+        "connectivity": { "type": "string", "enum": ["CLOUD_ONLINE", "LAN_ONLY", "HYBRID_ONLINE", "OFFLINE"] },
         "status": { "type": "string", "enum": ["ACTIVE", "DEGRADED", "REVOKED"] },
         "batteryPercent": { "type": "integer" },
         "charging": { "type": "boolean" },
@@ -376,11 +306,14 @@
         "overlayGranted": { "type": "boolean" },
         "vpnRunning": { "type": "boolean" },
         "batteryUnoptimized": { "type": "boolean" },
+        "permissions": { "type": "object", "description": "Explicit 6-state Android OS permission map (FR-07)." },
         "privateDnsActive": { "type": "boolean" },
         "privateDnsServer": { "type": "string", "minLength": 0, "maxLength": 120 },
         "appliedPolicyVersion": { "type": "integer" },
         "receivedPolicyVersion": { "type": "integer" },
         "enforcedPolicyVersion": { "type": "integer" },
+        "enforcedAt": { "type": "string", "format": "date-time" },
+        "revokedAt": { "type": "string", "format": "date-time" },
         "installedApps": { "type": "array" },
         "lastSeenAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -410,7 +343,7 @@
     },
     "SyncCursor": {
       "title": "SyncCursor",
-      "description": "Two-way offline reconnection and reconciliation checkpoint per Parent Mode or Child Mode device (v3.0 P0-2).",
+      "description": "Two-way offline reconnection and reconciliation checkpoint per Parent Mode or Child Mode device.",
       "type": "object",
       "properties": {
         "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -474,7 +407,7 @@
     },
     "ExtraTimeRequest": {
       "title": "ExtraTimeRequest",
-      "description": "Child extra-time request or guardian direct bonus grant with terminal-state locking.",
+      "description": "Child extra-time request or guardian direct bonus grant with terminal-state locking and 15-minute TTL.",
       "type": "object",
       "properties": {
         "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -503,6 +436,73 @@
         "updatedAt"
       ]
     },
+    "FeedbackEntry": {
+      "title": "FeedbackEntry",
+      "description": "Family-scoped parent feedback submission (FR-11). Parents may create (SUBMITTED only) and read own family submissions; Support Triage admins read across pilot and update triage status.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "submittedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["BUG_REPORT", "FEATURE_REQUEST", "USABILITY", "PERFORMANCE", "DEVICE_COMPATIBILITY", "GENERAL_FEEDBACK"] },
+        "description": { "type": "string", "minLength": 5, "maxLength": 2000 },
+        "appVersion": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "buildNumber": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "platform": { "type": "string", "enum": ["ANDROID_PARENT", "WEB_CONSOLE"] },
+        "osVersion": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "deviceModelCoarse": { "type": "string", "minLength": 0, "maxLength": 80 },
+        "diagnosticsOptIn": { "type": "boolean" },
+        "diagnosticReportId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["SUBMITTED", "UNDER_REVIEW", "PLANNED", "IN_PROGRESS", "RESOLVED", "CLOSED"] },
+        "triageNote": { "type": "string", "minLength": 0, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "familyId",
+        "ownerUid",
+        "submittedByUid",
+        "category",
+        "description",
+        "appVersion",
+        "buildNumber",
+        "platform",
+        "osVersion",
+        "diagnosticsOptIn",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DiagnosticReport": {
+      "title": "DiagnosticReport",
+      "description": "Opt-in sanitized text-only technical diagnostic metadata attached to parent feedback (FR-12). Zero browsing history, URLs, app timelines, or credentials.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "submittedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "feedbackId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "consentVersion": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "dataCategories": { "type": "array" },
+        "sanitizedPayload": { "type": "object" },
+        "retentionUntil": { "type": "string", "format": "date-time" },
+        "deletionStatus": { "type": "string", "enum": ["ACTIVE", "PENDING_DELETION", "DELETED"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "familyId",
+        "ownerUid",
+        "submittedByUid",
+        "feedbackId",
+        "consentVersion",
+        "dataCategories",
+        "sanitizedPayload",
+        "retentionUntil",
+        "deletionStatus",
+        "createdAt"
+      ]
+    },
     "AuditLogEntry": {
       "title": "AuditLogEntry",
       "description": "Immutable append-only security and governance audit trail record.",
@@ -510,10 +510,13 @@
       "properties": {
         "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "actorType": { "type": "string", "enum": ["GUARDIAN", "CHILD_DEVICE", "SYSTEM"] },
+        "actorType": { "type": "string", "enum": ["GUARDIAN", "CHILD_DEVICE", "SYSTEM", "SUPPORT_ADMIN"] },
+        "actorUid": { "type": "string", "minLength": 0, "maxLength": 128 },
         "action": { "type": "string", "minLength": 1, "maxLength": 64 },
         "severity": { "type": "string", "enum": ["INFO", "WARNING", "CRITICAL"] },
         "target": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "targetType": { "type": "string", "minLength": 0, "maxLength": 40 },
+        "targetId": { "type": "string", "minLength": 0, "maxLength": 128 },
         "details": { "type": "string", "minLength": 1, "maxLength": 300 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -530,13 +533,25 @@
     }
   },
   "firestore": {
+    "/pilotInvitations/{invitationId}": {
+      "schema": { "$ref": "#/entities/PilotInvitation" },
+      "description": "Pre-provisioned single-use pilot invitations enforcing the 100-family cohort cap atomically without server functions."
+    },
+    "/platformAdmin/{adminUid}": {
+      "schema": { "$ref": "#/entities/PlatformAdmin" },
+      "description": "Console-provisioned Support/Admin allowlist strictly non-writable by clients."
+    },
     "/families/{familyId}": {
       "schema": { "$ref": "#/entities/Family" },
       "description": "Root family tenant document accessible strictly to the authenticated guardian."
     },
+    "/families/{familyId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/FamilyMember" },
+      "description": "Guardian membership roles (PRIMARY_GUARDIAN, GUARDIAN, READ_ONLY_GUARDIAN) within a family workspace."
+    },
     "/families/{familyId}/pairingSessions/{sessionId}": {
       "schema": { "$ref": "#/entities/PairingSession" },
-      "description": "Single-use, time-limited child device pairing sessions created by Parent Mode with 256-bit secret hash verification."
+      "description": "Single-use, time-limited child device pairing sessions (OPEN/PENDING -> CLAIMED/EXPIRED/CANCELLED)."
     },
     "/families/{familyId}/deviceAuth/{authUid}": {
       "schema": { "$ref": "#/entities/DeviceAuthBinding" },
@@ -552,7 +567,7 @@
     },
     "/families/{familyId}/devices/{deviceId}": {
       "schema": { "$ref": "#/entities/ChildDevice" },
-      "description": "Paired child Android devices with isolated deviceAuthUid, enforcement acknowledgements, and health."
+      "description": "Paired child Android devices with isolated deviceAuthUid, 6-state OS permission health, and enforcement acknowledgements."
     },
     "/families/{familyId}/syncCursors/{deviceId}": {
       "schema": { "$ref": "#/entities/SyncCursor" },
@@ -564,11 +579,19 @@
     },
     "/families/{familyId}/requests/{requestId}": {
       "schema": { "$ref": "#/entities/ExtraTimeRequest" },
-      "description": "Child extra-time requests and direct guardian bonus grants."
+      "description": "Child extra-time requests and direct guardian bonus grants with 15-minute approval TTL."
+    },
+    "/families/{familyId}/feedback/{feedbackId}": {
+      "schema": { "$ref": "#/entities/FeedbackEntry" },
+      "description": "Family-scoped parent feedback records with Support Triage admin read/status update."
+    },
+    "/families/{familyId}/diagnosticReports/{reportId}": {
+      "schema": { "$ref": "#/entities/DiagnosticReport" },
+      "description": "Opt-in sanitized text-only technical diagnostic metadata with 90-day pilot retention metadata."
     },
     "/families/{familyId}/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLogEntry" },
-      "description": "Append-only immutable audit trail for guardian actions, pairing attempts, and tamper alerts."
+      "description": "Append-only immutable audit trail for guardian actions, pairing attempts, support triage, and tamper alerts."
     }
   }
 }

@@ -31,7 +31,10 @@ import com.familyguard.app.child.ui.LockOverlayActivity
 import com.familyguard.app.child.usage.UsageMonitorHelper
 import com.familyguard.app.role.AppRole
 import com.familyguard.app.role.AppRoleStore
+import com.familyguard.core.offline.AndroidPermissionState
 import com.familyguard.core.offline.CloudSyncClient
+import com.familyguard.core.offline.DevicePermissionMatrix
+import com.familyguard.core.offline.FamilyGovernanceConstants
 import com.familyguard.core.offline.NetworkRecoveryEvent
 import com.familyguard.core.offline.NetworkRecoveryEventType
 import com.familyguard.core.offline.NetworkRecoveryMonitor
@@ -305,6 +308,42 @@ class GuardianMonitorService : Service() {
             val charging = DeviceOwnerHelper.isBatteryCharging(this)
             val provMode = DeviceOwnerHelper.provisioningMode(this)
 
+            val permMatrix = DevicePermissionMatrix(
+                usageAccess = when {
+                    latestState.usageStatsGranted -> AndroidPermissionState.GRANTED
+                    prevUsageGranted == true -> AndroidPermissionState.REVOKED
+                    else -> AndroidPermissionState.REQUIRED
+                },
+                overlay = when {
+                    latestState.overlayGranted -> AndroidPermissionState.GRANTED
+                    prevOverlayGranted == true -> AndroidPermissionState.REVOKED
+                    else -> AndroidPermissionState.REQUIRED
+                },
+                vpn = when {
+                    latestState.vpnRunning -> AndroidPermissionState.GRANTED
+                    latestState.policy.vpnFilterEnabled && prevVpnRunning == true -> AndroidPermissionState.REVOKED
+                    latestState.policy.vpnFilterEnabled -> AndroidPermissionState.REQUIRED
+                    else -> AndroidPermissionState.NOT_REQUESTED
+                },
+                batteryOptimization = if (latestState.batteryUnoptimized) {
+                    AndroidPermissionState.GRANTED
+                } else {
+                    AndroidPermissionState.REQUIRED
+                },
+                accessibility = AndroidPermissionState.NOT_APPLICABLE,
+                deviceAdmin = if (provMode == "MANAGED_DEVICE_OWNER") {
+                    AndroidPermissionState.GRANTED
+                } else {
+                    AndroidPermissionState.NOT_APPLICABLE
+                }
+            )
+            val connectivityMode = when {
+                netAvailable && wifiAvailable -> FamilyGovernanceConstants.CONN_HYBRID_ONLINE
+                netAvailable -> FamilyGovernanceConstants.CONN_CLOUD_ONLINE
+                wifiAvailable -> FamilyGovernanceConstants.CONN_LAN_ONLY
+                else -> FamilyGovernanceConstants.CONN_OFFLINE
+            }
+
             val telemetry = OfflineChildTelemetry(
                 deviceId = activeSession.deviceId,
                 deviceName = Build.MODEL,
@@ -330,7 +369,10 @@ class GuardianMonitorService : Service() {
                 dnsBlockedEvents = latestState.dnsEvents.filter { it.action == "BLOCKED" }.take(20),
                 pendingRequests = latestState.extraTimeRequests.filter { it.status == "PENDING" },
                 tamperAlerts = latestState.tamperAlerts.take(20),
-                timestampMillis = System.currentTimeMillis()
+                timestampMillis = System.currentTimeMillis(),
+                permissions = permMatrix,
+                connectivity = connectivityMode,
+                model = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
             )
 
             // 2. Push device heartbeat + installed apps + received/enforced versions

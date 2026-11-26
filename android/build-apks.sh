@@ -21,7 +21,7 @@ fi
 
 BUILD_TOOLS_DIR="$ANDROID_HOME/build-tools/34.0.0"
 UNIFIED_APK="$SCRIPT_DIR/app/build/outputs/apk/release/app-release.apk"
-TARGET_APK="$DOWNLOADS_DIR/familyguard-v3.0-unified-release.apk"
+TARGET_APK="$DOWNLOADS_DIR/familyguard-v3.1-unified-release.apk"
 mkdir -p "$DOWNLOADS_DIR"
 
 export GRADLE_OPTS="-Xmx48m -Xms32m"
@@ -35,11 +35,12 @@ gradle --no-daemon --max-workers=1 --console=plain \
 cp -f "$UNIFIED_APK" "$TARGET_APK"
 rm -rf "$SCRIPT_DIR/app/build/intermediates" "$SCRIPT_DIR/app/build/tmp" "$SCRIPT_DIR/core-model/build/intermediates" "$SCRIPT_DIR/core-model/build/tmp"
 
-# Remove stale v2.x dual APKs so downloads directory only serves the unified v3.0 release APK
+# Remove stale older APKs so downloads directory serves the verified v3.1 unified release APK
 rm -f "$DOWNLOADS_DIR/familyguard-parent-release.apk" \
       "$DOWNLOADS_DIR/familyguard-child-release.apk" \
       "$DOWNLOADS_DIR/familyguard-parent-debug.apk" \
-      "$DOWNLOADS_DIR/familyguard-child-debug.apk"
+      "$DOWNLOADS_DIR/familyguard-child-debug.apk" \
+      "$DOWNLOADS_DIR/familyguard-v3.0-unified-release.apk"
 
 echo "=== [4/4] Verifying Unified Release APK & Extracting Certificate Fingerprint ==="
 unzip -tq "$TARGET_APK"
@@ -53,32 +54,31 @@ GRADLE_VER=$(gradle --version | awk '/^Gradle /{print $2; exit}')
 cat > "$DOWNLOADS_DIR/apk-manifest.json" <<EOF
 {
   "generatedAtIso": "$NOW_ISO",
-  "releaseLine": "FamilyGuard™ v3.0 (P0 + P1 + P2)",
+  "releaseLine": "FamilyGuard™ v3.1 — Independent Parent Access & Multi-Family Pilot",
   "copyright": "Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.",
-  "connectivityMode": "Unified Single APK · Zero-Cost Starter Tier Hybrid Cloud + AES-256-GCM LAN + Auto-Reconnection & Two-Way Resync",
+  "connectivityMode": "Unified Single APK · Zero-Cost Starter Tier Hybrid Cloud + AES-256-GCM LAN + 100-Family Pilot Gate",
   "gradleVersion": "${GRADLE_VER:-8.9}",
   "firebaseProjectId": "steam-tine-083d0",
   "signingCertSha256": "$CERT_SHA",
   "p0GatesPassed": [
-    "FG30-FR-001 Zero Mocks in Release (:app:verifyNoMocksInRelease)",
-    "Rev 1.1 Single Unified APK (com.familyguard.app) with Isolated Parent & Child Modes",
-    "Rev 1.2 In-App Guardian Auth & 256-Bit FGCHILD30 Single-Use Pairing",
-    "ADR-003 Asymmetric ECDSA P-256 Policy Signing (SHA256withECDSA)",
-    "P0-2 Automatic Network Recovery, Durable Outbox & Two-Way Reconciliation",
-    "P1 FR-022 Focus/School Schedules, FR-033 CSV/JSON Domain Import/Export, FR-034 Notification Quiet Hours & FR-025 15-Min Request TTL",
-    "P2 FR-036 Usage & Category Breakdown Analytics & FR-035 Zero-Cost Starter Tier Entitlement Governance",
-    "Rev 1.3 IP, Copyright (Gunjan Bhatjiwale) & Unregistered Trademark Notices"
+    "FR-01 Independent Parent Mode Sign-Up, Sign-In, Password Reset & Email Verification (Zero Web Console Prerequisite)",
+    "FR-02 Controlled 100-Family Pilot Invitation Gate (Atomic Single-Use SHA-256 Claims + v3.0 Grandfathering)",
+    "FR-06 15-Minute Single-Use Child Pairing (FGCHILD31 QR + Numeric Fallback + Instant Cancellation)",
+    "FR-08 6-State Android OS Permission Matrix, Device Rename & Synchronous Cloud+LAN Revocation",
+    "FR-11 & FR-12 In-App Parent Feedback Centre with Explicit Opt-In Sanitized Diagnostics",
+    "ADR-001 Zero-Cost Firebase Starter Tier + ADR-003 Asymmetric ECDSA P-256 Policy Signing",
+    "FG30-FR-001 Zero Mocks in Release (:app:verifyNoMocksInRelease) & Continuity Keystore Verified"
   ],
   "artifacts": [
     {
       "id": "unified",
-      "appName": "FamilyGuard™ v3.0 (Unified Parent & Child)",
+      "appName": "FamilyGuard™ v3.1 (Unified Parent & Child)",
       "applicationId": "com.familyguard.app",
-      "versionName": "3.0.0",
-      "versionCode": 6,
+      "versionName": "3.1.0",
+      "versionCode": 7,
       "buildType": "release-signed",
-      "fileName": "familyguard-v3.0-unified-release.apk",
-      "downloadPath": "/downloads/familyguard-v3.0-unified-release.apk",
+      "fileName": "familyguard-v3.1-unified-release.apk",
+      "downloadPath": "/downloads/familyguard-v3.1-unified-release.apk",
       "sizeBytes": $APK_SIZE,
       "sha256": "$APK_SHA",
       "signingCertSha256": "$CERT_SHA",
