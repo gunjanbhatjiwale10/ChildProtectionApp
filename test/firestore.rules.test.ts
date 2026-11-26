@@ -1,6 +1,10 @@
 /**
+ * STATIC SPECIFICATION ONLY — NOT AN EXECUTABLE FIRESTORE EMULATOR TEST.
+ * Executable Firestore Security Rules tests run against the real Firebase Emulator Suite
+ * under `test/firebase-rules/` via `npm run test:rules:emulators`.
+ *
  * FamilyGuard v2.1 Adversarial Firestore Security Rules Test Specification (Section 14.1)
- * Verifies all 16 security invariants covering Guardian vs. Child identity separation,
+ * Documents 16 security invariants covering Guardian vs. Child identity separation,
  * single-use pairing proof-of-secret claims, synchronous revocation, policy immutability,
  * and append-only audit logs.
  */

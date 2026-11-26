@@ -373,19 +373,28 @@ export async function derivePilotInviteDocId(rawCode: string): Promise<string> {
   return `inv_${hash.slice(0, 24)}`;
 }
 
-/**
- * Generates a human-friendly high-entropy pilot invitation code (e.g. FG31-XXXX-XXXX-XXXX).
- */
-export function generatePilotInviteCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const bytes = new Uint8Array(12);
-  crypto.getRandomValues(bytes);
-  let raw = '';
-  for (let i = 0; i < bytes.length; i++) {
-    raw += chars[bytes[i] % chars.length];
-  }
-  return `FG31-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
+export const VALID_AGE_BANDS = ['UNDER_9', '9_TO_12', '13_TO_15', '16_PLUS'] as const;
+export type ValidAgeBand = (typeof VALID_AGE_BANDS)[number];
+
+export function isValidAgeBand(raw: string): raw is ValidAgeBand {
+  return (VALID_AGE_BANDS as readonly string[]).includes(raw);
 }
+
+/**
+ * Deterministic retry-safe familyId derived strictly from ownerUid.
+ * Byte-for-byte identical to Android FamilyGovernanceConstants.deterministicFamilyIdForOwner().
+ */
+export async function deriveDeterministicFamilyId(ownerUid: string): Promise<string> {
+  const hash = await sha256Hex(`FG31_FAM:${ownerUid.trim()}`);
+  return `fam_${hash.slice(0, 20)}`;
+}
+
+/**
+ * Phase 3: Hard 100-family pilot boundary (100 total cumulative claimed slots, non-reusable).
+ * Invitation slot documents are seeded strictly out-of-band via Firebase Console runbook;
+ * client SDK create/delete are permanently denied in firestore.rules (allow create: if false; allow delete: if false).
+ */
+export const PILOT_MAX_CUMULATIVE_SLOTS = 100;
 
 export interface SanitizedDiagnosticPayload {
   appVersion: string;

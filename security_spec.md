@@ -4,11 +4,13 @@ Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.
 
 ## 1. Data & Identity Separation Invariants
 1. **Strict Multi-Tenant Isolation (FR-03, FR-05)**: No user or device may read or write any document outside its own `/families/{familyId}` hierarchy. Client-supplied `familyId`, `ownerUid`, `role`, or `isAdmin` are never trusted without checking authoritative stored documents.
-2. **Controlled 100-Family Pilot Enrollment (FR-02)**:
-   - Up to 100 single-use invitations are pre-provisioned in `/pilotInvitations/{invitationId}` storing only `codeHash` (SHA-256 hex, never plaintext).
-   - Ordinary clients cannot list, create, delete, or alter invitation inventory.
-   - New v3.1 family creation atomically claims an `AVAILABLE` unexpired invitation (`AVAILABLE -> CLAIMED`, verifying `claimProof == codeHash`, `claimedByUid == request.auth.uid`, `claimedFamilyId == familyId`) while creating `/families/{familyId}` and `/families/{familyId}/members/{uid}` (`PRIMARY_GUARDIAN`).
-   - Existing grandfathered v3.0 families remain readable and updatable by their verified `ownerUid` without requiring a new invitation.
+2. **Controlled 100-Family Pilot Enrollment & Atomic Family Bootstrap (FR-02, Phases 2–3)**:
+   - Exactly 100 cumulative single-use invitation slots are pre-provisioned out-of-band via Firebase Console (or an owner-run trusted offline runbook) in `/pilotInvitations/{invitationId}` storing only `codeHash` (SHA-256 hex, never plaintext).
+   - **Hard Starter-Tier Quota Boundary (Phase 3)**: `/pilotInvitations/{invitationId}` enforces `allow create: if false;` and `allow delete: if false;` for **ALL** client SDK users (including `platformAdmin` and the Support Web Console). Client-side UI counts are never a security boundary.
+   - Ordinary clients cannot list, create, revoke, or delete invitation inventory. `AVAILABLE -> REVOKED` / `EXPIRED` transitions are admin-only and strictly terminal (retired slots do not automatically reopen a new slot; claimed slots can never be erased or reused).
+   - Deterministic top-level `/guardianFamilyIndex/{ownerUid}` enforces at most one owned family workspace per verified parent UID without Cloud Functions. `guardianFamilyIndex` is strictly non-listable, immutable (`allow update: if false`), and deletable only when the referenced family no longer exists after commit.
+   - New v3.1 family creation executes as ONE single atomic commit coupling `/pilotInvitations/{invitationId}` (`AVAILABLE -> CLAIMED` with `getAfter()` linkage), `/guardianFamilyIndex/{ownerUid}`, `/families/{familyId}`, `/families/{familyId}/members/{uid}` (`PRIMARY_GUARDIAN`), initial `/families/{familyId}/children/{childId}` (with strictly validated `ageBand`), and initial `/families/{familyId}/policies/{policyId}`.
+   - Existing grandfathered v3.0 single-family owners may create `/guardianFamilyIndex/{ownerUid}` once (`bootstrapMode: 'GRANDFATHERED_V30'`) pointing to their pre-existing owned family without claiming a pilot slot; multi-family legacy anomalies halt for manual recovery.
 3. **Guardian Membership Governance (FR-04)**:
    - `/families/{familyId}/members/{memberUid}` enforces `PRIMARY_GUARDIAN`, `GUARDIAN`, and `READ_ONLY_GUARDIAN`.
    - Unauthorized users cannot add themselves or self-promote to `PRIMARY_GUARDIAN`. Child device UIDs are never treated as guardian members.

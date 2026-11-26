@@ -501,8 +501,10 @@ fun ParentAppRoot(
                     auth = auth,
                     familyName = snap.familyName,
                     childName = snap.childName,
+                    ageBand = snap.activeChild.ageBand,
                     guardianPinHash = snap.guardianPinHash,
                     policyPublicKeySpkiB64 = pubKey,
+                    initialPolicySnapshot = snap.policy,
                     pilotInvitationCode = pilotInviteCode.trim(),
                     privacyNoticeVersion = PilotInvitationClaimHelper.PRIVACY_NOTICE_VERSION_V31
                 )
@@ -573,8 +575,10 @@ fun ParentAppRoot(
                     auth = verifiedAuth,
                     familyName = snap.familyName,
                     childName = snap.childName,
+                    ageBand = snap.activeChild.ageBand,
                     guardianPinHash = snap.guardianPinHash,
                     policyPublicKeySpkiB64 = pubKey,
+                    initialPolicySnapshot = snap.policy,
                     pilotInvitationCode = effectiveInvite,
                     privacyNoticeVersion = PilotInvitationClaimHelper.PRIVACY_NOTICE_VERSION_V31
                 )

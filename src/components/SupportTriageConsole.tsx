@@ -9,25 +9,19 @@ import {
   collection,
   collectionGroup,
   doc,
-  getDocs,
   onSnapshot,
   serverTimestamp,
   setDoc,
   updateDoc,
-  writeBatch,
 } from 'firebase/firestore';
 import {
-  Check,
   CheckCircle2,
-  Copy,
+  Clock,
   Download,
   FileSpreadsheet,
-  KeyRound,
+  Lock,
   MessageSquare,
-  Plus,
-  RefreshCw,
   Search,
-  Shield,
   ShieldAlert,
   Ticket,
   Trash2,
@@ -35,11 +29,9 @@ import {
 } from 'lucide-react';
 import {
   OperationType,
+  PILOT_MAX_CUMULATIVE_SLOTS,
   SanitizedDiagnosticPayload,
-  computePilotInviteHash,
   db,
-  derivePilotInviteDocId,
-  generatePilotInviteCode,
   handleFirestoreError,
   sanitizeFirestoreId,
 } from '../firebase';
@@ -100,6 +92,7 @@ interface PilotInvitationRecord {
   claimProof: string;
   status: 'AVAILABLE' | 'CLAIMED' | 'REVOKED' | 'EXPIRED';
   invitationVersion: number;
+  slotNumber?: number;
   cohortLabel?: string;
   claimedByUid: string;
   claimedFamilyId: string;
@@ -109,19 +102,12 @@ interface PilotInvitationRecord {
   updatedAt?: Timestamp;
 }
 
-interface NewlyMintedCode {
-  docId: string;
-  plaintextCode: string;
-  cohortLabel: string;
-  expiresAtIso: string;
-}
-
 interface SupportTriageConsoleProps {
   user: User | null;
   isPlatformAdmin: boolean;
 }
 
-const PILOT_MAX_SLOTS = 100;
+const PILOT_MAX_SLOTS = PILOT_MAX_CUMULATIVE_SLOTS;
 
 const FEEDBACK_CATEGORIES: FeedbackCategory[] = [
   'BUG_REPORT',
@@ -210,15 +196,10 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
   const [triageStatusDraft, setTriageStatusDraft] = useState<FeedbackStatus>('UNDER_REVIEW');
   const [triageNoteDraft, setTriageNoteDraft] = useState('');
 
-  // Pilot Invitations Generation
-  const [batchCount, setBatchCount] = useState<number>(5);
-  const [cohortLabel, setCohortLabel] = useState<string>('pilot-wave-1');
-  const [expiryDays, setExpiryDays] = useState<number>(30);
-  const [mintedCodes, setMintedCodes] = useState<NewlyMintedCode[]>([]);
+  // Pilot Inventory Filters (Phase 3: read/retire/export only — zero client-side minting)
   const [inviteStatusFilter, setInviteStatusFilter] = useState<
     'ALL' | 'AVAILABLE' | 'CLAIMED' | 'REVOKED' | 'EXPIRED'
   >('ALL');
-  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const notify = (message: string) => {
     setToast(message);
@@ -383,7 +364,7 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
     return counts;
   }, [feedbackItems]);
 
-  // Pilot invitation slot metrics (active = AVAILABLE + CLAIMED)
+  // Pilot invitation fixed-inventory metrics (Phase 3: 100 cumulative non-reusable Console-seeded slots)
   const inviteMetrics = useMemo(() => {
     const nowMs = Date.now();
     let available = 0;
@@ -399,31 +380,37 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
       else if (isExpired) expired += 1;
       else available += 1;
     }
-    const activeAllocated = available + claimed;
-    const remainingCap = Math.max(0, PILOT_MAX_SLOTS - activeAllocated);
-    return { available, claimed, revoked, expired, activeAllocated, remainingCap };
+    const totalProvisioned = invitations.length;
+    const remainingUnclaimed = available;
+    const overProvisioned = totalProvisioned > PILOT_MAX_SLOTS;
+    return {
+      totalProvisioned,
+      available,
+      claimed,
+      revoked,
+      expired,
+      remainingUnclaimed,
+      overProvisioned,
+    };
   }, [invitations]);
 
   const filteredInvitations = useMemo(() => {
     const nowMs = Date.now();
-    return invitations.filter((inv) => {
-      const effectiveStatus =
-        inv.status === 'AVAILABLE' && (inv.expiresAt?.toMillis() ?? Infinity) < nowMs
-          ? 'EXPIRED'
-          : inv.status;
-      return inviteStatusFilter === 'ALL' || effectiveStatus === inviteStatusFilter;
-    });
+    return invitations
+      .filter((inv) => {
+        const effectiveStatus =
+          inv.status === 'AVAILABLE' && (inv.expiresAt?.toMillis() ?? Infinity) < nowMs
+            ? 'EXPIRED'
+            : inv.status;
+        return inviteStatusFilter === 'ALL' || effectiveStatus === inviteStatusFilter;
+      })
+      .sort((a, b) => {
+        if (typeof a.slotNumber === 'number' && typeof b.slotNumber === 'number') {
+          return a.slotNumber - b.slotNumber;
+        }
+        return (b.createdAt?.toMillis() ?? 0) - (a.createdAt?.toMillis() ?? 0);
+      });
   }, [invitations, inviteStatusFilter]);
-
-  const copyText = async (key: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopiedId(key);
-      setTimeout(() => setCopiedId((cur) => (cur === key ? null : cur)), 1500);
-    } catch {
-      // Clipboard unavailable
-    }
-  };
 
   const handleSaveTriage = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -528,93 +515,20 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
     notify(`Exported ${rows.length} feedback records as ${ext.toUpperCase()}.`);
   };
 
-  const handleMintInvitations = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleRetireInvitation = async (
+    inv: PilotInvitationRecord,
+    targetStatus: 'REVOKED' | 'EXPIRED'
+  ) => {
     if (!user || !isPlatformAdmin) return;
-    const requested = Math.max(1, Math.min(25, Math.trunc(batchCount)));
-    if (requested > inviteMetrics.remainingCap) {
-      notify(
-        `Pilot cap reached: only ${inviteMetrics.remainingCap} slots remain out of ${PILOT_MAX_SLOTS}.`
-      );
-      return;
-    }
-
-    setBusyAction('mint_invites');
-    try {
-      // Double-check live non-revoked invitation count before writing
-      const existingSnap = await getDocs(collection(db, 'pilotInvitations'));
-      const nowMs = Date.now();
-      const liveAllocated = existingSnap.docs.filter((d) => {
-        const data = d.data() as PilotInvitationRecord;
-        if (data.status === 'CLAIMED') return true;
-        if (data.status === 'AVAILABLE' && (data.expiresAt?.toMillis() ?? Infinity) >= nowMs) {
-          return true;
-        }
-        return false;
-      }).length;
-      if (liveAllocated + requested > PILOT_MAX_SLOTS) {
-        notify(
-          `Cannot mint ${requested} invitations: ${liveAllocated}/${PILOT_MAX_SLOTS} slots already allocated.`
-        );
-        setBusyAction(null);
-        return;
-      }
-
-      const cleanCohort = (cohortLabel.trim() || 'pilot-wave-1').slice(0, 40);
-      const validDays = Math.max(1, Math.min(180, Math.trunc(expiryDays)));
-      const expiresAtMs = Date.now() + validDays * 24 * 60 * 60_000;
-      const expiresAtIso = new Date(expiresAtMs).toISOString();
-
-      const batch = writeBatch(db);
-      const minted: NewlyMintedCode[] = [];
-
-      for (let i = 0; i < requested; i += 1) {
-        const plaintextCode = generatePilotInviteCode();
-        const codeHash = await computePilotInviteHash(plaintextCode);
-        const docId = await derivePilotInviteDocId(plaintextCode);
-
-        batch.set(doc(db, 'pilotInvitations', docId), {
-          codeHash,
-          claimProof: '',
-          status: 'AVAILABLE',
-          invitationVersion: 1,
-          cohortLabel: cleanCohort,
-          claimedByUid: '',
-          claimedFamilyId: '',
-          expiresAt: Timestamp.fromMillis(expiresAtMs),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-
-        minted.push({
-          docId,
-          plaintextCode,
-          cohortLabel: cleanCohort,
-          expiresAtIso,
-        });
-      }
-
-      await batch.commit();
-      setMintedCodes((prev) => [...minted, ...prev]);
-      notify(
-        `Generated ${minted.length} hashed single-use pilot invitation code(s). Copy or download them now — plaintext is never stored.`
-      );
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'pilotInvitations');
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleRevokeInvitation = async (inv: PilotInvitationRecord) => {
-    if (!user || !isPlatformAdmin) return;
-    setBusyAction(`revoke_inv_${inv.id}`);
+    setBusyAction(`retire_inv_${targetStatus}_${inv.id}`);
     try {
       await updateDoc(doc(db, 'pilotInvitations', inv.id), {
-        status: 'REVOKED',
+        status: targetStatus,
         updatedAt: serverTimestamp(),
       });
-      notify(`Revoked invitation ${inv.id}. Slot freed for future pilot families.`);
+      notify(
+        `Marked invitation ${inv.id} as ${targetStatus}. Slot is permanently retired and does not automatically reopen.`
+      );
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `pilotInvitations/${inv.id}`);
     } finally {
@@ -622,22 +536,72 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
     }
   };
 
-  const handleDownloadMintedCsv = () => {
-    if (mintedCodes.length === 0) return;
-    const csv = [
-      'invitationDocId,pilotInviteCode,cohortLabel,expiresAtIso',
-      ...mintedCodes.map((c) =>
-        [c.docId, c.plaintextCode, c.cohortLabel, c.expiresAtIso].map(csvEscape).join(',')
-      ),
-    ].join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const handleExportInventory = (format: 'csv' | 'json') => {
+    const nowMs = Date.now();
+    const rows = filteredInvitations.map((inv) => {
+      const effectiveStatus =
+        inv.status === 'AVAILABLE' && (inv.expiresAt?.toMillis() ?? Infinity) < nowMs
+          ? 'EXPIRED'
+          : inv.status;
+      return {
+        slotNumber: inv.slotNumber ?? '',
+        invitationDocId: inv.id,
+        cohortLabel: inv.cohortLabel || '',
+        status: effectiveStatus,
+        codeHashPrefix: inv.codeHash ? `${inv.codeHash.slice(0, 12)}...` : '',
+        claimedFamilyId: inv.claimedFamilyId || '',
+        claimedAtIso: inv.claimedAt?.toDate().toISOString() || '',
+        expiresAtIso: inv.expiresAt?.toDate().toISOString() || '',
+        createdAtIso: inv.createdAt?.toDate().toISOString() || '',
+      };
+    });
+
+    let content = '';
+    let mime = 'application/json';
+    let ext = 'json';
+    if (format === 'json') {
+      content = JSON.stringify(
+        {
+          exportSchema: 'familyguard-pilot-inventory-v3.1',
+          policy: 'FIXED_100_CUMULATIVE_SLOTS_NO_CLIENT_MINTING',
+          exportedAtIso: new Date().toISOString(),
+          totalProvisioned: inviteMetrics.totalProvisioned,
+          claimedCount: inviteMetrics.claimed,
+          availableCount: inviteMetrics.available,
+          retiredCount: inviteMetrics.revoked + inviteMetrics.expired,
+          items: rows,
+        },
+        null,
+        2
+      );
+    } else {
+      mime = 'text/csv;charset=utf-8';
+      ext = 'csv';
+      const headers = Object.keys(
+        rows[0] || {
+          slotNumber: '',
+          invitationDocId: '',
+          cohortLabel: '',
+          status: '',
+          claimedFamilyId: '',
+        }
+      );
+      content = [
+        headers.join(','),
+        ...rows.map((r) =>
+          headers.map((h) => csvEscape((r as Record<string, unknown>)[h])).join(',')
+        ),
+      ].join('\n');
+    }
+
+    const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `familyguard-v3.1-pilot-invites-${Date.now()}.csv`;
+    a.download = `familyguard-v3.1-pilot-inventory-audit.${ext}`;
     a.click();
     URL.revokeObjectURL(url);
-    notify(`Downloaded ${mintedCodes.length} plaintext pilot codes as CSV.`);
+    notify(`Exported ${rows.length} pilot inventory audit record(s) as ${ext.toUpperCase()}.`);
   };
 
   if (!user || !isPlatformAdmin) {
@@ -678,7 +642,7 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
             Pilot Governance &amp; Support Feedback Triage
           </h2>
           <p className="text-xs text-slate-400 max-w-2xl">
-            Triage parent-submitted feedback and opt-in scrubbed diagnostics across pilot families, or provision single-use hashed invitation codes capped at 100 active families. Zero child behavioral telemetry is exposed here.
+            Triage parent-submitted feedback and opt-in scrubbed diagnostics across pilot families, inspect the Console-seeded 100-slot pilot inventory, and retire unused codes. Client-side slot minting and deletion are disabled in Firestore Security Rules.
           </p>
         </div>
 
@@ -706,7 +670,7 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
           >
             <Ticket className="w-3.5 h-3.5" />
             <span>
-              Pilot Invitations ({inviteMetrics.activeAllocated}/{PILOT_MAX_SLOTS})
+              Pilot Inventory ({inviteMetrics.claimed}/{PILOT_MAX_SLOTS} claimed)
             </span>
           </button>
         </div>
@@ -755,12 +719,12 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
             </div>
 
             <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-1">
-              <div className="text-xs text-slate-400">Pilot Capacity Used</div>
+              <div className="text-xs text-slate-400">Pilot Slots Claimed</div>
               <div className="text-2xl font-bold font-mono tabular-nums text-emerald-400">
                 {inviteMetrics.claimed} / {PILOT_MAX_SLOTS}
               </div>
               <div className="text-xs text-slate-500 font-mono tabular-nums">
-                {inviteMetrics.available} unused invites issued
+                {inviteMetrics.totalProvisioned} provisioned · {inviteMetrics.remainingUnclaimed} unclaimed
               </div>
             </div>
           </div>
@@ -1068,203 +1032,164 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
         </div>
       )}
 
-      {/* SUB-PANEL B: 100-FAMILY PILOT INVITATION MANAGER (FR-02) */}
+      {/* SUB-PANEL B: FIXED 100-SLOT PILOT INVENTORY INSPECTOR (FR-02, Phase 3) */}
       {subTab === 'invitations' && (
         <div className="space-y-6">
-          {/* Capacity KPI Row */}
+          {/* Truthful Fixed-Inventory KPI Row */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-1">
-              <div className="text-xs text-slate-400">Pilot Cap Allocated</div>
-              <div className="text-2xl font-bold font-mono tabular-nums text-white">
-                {inviteMetrics.activeAllocated} / {PILOT_MAX_SLOTS}
+              <div className="text-xs text-slate-400">Provisioned Inventory</div>
+              <div
+                className={`text-2xl font-bold font-mono tabular-nums ${
+                  inviteMetrics.overProvisioned ? 'text-amber-300' : 'text-white'
+                }`}
+              >
+                {inviteMetrics.totalProvisioned} / {PILOT_MAX_SLOTS}
               </div>
-              <div className="text-xs text-slate-500 font-mono tabular-nums">
-                {inviteMetrics.remainingCap} slots remaining
+              <div className="text-xs text-slate-500">
+                Console-seeded fixed inventory
               </div>
             </div>
 
             <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-1">
-              <div className="text-xs text-slate-400">Claimed Families</div>
+              <div className="text-xs text-slate-400">Claimed Families (Cumulative)</div>
               <div className="text-2xl font-bold font-mono tabular-nums text-emerald-400">
-                {inviteMetrics.claimed}
+                {inviteMetrics.claimed} / {PILOT_MAX_SLOTS}
               </div>
-              <div className="text-xs text-slate-500">Single-use atomically claimed</div>
+              <div className="text-xs text-slate-500">Single-use · non-reusable slots</div>
             </div>
 
             <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-1">
-              <div className="text-xs text-slate-400">Available Invitations</div>
+              <div className="text-xs text-slate-400">Unclaimed Available</div>
               <div className="text-2xl font-bold font-mono tabular-nums text-indigo-300">
-                {inviteMetrics.available}
+                {inviteMetrics.remainingUnclaimed}
               </div>
-              <div className="text-xs text-slate-500">Ready for parent onboarding</div>
+              <div className="text-xs text-slate-500">Unexpired &amp; ready for onboarding</div>
             </div>
 
             <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-1">
-              <div className="text-xs text-slate-400">Revoked / Expired</div>
+              <div className="text-xs text-slate-400">Retired (Revoked / Expired)</div>
               <div className="text-2xl font-bold font-mono tabular-nums text-slate-400">
                 {inviteMetrics.revoked + inviteMetrics.expired}
               </div>
-              <div className="text-xs text-slate-500">Returned to pilot slot cap</div>
+              <div className="text-xs text-slate-500">Terminal · never auto-reopened</div>
             </div>
           </div>
 
-          {/* Mint New Single-Use Hashed Codes */}
-          <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-sm font-bold text-white">
-                <KeyRound className="w-4 h-4 text-indigo-400" />
-                <span>Generate Single-Use Hashed Pilot Invitations (Max 100 Active)</span>
+          {inviteMetrics.overProvisioned && (
+            <div className="rounded-xl bg-amber-950/40 border border-amber-500/50 px-5 py-4 text-xs text-amber-200 space-y-1">
+              <div className="font-semibold flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>
+                  Inventory Audit Warning: {inviteMetrics.totalProvisioned} documents found (expected &le; {PILOT_MAX_SLOTS})
+                </span>
               </div>
-              <p className="text-xs text-slate-400">
-                Codes are hashed client-side with SHA-256 (<span className="font-mono text-slate-300">FG31_PILOT_INVITE:&lt;NORMALIZED&gt;</span>) before writing to Firestore. Plaintext codes are displayed once below for secure distribution and are never persisted in the database.
+              <p className="text-amber-200/80">
+                Verify the <span className="font-mono">pilotInvitations</span> collection in Firebase Console per{' '}
+                <span className="font-mono">docs/PILOT_OPERATIONS_v3.1.md</span> Section 3 and revoke any surplus unused records.
               </p>
             </div>
+          )}
 
-            <form
-              onSubmit={handleMintInvitations}
-              className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
-            >
-              <label className="space-y-1 block">
-                <span className="text-xs text-slate-300 font-medium">Quantity (1–25)</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={Math.max(1, Math.min(25, inviteMetrics.remainingCap))}
-                  value={batchCount}
-                  onChange={(e) => setBatchCount(Number(e.target.value))}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono tabular-nums text-white"
-                />
-              </label>
-
-              <label className="space-y-1 block">
-                <span className="text-xs text-slate-300 font-medium">Cohort Label</span>
-                <input
-                  type="text"
-                  maxLength={40}
-                  value={cohortLabel}
-                  onChange={(e) => setCohortLabel(e.target.value)}
-                  placeholder="pilot-wave-1"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white"
-                />
-              </label>
-
-              <label className="space-y-1 block">
-                <span className="text-xs text-slate-300 font-medium">Expiry (Days)</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={180}
-                  value={expiryDays}
-                  onChange={(e) => setExpiryDays(Number(e.target.value))}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono tabular-nums text-white"
-                />
-              </label>
-
-              <button
-                type="submit"
-                disabled={busyAction === 'mint_invites' || inviteMetrics.remainingCap === 0}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>
-                  {busyAction === 'mint_invites' ? 'Generating...' : 'Generate Invite Codes'}
-                </span>
-              </button>
-            </form>
-
-            {/* Newly Minted One-Time Plaintext Reveal Table */}
-            {mintedCodes.length > 0 && (
-              <div className="pt-4 border-t border-slate-800 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs font-semibold text-emerald-300">
-                    Newly Generated Codes (Copy or Export Now — Shown Once Only)
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleDownloadMintedCsv}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Download Plaintext CSV ({mintedCodes.length})</span>
-                  </button>
-                </div>
-
-                <div className="divide-y divide-slate-800 rounded-lg bg-slate-950 border border-slate-800">
-                  {mintedCodes.map((entry) => (
-                    <div
-                      key={entry.docId}
-                      className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
-                    >
-                      <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
-                        <span className="text-white font-bold tracking-wider">
-                          {entry.plaintextCode}
-                        </span>
-                        <span className="text-slate-500">·</span>
-                        <span className="text-slate-400">{entry.cohortLabel}</span>
-                        <span className="text-slate-500">·</span>
-                        <span className="text-slate-500">{entry.docId}</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void copyText(`code_${entry.docId}`, entry.plaintextCode)}
-                        className="inline-flex items-center gap-1 text-slate-300 hover:text-white cursor-pointer"
-                      >
-                        {copiedId === `code_${entry.docId}` ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 text-emerald-400" />
-                            <span>Copied</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5" />
-                            <span>Copy</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  ))}
-                </div>
+          {/* Fixed 100-Slot Server-Side Governance Policy Notice (Zero Client Minting) */}
+          <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-sm font-bold text-white">
+                <Lock className="w-4 h-4 text-indigo-400" />
+                <span>Fixed 100-Slot Pilot Governance (Server-Enforced via Firestore Rules)</span>
               </div>
-            )}
+              <span className="text-xs font-mono text-slate-400">
+                allow create: false · allow delete: false
+              </span>
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              The 100-family pilot boundary is enforced by pre-provisioning at most{' '}
+              <strong className="text-white">100 cumulative single-use slot documents</strong> in{' '}
+              <span className="font-mono text-slate-200">pilotInvitations/&#123;docId&#125;</span> via the controlled Firebase Console operator runbook (
+              <span className="font-mono text-slate-200">docs/PILOT_OPERATIONS_v3.1.md</span>) and locking client SDK creation and deletion off for all users, including admins. This Web Console inspects actual provisioned inventory, retires unused slots, and exports audit logs — it does not enforce the cap or mint slots.
+            </p>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1 text-xs text-slate-400">
+              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 space-y-1">
+                <div className="font-semibold text-slate-200">1. Cumulative 100-Family Cap</div>
+                <p>
+                  Each claimed slot permanently consumes 1 of 100 pilot slots. Claimed slots cannot be deleted or reused by any client.
+                </p>
+              </div>
+              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 space-y-1">
+                <div className="font-semibold text-slate-200">2. Hash-Only Storage</div>
+                <p>
+                  Firestore stores only SHA-256 hashes (<span className="font-mono">FG31_PILOT_INVITE:&lt;CODE&gt;</span>). Plaintext codes remain strictly in the operator&apos;s offline one-time export.
+                </p>
+              </div>
+              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 space-y-1">
+                <div className="font-semibold text-slate-200">3. Terminal Retirement</div>
+                <p>
+                  Revoking or marking an unused slot expired is terminal and does not automatically open a new slot. Reissues require the audited Console runbook.
+                </p>
+              </div>
+            </div>
           </section>
 
           {/* Existing Hashed Invitations Registry */}
           <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h3 className="text-sm font-bold text-white">Pilot Invitation Registry</h3>
+                <h3 className="text-sm font-bold text-white">Provisioned Pilot Slot Registry</h3>
                 <p className="text-xs text-slate-400">
-                  Only SHA-256 hashes and lifecycle status are stored in Firestore. Revoking an unused invitation frees its slot.
+                  Live Firestore inventory. Only SHA-256 hashes and lifecycle states are stored; revoking or expiring an unused slot is permanent.
                 </p>
               </div>
-              <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg">
-                {(['ALL', 'AVAILABLE', 'CLAIMED', 'REVOKED', 'EXPIRED'] as const).map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => setInviteStatusFilter(st)}
-                    className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                      inviteStatusFilter === st
-                        ? 'bg-slate-800 text-white'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {st === 'ALL' ? 'All' : formatCategoryLabel(st)}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg">
+                  {(['ALL', 'AVAILABLE', 'CLAIMED', 'REVOKED', 'EXPIRED'] as const).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => setInviteStatusFilter(st)}
+                      className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        inviteStatusFilter === st
+                          ? 'bg-slate-800 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {st === 'ALL' ? 'All' : formatCategoryLabel(st)}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleExportInventory('csv')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium whitespace-nowrap cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Export CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportInventory('json')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export JSON</span>
+                </button>
               </div>
             </div>
 
             {filteredInvitations.length === 0 ? (
-              <div className="py-10 text-center text-xs text-slate-500 border-t border-slate-800">
-                No pilot invitations in this status yet. Generate a batch above to enroll pilot families.
+              <div className="py-10 text-center text-xs text-slate-500 border-t border-slate-800 space-y-1">
+                <p className="text-slate-300 font-medium">No pilot slot records match this filter</p>
+                <p>
+                  Seed the fixed 100-slot inventory via Firebase Console using{' '}
+                  <span className="font-mono text-slate-400">docs/PILOT_OPERATIONS_v3.1.md</span> Section 3.
+                </p>
               </div>
             ) : (
               <div className="overflow-x-auto border-t border-slate-800">
                 <table className="w-full text-left text-xs">
                   <thead className="text-slate-400 border-b border-slate-800">
                     <tr>
-                      <th className="py-2.5 pr-3 font-medium">Invitation ID</th>
+                      <th className="py-2.5 pr-3 font-medium">Slot</th>
+                      <th className="py-2.5 px-3 font-medium">Invitation ID</th>
                       <th className="py-2.5 px-3 font-medium">Cohort</th>
                       <th className="py-2.5 px-3 font-medium">Status</th>
                       <th className="py-2.5 px-3 font-medium">Claimed Family</th>
@@ -1281,7 +1206,10 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
                       const displayStatus = isExpired ? 'EXPIRED' : inv.status;
                       return (
                         <tr key={inv.id} className="hover:bg-slate-800/30">
-                          <td className="py-2.5 pr-3 font-mono text-slate-200 whitespace-nowrap">
+                          <td className="py-2.5 pr-3 font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                            {typeof inv.slotNumber === 'number' ? `#${String(inv.slotNumber).padStart(3, '0')}` : '—'}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-slate-200 whitespace-nowrap">
                             {inv.id}
                           </td>
                           <td className="py-2.5 px-3 text-slate-400 whitespace-nowrap">
@@ -1307,18 +1235,31 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
                             {formatDate(inv.expiresAt)}
                           </td>
                           <td className="py-2.5 pl-3 text-right whitespace-nowrap">
-                            {displayStatus === 'AVAILABLE' ? (
-                              <button
-                                type="button"
-                                disabled={busyAction === `revoke_inv_${inv.id}`}
-                                onClick={() => void handleRevokeInvitation(inv)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/30 text-xs font-medium cursor-pointer"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                                <span>Revoke</span>
-                              </button>
+                            {inv.status === 'AVAILABLE' ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                {isExpired && (
+                                  <button
+                                    type="button"
+                                    disabled={busyAction === `retire_inv_EXPIRED_${inv.id}`}
+                                    onClick={() => void handleRetireInvitation(inv, 'EXPIRED')}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-medium cursor-pointer"
+                                  >
+                                    <Clock className="w-3 h-3" />
+                                    <span>Mark Expired</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={busyAction === `retire_inv_REVOKED_${inv.id}`}
+                                  onClick={() => void handleRetireInvitation(inv, 'REVOKED')}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/30 text-xs font-medium cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>Revoke</span>
+                                </button>
+                              </div>
                             ) : (
-                              <span className="text-slate-600">—</span>
+                              <span className="text-slate-600">Terminal</span>
                             )}
                           </td>
                         </tr>

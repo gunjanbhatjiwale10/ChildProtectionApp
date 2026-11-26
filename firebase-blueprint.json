@@ -2,13 +2,14 @@
   "entities": {
     "PilotInvitation": {
       "title": "PilotInvitation",
-      "description": "Pre-provisioned single-use pilot invitation code for controlled 100-family enrollment (FR-02). Stores SHA-256 hash only, never plaintext code.",
+      "description": "Console-seeded fixed 100-slot single-use pilot invitation record (FR-02, Phase 3). Stores SHA-256 hash only, never plaintext code. Client SDK create and delete are strictly denied (allow create: if false; allow delete: if false) to enforce the 100 cumulative claimed family boundary on Firebase Starter Tier.",
       "type": "object",
       "properties": {
         "codeHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
         "claimProof": { "type": "string", "minLength": 0, "maxLength": 64, "pattern": "^([a-f0-9]{64})?$" },
         "status": { "type": "string", "enum": ["AVAILABLE", "CLAIMED", "REVOKED", "EXPIRED"] },
         "invitationVersion": { "type": "integer" },
+        "slotNumber": { "type": "integer", "description": "Optional fixed inventory slot number (1..100) assigned during Firebase Console seeding." },
         "cohortLabel": { "type": "string", "minLength": 0, "maxLength": 40 },
         "claimedByUid": { "type": "string", "minLength": 0, "maxLength": 128 },
         "claimedFamilyId": { "type": "string", "minLength": 0, "maxLength": 128 },
@@ -40,6 +41,19 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["adminUid", "role", "active"]
+    },
+    "GuardianFamilyIndex": {
+      "title": "GuardianFamilyIndex",
+      "description": "Deterministic 1-to-1 ownership index keyed by verified parent UID enforcing at most one family workspace per guardian without Cloud Functions (Phase 2). Immutable after creation.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bootstrapMode": { "type": "string", "enum": ["PILOT_ENROLLMENT", "GRANDFATHERED_V30", "ADMIN_BOOTSTRAP"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "familyId", "bootstrapMode", "createdAt", "updatedAt"]
     },
     "Family": {
       "title": "Family",
@@ -540,6 +554,10 @@
     "/platformAdmin/{adminUid}": {
       "schema": { "$ref": "#/entities/PlatformAdmin" },
       "description": "Console-provisioned Support/Admin allowlist strictly non-writable by clients."
+    },
+    "/guardianFamilyIndex/{ownerUid}": {
+      "schema": { "$ref": "#/entities/GuardianFamilyIndex" },
+      "description": "Deterministic 1-to-1 parent UID to familyId ownership index enforcing atomic bootstrap and single-family owner uniqueness."
     },
     "/families/{familyId}": {
       "schema": { "$ref": "#/entities/Family" },

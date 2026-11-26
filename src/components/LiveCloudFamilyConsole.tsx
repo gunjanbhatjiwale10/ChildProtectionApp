@@ -12,6 +12,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -75,9 +76,11 @@ import {
   computeV30PairingClaimHash,
   createUserWithEmailAndPassword,
   db,
+  deriveDeterministicFamilyId,
   derivePilotInviteDocId,
   generateHmacSecretHex,
   generatePairingSecret256Hex,
+  isValidAgeBand,
   generateSixDigitCode,
   generateSyncCode,
   googleProvider,
@@ -863,34 +866,101 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     return () => unsub();
   }, []);
 
-  // Listen to guardian's family document
+  // Resolve guardian's single family deterministically via guardianFamilyIndex/{uid}
+  // with safe one-time v3.0 grandfathering (limit 2) and explicit multi-family anomaly halt.
   useEffect(() => {
     if (!authReady || !user) return;
-    const familiesPath = 'families';
-    const q = query(collection(db, familiesPath), where('ownerUid', '==', user.uid));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        if (!snap.empty) {
-          const docSnap = snap.docs[0];
-          const loaded = { id: docSnap.id, ...(docSnap.data() as Omit<FamilyDoc, 'id'>) };
-          setFamily(loaded);
-          // Seamlessly backfill v2.1 256-bit HMAC/LAN secret for upgraded v2.0 families
-          if (!loaded.hmacSecretHex) {
-            const secret = generateHmacSecretHex();
-            void updateDoc(doc(db, 'families', loaded.id), {
-              hmacSecretHex: secret,
-              updatedAt: serverTimestamp(),
-            }).catch((e) => console.warn('Backfill hmacSecretHex skipped:', e));
+    let active = true;
+    let unsubFamily: (() => void) | null = null;
+
+    const subscribeToFamily = (familyId: string) => {
+      const famRef = doc(db, 'families', familyId);
+      unsubFamily = onSnapshot(
+        famRef,
+        (docSnap) => {
+          if (!active) return;
+          if (docSnap.exists()) {
+            const loaded = { id: docSnap.id, ...(docSnap.data() as Omit<FamilyDoc, 'id'>) };
+            setFamily(loaded);
+            if (!loaded.hmacSecretHex) {
+              const secret = generateHmacSecretHex();
+              void updateDoc(doc(db, 'families', loaded.id), {
+                hmacSecretHex: secret,
+                updatedAt: serverTimestamp(),
+              }).catch((e) => console.warn('Backfill hmacSecretHex skipped:', e));
+            }
+          } else {
+            setFamily(null);
           }
-        } else {
-          setFamily(null);
+          setFamilyLoaded(true);
+        },
+        (err) => handleFirestoreError(err, OperationType.GET, `families/${familyId}`)
+      );
+    };
+
+    const resolveOwnership = async () => {
+      try {
+        const indexRef = doc(db, 'guardianFamilyIndex', user.uid);
+        const indexSnap = await getDoc(indexRef);
+        if (!active) return;
+
+        if (indexSnap.exists()) {
+          const indexedFamilyId = String(indexSnap.data()?.familyId || '').trim();
+          if (indexedFamilyId) {
+            subscribeToFamily(indexedFamilyId);
+            return;
+          }
         }
+
+        // One-time v3.0 grandfathering check (limit 2 to detect legacy duplicates)
+        const legacySnap = await getDocs(
+          query(collection(db, 'families'), where('ownerUid', '==', user.uid), limit(2))
+        );
+        if (!active) return;
+
+        if (legacySnap.size > 1) {
+          const ids = legacySnap.docs.map((d) => d.id).join(', ');
+          setAuthError(
+            `Multiple legacy family workspaces detected (${ids}). Automatic selection is blocked to prevent data loss — contact pilot support to reconcile your account.`
+          );
+          setFamily(null);
+          setFamilyLoaded(true);
+          return;
+        }
+
+        if (legacySnap.size === 1) {
+          const legacyId = legacySnap.docs[0].id;
+          try {
+            await setDoc(indexRef, {
+              ownerUid: user.uid,
+              familyId: legacyId,
+              bootstrapMode: 'GRANDFATHERED_V30',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } catch (idxErr) {
+            // Re-check in case another tab completed the exact same grandfathering write concurrently
+            const recheck = await getDoc(indexRef);
+            if (!recheck.exists() || recheck.data()?.familyId !== legacyId) {
+              throw idxErr;
+            }
+          }
+          subscribeToFamily(legacyId);
+          return;
+        }
+
+        setFamily(null);
         setFamilyLoaded(true);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, familiesPath)
-    );
-    return () => unsub();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, `guardianFamilyIndex/${user.uid}`);
+      }
+    };
+
+    void resolveOwnership();
+    return () => {
+      active = false;
+      if (unsubFamily) unsubFamily();
+    };
   }, [authReady, user]);
 
   // Listen to subcollections once family exists
@@ -1412,7 +1482,11 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           await batch.commit();
         }
       }
-      await deleteDoc(doc(db, 'families', fid));
+      const rootDeleteBatch = writeBatch(db);
+      rootDeleteBatch.delete(doc(db, 'families', fid));
+      rootDeleteBatch.delete(doc(db, 'guardianFamilyIndex', user.uid));
+      await rootDeleteBatch.commit();
+      setFamily(null);
       setShowDeleteFamilyConfirm(false);
       showToast('All Cloud Firestore family records permanently deleted.');
     } catch (err) {
@@ -1483,14 +1557,21 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         return;
       }
 
-      const fid = sanitizeFirestoreId(`fam_${user.uid.slice(0, 14)}`);
-      const childId = sanitizeFirestoreId(`child_${Date.now()}`);
+      if (!isValidAgeBand(onboardAgeBand)) {
+        setAuthError('Invalid child age band selected. Choose UNDER_9, 9_TO_12, 13_TO_15, or 16_PLUS.');
+        return;
+      }
+
+      const fid = await deriveDeterministicFamilyId(user.uid);
+      const childId = 'child-primary-01';
+      const policyId = sanitizeFirestoreId(`pol_${childId}_v1`);
       const pinHash = await hashGuardianPin(cleanPin);
       const syncCode = generateSyncCode();
       const hmacSecretHex = generateHmacSecretHex();
       const preset = AGE_BAND_PRESETS[onboardAgeBand];
       const blockedDomains = ['tiktok.com', 'omegle.com'];
       const allowedDomains = ['wikipedia.org', 'khanacademy.org', 'duolingo.com'];
+      const bootstrapMode = invDocId ? 'PILOT_ENROLLMENT' : 'ADMIN_BOOTSTRAP';
 
       const { policyChecksum, policySignature } = await signPolicySnapshot(
         {
@@ -1513,12 +1594,12 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         hmacSecretHex
       );
 
-      // Commit 1 (Atomic): Claim single-use pilot invitation + Create family root + Create PRIMARY_GUARDIAN member
+      // Single Atomic Commit: Claim single-use pilot invitation + Create guardianFamilyIndex + Create family root + PRIMARY_GUARDIAN member + Initial child (exact ageBand) + Initial policy v1
       const familyPath = `families/${fid}`;
       try {
-        const commit1 = writeBatch(db);
+        const atomicBatch = writeBatch(db);
         if (invDocId && invCodeHash) {
-          commit1.update(doc(db, 'pilotInvitations', invDocId), {
+          atomicBatch.update(doc(db, 'pilotInvitations', invDocId), {
             status: 'CLAIMED',
             claimProof: invCodeHash,
             claimedByUid: user.uid,
@@ -1527,6 +1608,14 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             updatedAt: serverTimestamp(),
           });
         }
+
+        atomicBatch.set(doc(db, 'guardianFamilyIndex', user.uid), {
+          ownerUid: user.uid,
+          familyId: fid,
+          bootstrapMode,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
 
         const familyDocPayload: Record<string, unknown> = {
           ownerUid: user.uid,
@@ -1548,9 +1637,9 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         if (invDocId) {
           familyDocPayload.pilotInvitationId = invDocId;
         }
-        commit1.set(doc(db, 'families', fid), familyDocPayload);
+        atomicBatch.set(doc(db, 'families', fid), familyDocPayload);
 
-        commit1.set(doc(db, 'families', fid, 'members', user.uid), {
+        atomicBatch.set(doc(db, 'families', fid, 'members', user.uid), {
           familyId: fid,
           ownerUid: user.uid,
           uid: user.uid,
@@ -1562,17 +1651,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           updatedAt: serverTimestamp(),
         });
 
-        await commit1.commit();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, familyPath);
-      }
-
-      // Commit 2: Create initial child profile + immutable policy v1 (families/{fid} now exists for isFamilyOwnerByDoc)
-      const childPath = `families/${fid}/children/${childId}`;
-      const policyId = sanitizeFirestoreId(`${childId}_v1_${Date.now()}`);
-      try {
-        const commit2 = writeBatch(db);
-        commit2.set(doc(db, 'families', fid, 'children', childId), {
+        atomicBatch.set(doc(db, 'families', fid, 'children', childId), {
           familyId: fid,
           ownerUid: user.uid,
           displayName: (onboardChildName.trim() || 'Aarav').slice(0, 60),
@@ -1602,7 +1681,8 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-        commit2.set(doc(db, 'families', fid, 'policies', policyId), {
+
+        atomicBatch.set(doc(db, 'families', fid, 'policies', policyId), {
           familyId: fid,
           ownerUid: user.uid,
           childId,
@@ -1627,9 +1707,15 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           vpnFilterEnabled: true,
           createdAt: serverTimestamp(),
         });
-        await commit2.commit();
+
+        await atomicBatch.commit();
+        // Hydrate family state immediately after atomic commit succeeds
+        const createdSnap = await getDoc(doc(db, 'families', fid));
+        if (createdSnap.exists()) {
+          setFamily({ id: createdSnap.id, ...(createdSnap.data() as Omit<FamilyDoc, 'id'>) });
+        }
       } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, childPath);
+        handleFirestoreError(err, OperationType.CREATE, familyPath);
       }
 
       await appendAudit(

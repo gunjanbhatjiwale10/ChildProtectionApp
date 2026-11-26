@@ -143,6 +143,22 @@ object PilotInvitationClaimHelper {
 }
 
 /**
+ * Strict AgeBand enumeration & validator (Phase 2).
+ * Never silently coerces an unknown age band to a default value.
+ */
+object ChildAgeBand {
+    const val UNDER_9 = "UNDER_9"
+    const val AGE_9_TO_12 = "9_TO_12"
+    const val AGE_13_TO_15 = "13_TO_15"
+    const val AGE_16_PLUS = "16_PLUS"
+
+    val VALID_AGE_BANDS = setOf(UNDER_9, AGE_9_TO_12, AGE_13_TO_15, AGE_16_PLUS)
+
+    fun requireValidOrNull(raw: String?): String? =
+        raw?.trim()?.uppercase()?.takeIf { it in VALID_AGE_BANDS }
+}
+
+/**
  * FR-04: Family membership & lifecycle constants.
  */
 object FamilyGovernanceConstants {
@@ -158,10 +174,26 @@ object FamilyGovernanceConstants {
     const val CHILD_ACTIVE = "ACTIVE"
     const val CHILD_ARCHIVED = "ARCHIVED"
 
+    const val BOOTSTRAP_PILOT = "PILOT_ENROLLMENT"
+    const val BOOTSTRAP_GRANDFATHERED_V30 = "GRANDFATHERED_V30"
+    const val BOOTSTRAP_ADMIN = "ADMIN_BOOTSTRAP"
+
     const val CONN_CLOUD_ONLINE = "CLOUD_ONLINE"
     const val CONN_LAN_ONLY = "LAN_ONLY"
     const val CONN_HYBRID_ONLINE = "HYBRID_ONLINE"
     const val CONN_OFFLINE = "OFFLINE"
+
+    /**
+     * Deterministic retry-safe familyId derived strictly from ownerUid.
+     * Matches TypeScript src/firebase.ts deriveDeterministicFamilyId() byte-for-byte.
+     */
+    fun deterministicFamilyIdForOwner(ownerUid: String): String {
+        val hash = OfflineCryptoHelper.sha256Hex("FG31_FAM:${ownerUid.trim()}")
+        return "fam_${hash.take(20)}"
+    }
+
+    fun deterministicInitialPolicyId(childId: String): String =
+        "pol_${childId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(48)}_v1"
 }
 
 /**

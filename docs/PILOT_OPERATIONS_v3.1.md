@@ -46,15 +46,57 @@ Client code **cannot** create, edit, or delete `/platformAdmin/{uid}` documents 
 
 ---
 
-## 3. Provisioning & Distributing the 100-Family Pilot Invitations (FR-02)
+## 3. Hard 100-Slot Pilot Inventory — Firebase Console Operator Runbook (FR-02, Phase 3)
 
-1. Sign in as a verified Support Admin and open **Support Triage → Pilot Invitations**.
-2. Choose quantity (1–25 per batch; total active `AVAILABLE + CLAIMED` slots are capped at **100**), cohort label (e.g., `pilot-wave-1`), and expiry window (e.g., `30` days).
-3. Click **Generate Invite Codes**.
-   - The console generates high-entropy codes (`FG31-XXXX-XXXX-XXXX`), computes `SHA-256("FG31_PILOT_INVITE:" + normalizedCode)`, derives deterministic doc ID `inv_<first24Hex>`, and stores **only the hash** in `pilotInvitations/{docId}`.
-4. Immediately click **Download Plaintext CSV** or copy individual codes for private distribution (plaintext is never stored in Firestore).
-5. Unused codes can be revoked at any time (`AVAILABLE -> REVOKED`), freeing that slot back into the 100-family cap.
-6. **Existing v3.0 Families (Grandfathered):** Any guardian whose family already exists in Firestore from v3.0 signs in normally on v3.1 without entering an invite code.
+### Quota & Security Model (Firebase Starter Tier — Zero Cloud Functions / Zero Embedded Admin SDK)
+
+- **Quota Definition:** The pilot is capped at **100 total cumulative claimed family workspaces (non-reusable slots)**.
+- **Server-Side Boundary (Not UI-Enforced):** `firestore.rules` sets `allow create: if false;` and `allow delete: if false;` on `/pilotInvitations/{invitationId}` for **all** client SDK users, including `platformAdmin` and the Companion Web Console. No client application can mint a 101st slot or erase a claimed slot to reuse it.
+- **Role of Support Triage Console:** The **Support Triage → Pilot Inventory** view is strictly for inspecting actual provisioned slot inventory, retiring unused slots (`AVAILABLE → REVOKED` or `AVAILABLE → EXPIRED`), and exporting inventory audit CSV/JSON files.
+- **Atomic Family Coupling:** Ordinary parents cannot create `/families/{familyId}` without an atomic `AVAILABLE → CLAIMED` update on an unexpired `/pilotInvitations/{invitationId}` coupled via `getAfter()` to `/guardianFamilyIndex/{uid}`, `/families/{familyId}`, and `/families/{familyId}/members/{uid}`.
+
+### Step-by-Step Fixed 100-Slot Provisioning Procedure (Firebase Console)
+
+1. **Generate 100 High-Entropy Codes Offline (Never Commit to Git / Never Store Plaintext in Firestore):**
+   - On a secured operator workstation, generate **100** unique codes using alphabet `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` in format `FG31-XXXX-XXXX-XXXX` (60 bits of entropy each).
+   - For each code `i = 1..100`:
+     - Normalize: `normalized = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')`
+     - Hash: `codeHash = SHA-256("FG31_PILOT_INVITE:" + normalized)` (64 lowercase hex characters)
+     - Deterministic Document ID: `docId = "inv_" + codeHash.slice(0, 24)`
+   - Save the plaintext code mapping (`slotNumber, docId, plaintextCode, cohortLabel, expiresAtIso`) **once** into an encrypted private operator distribution sheet. **Never** write plaintext codes into Firestore, source control, logs, or APK assets.
+2. **Seed Exactly 100 Documents in Firebase Console → Firestore Database (`ai-studio-parentalcontrolp-f972d27d-393b-4202-87ed-02bb6b8b2899`):**
+   - Under top-level collection `pilotInvitations`, create exactly 100 documents (`slotNumber` `1` through `100`) using each derived `docId` and the exact schema below:
+     ```json
+     {
+       "codeHash": "<64-char-lowercase-sha256-hex>",
+       "claimProof": "",
+       "status": "AVAILABLE",
+       "invitationVersion": 1,
+       "slotNumber": 1,
+       "cohortLabel": "pilot-wave-1",
+       "claimedByUid": "",
+       "claimedFamilyId": "",
+       "expiresAt": "<Firestore Timestamp: e.g. +90 days>",
+       "createdAt": "<Firestore Timestamp: seeding time>",
+       "updatedAt": "<Firestore Timestamp: seeding time>"
+     }
+     ```
+3. **Mandatory Post-Seeding Inventory Verification Checklist (Before Launching Pilot):**
+   - Confirm `/pilotInvitations` document count equals **exactly `100`** in Firebase Console.
+   - Open **Support Triage → Pilot Inventory** as a verified allowlisted admin and verify:
+     - **Provisioned Inventory** reads `100 / 100` (with zero over-provisioned audit warning).
+     - **Claimed Families** reads `0 / 100`, **Unclaimed Available** reads `100`, **Retired** reads `0`.
+     - **Export Inventory JSON/CSV** and confirm `slotNumber` values `1..100` are unique and zero plaintext codes exist in any document field.
+   - Verify client creation/deletion denial with the real Firebase Emulator Suite command:
+     `firebase emulators:exec --only auth,firestore "npm run test:rules"`
+
+### Revocation, Expiry & Audited Reissue Policy
+
+- **Terminal Retirement:** Revoking (`AVAILABLE → REVOKED`) or expiring (`AVAILABLE → EXPIRED`) an unused invitation in Support Triage is permanent. Retired slots do **not** automatically become a new invitation.
+- **Audited Reissue (Unused Slots Only):** If an operator must replace an unused `REVOKED` or `EXPIRED` slot without exceeding 100 total cumulative pilot families, the project owner must perform an explicit Firebase Console update/re-seed recorded in the operator audit log, **never** deleting or modifying any `CLAIMED` slot and keeping `(CLAIMED + active AVAILABLE) <= 100` and total cumulative claimed families `<= 100`.
+- **Documented Exceptions (Do Not Consume a Pilot Slot):**
+  - **Grandfathered v3.0 Families:** Guardians with an existing pre-v3.1 family workspace sign in normally and receive a one-time `guardianFamilyIndex/{uid}` (`bootstrapMode: "GRANDFATHERED_V30"`) without claiming a pilot slot.
+  - **Admin Bootstrap Path:** Explicitly allowlisted `platformAdmin/{uid}` accounts retain the documented `ADMIN_BOOTSTRAP` family creation path for operator verification.
 
 ---
 

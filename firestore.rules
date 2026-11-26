@@ -128,6 +128,15 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/families/$(familyId)).data.ownerUid == request.auth.uid;
     }
 
+    function isFamilyOwnerCreatedInBatch(familyId) {
+      return !exists(/databases/$(database)/documents/families/$(familyId))
+        && existsAfter(/databases/$(database)/documents/families/$(familyId))
+        && getAfter(/databases/$(database)/documents/families/$(familyId)).data.ownerUid == request.auth.uid
+        && existsAfter(/databases/$(database)/documents/guardianFamilyIndex/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/guardianFamilyIndex/$(request.auth.uid)).data.ownerUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/guardianFamilyIndex/$(request.auth.uid)).data.familyId == familyId;
+    }
+
     // Isolated Child Device Gate (O(1) lookup via deviceAuth + synchronous revocation check on device doc)
     function hasActiveDeviceBinding(familyId) {
       return isSignedIn()
@@ -176,6 +185,7 @@ service cloud.firestore {
           'claimProof',
           'status',
           'invitationVersion',
+          'slotNumber',
           'cohortLabel',
           'claimedByUid',
           'claimedFamilyId',
@@ -188,11 +198,37 @@ service cloud.firestore {
         && data.claimProof is string && data.claimProof.size() <= 64 && data.claimProof.matches('^([a-f0-9]{64})?$')
         && data.status is string && data.status in ['AVAILABLE', 'CLAIMED', 'REVOKED', 'EXPIRED']
         && data.invitationVersion is int && data.invitationVersion >= 1 && data.invitationVersion <= 100
+        && (!('slotNumber' in data) || (data.slotNumber is int && data.slotNumber >= 1 && data.slotNumber <= 100))
         && (!('cohortLabel' in data) || (data.cohortLabel is string && data.cohortLabel.size() <= 40))
         && data.claimedByUid is string && data.claimedByUid.size() <= 128
         && data.claimedFamilyId is string && data.claimedFamilyId.size() <= 128
         && data.expiresAt is timestamp
         && (!('claimedAt' in data) || data.claimedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGuardianFamilyIndex(data, ownerUid) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'familyId',
+          'bootstrapMode',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'familyId',
+          'bootstrapMode',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == ownerUid
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.familyId)
+        && data.bootstrapMode is string
+        && data.bootstrapMode in ['PILOT_ENROLLMENT', 'GRANDFATHERED_V30', 'ADMIN_BOOTSTRAP']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -946,8 +982,10 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
-    // Controlled 100-Family Pilot Invitations (FR-02)
-    // Ordinary clients can NEVER list, create, delete, or edit inventory; only atomic single-use claim on AVAILABLE -> CLAIMED.
+    // Controlled 100-Family Pilot Invitations (FR-02, Phase 3 Hard 100-Slot Boundary)
+    // Exactly 100 cumulative slots are pre-provisioned out-of-band via Firebase Console runbook.
+    // ALL client SDK users (including platformAdmin and Web Console) are strictly DENIED create and delete.
+    // Only atomic single-use AVAILABLE -> CLAIMED (parent) or terminal AVAILABLE -> REVOKED/EXPIRED (admin) updates are permitted.
     match /pilotInvitations/{invitationId} {
       allow get: if isVerifiedUser()
         && isValidId(invitationId)
@@ -959,16 +997,8 @@ service cloud.firestore {
 
       allow list: if isPlatformAdmin();
 
-      allow create: if isPlatformAdmin()
-        && isValidId(invitationId)
-        && isValidPilotInvitation(incoming())
-        && incoming().status == 'AVAILABLE'
-        && incoming().claimProof == ''
-        && incoming().claimedByUid == ''
-        && incoming().claimedFamilyId == ''
-        && incoming().expiresAt > request.time
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+      // Phase 3: Hard 100-slot cap boundary — zero client SDK creation (even for platformAdmin).
+      allow create: if false;
 
       allow update: if isVerifiedUser()
         && isValidId(invitationId)
@@ -976,15 +1006,17 @@ service cloud.firestore {
         && existing().status == 'AVAILABLE'
         && incoming().codeHash == existing().codeHash
         && incoming().invitationVersion == existing().invitationVersion
+        && (!('slotNumber' in existing()) || incoming().slotNumber == existing().slotNumber)
+        && (!('cohortLabel' in existing()) || incoming().cohortLabel == existing().cohortLabel)
         && incoming().expiresAt == existing().expiresAt
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action 1 (Support/Platform Admin): Revoke or expire unused invitation
+          // Action 1 (Support/Platform Admin): Terminal retirement of unused slot (REVOKED or EXPIRED)
           (isPlatformAdmin()
             && incoming().status in ['REVOKED', 'EXPIRED']
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
-          // Action 2 (Pilot Parent): Atomic single-use claim coupled with new family workspace creation
+          // Action 2 (Pilot Parent): Atomic single-use claim coupled with new family workspace + ownership index
           || (request.time < existing().expiresAt
             && incoming().status == 'CLAIMED'
             && incoming().claimProof == existing().codeHash
@@ -992,12 +1024,64 @@ service cloud.firestore {
             && isValidId(incoming().claimedFamilyId)
             && incoming().claimedAt == request.time
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'claimProof', 'claimedByUid', 'claimedFamilyId', 'claimedAt', 'updatedAt'])
+            && !exists(/databases/$(database)/documents/guardianFamilyIndex/$(request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/guardianFamilyIndex/$(request.auth.uid))
+            && getAfter(/databases/$(database)/documents/guardianFamilyIndex/$(request.auth.uid)).data.ownerUid == request.auth.uid
+            && getAfter(/databases/$(database)/documents/guardianFamilyIndex/$(request.auth.uid)).data.familyId == incoming().claimedFamilyId
             && existsAfter(/databases/$(database)/documents/families/$(incoming().claimedFamilyId))
             && getAfter(/databases/$(database)/documents/families/$(incoming().claimedFamilyId)).data.ownerUid == request.auth.uid
             && getAfter(/databases/$(database)/documents/families/$(incoming().claimedFamilyId)).data.pilotInvitationId == invitationId)
         );
 
-      allow delete: if isPlatformAdmin() && isValidId(invitationId);
+      // Phase 3: Strictly deny client deletion so claimed or retired slots can never be erased and reused.
+      allow delete: if false;
+    }
+
+    // Deterministic 1-to-1 Guardian Ownership Index (Phase 2 — Atomic Bootstrap & Owner Uniqueness)
+    // Enforces at most one owned family workspace per verified parent UID without Cloud Functions.
+    match /guardianFamilyIndex/{ownerUid} {
+      allow get: if isSignedIn()
+        && isValidId(ownerUid)
+        && ownerUid == request.auth.uid
+        && (resource == null || existing().ownerUid == request.auth.uid);
+
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(ownerUid)
+        && ownerUid == request.auth.uid
+        && isValidGuardianFamilyIndex(incoming(), ownerUid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          // Path A: Atomic new family creation (Pilot Enrollment or Admin Bootstrap)
+          (incoming().bootstrapMode in ['PILOT_ENROLLMENT', 'ADMIN_BOOTSTRAP']
+            && !exists(/databases/$(database)/documents/families/$(incoming().familyId))
+            && existsAfter(/databases/$(database)/documents/families/$(incoming().familyId))
+            && getAfter(/databases/$(database)/documents/families/$(incoming().familyId)).data.ownerUid == request.auth.uid
+            && existsAfter(/databases/$(database)/documents/families/$(incoming().familyId)/members/$(request.auth.uid))
+            && getAfter(/databases/$(database)/documents/families/$(incoming().familyId)/members/$(request.auth.uid)).data.role == 'PRIMARY_GUARDIAN'
+            && getAfter(/databases/$(database)/documents/families/$(incoming().familyId)/members/$(request.auth.uid)).data.status == 'ACTIVE'
+            && (
+              (incoming().bootstrapMode == 'ADMIN_BOOTSTRAP' && isPlatformAdmin())
+              || (incoming().bootstrapMode == 'PILOT_ENROLLMENT'
+                && 'pilotInvitationId' in getAfter(/databases/$(database)/documents/families/$(incoming().familyId)).data)
+            ))
+          // Path B: One-time safe v3.0 Grandfathering for an already-existing owned family
+          || (incoming().bootstrapMode == 'GRANDFATHERED_V30'
+            && exists(/databases/$(database)/documents/families/$(incoming().familyId))
+            && get(/databases/$(database)/documents/families/$(incoming().familyId)).data.ownerUid == request.auth.uid)
+        );
+
+      // Strictly immutable after creation (ownerUid and familyId cannot be mutated)
+      allow update: if false;
+
+      // Deletable only by verified owner when referenced family is deleted atomically (or already absent)
+      allow delete: if isVerifiedUser()
+        && isValidId(ownerUid)
+        && ownerUid == request.auth.uid
+        && existing().ownerUid == request.auth.uid
+        && !existsAfter(/databases/$(database)/documents/families/$(existing().familyId));
     }
 
     // Collection-group read strictly for Support Triage admins (never accessible to ordinary parents or child devices)
@@ -1017,7 +1101,7 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidId(familyId) && existing().ownerUid == request.auth.uid;
       allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
 
-      // New v3.1 family creation requires atomic single-use pilot invitation claim (or platform admin bootstrap).
+      // New v3.1 family creation requires atomic guardianFamilyIndex/{uid} + PRIMARY_GUARDIAN member + single-use pilot invitation claim (or platform admin bootstrap).
       // Existing v3.0 grandfathered families already exist and continue to read/update without re-claiming an invitation.
       allow create: if isVerifiedUser()
         && isValidId(familyId)
@@ -1026,6 +1110,13 @@ service cloud.firestore {
         && (!('status' in incoming()) || incoming().status == 'ACTIVE')
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
+        && !exists(/databases/$(database)/documents/guardianFamilyIndex/$(request.auth.uid))
+        && existsAfter(/databases/$(database)/documents/guardianFamilyIndex/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/guardianFamilyIndex/$(request.auth.uid)).data.ownerUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/guardianFamilyIndex/$(request.auth.uid)).data.familyId == familyId
+        && existsAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.role == 'PRIMARY_GUARDIAN'
+        && getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.status == 'ACTIVE'
         && (
           isPlatformAdmin()
           || ('pilotInvitationId' in incoming()
@@ -1089,8 +1180,7 @@ service cloud.firestore {
               && incoming().status == 'ACTIVE'
               && (
                 isFamilyOwnerByDoc(familyId)
-                || (existsAfter(/databases/$(database)/documents/families/$(familyId))
-                  && getAfter(/databases/$(database)/documents/families/$(familyId)).data.ownerUid == request.auth.uid)
+                || isFamilyOwnerCreatedInBatch(familyId)
               ))
             // Owner invites additional secondary/read-only guardian (no self-promotion to PRIMARY_GUARDIAN)
             || (memberUid != request.auth.uid
@@ -1279,7 +1369,7 @@ service cloud.firestore {
           && isValidChildProfile(incoming(), familyId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && isFamilyOwnerByDoc(familyId);
+          && (isFamilyOwnerByDoc(familyId) || isFamilyOwnerCreatedInBatch(familyId));
 
         allow update: if isVerifiedUser()
           && isValidId(familyId)
@@ -1343,7 +1433,7 @@ service cloud.firestore {
           && isValidId(policyId)
           && isValidPolicyRevision(incoming(), familyId)
           && incoming().createdAt == request.time
-          && isFamilyOwnerByDoc(familyId);
+          && (isFamilyOwnerByDoc(familyId) || isFamilyOwnerCreatedInBatch(familyId));
 
         allow update: if false;
 

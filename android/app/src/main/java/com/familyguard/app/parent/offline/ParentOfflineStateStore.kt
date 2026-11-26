@@ -3,6 +3,7 @@ package com.familyguard.app.parent.offline
 import android.content.Context
 import com.familyguard.core.components.EnforcementStatus
 import com.familyguard.core.offline.AsymmetricPolicySigner
+import com.familyguard.core.offline.ChildAgeBand
 import com.familyguard.core.offline.ChildPairingPayload
 import com.familyguard.core.offline.CloudDeviceStatus
 import com.familyguard.core.offline.CloudSyncSession
@@ -461,13 +462,15 @@ class ParentOfflineStateStore private constructor(context: Context) {
         ageBand: String,
         cloudTokenRaw: String? = null
     ) {
+        val validatedAgeBand = ChildAgeBand.requireValidOrNull(ageBand)
+            ?: throw IllegalArgumentException("Invalid ageBand '$ageBand'. Expected UNDER_9, 9_TO_12, 13_TO_15, or 16_PLUS.")
         val cleanFamily = familyName.trim().ifBlank { "FamilyGuard Home" }
         val cleanChild = firstChildName.trim().ifBlank { "Aarav" }
         val pinHash = OfflineCryptoHelper.hashGuardianPin(guardianPin)
         val now = System.currentTimeMillis()
         val cur = _state.value
 
-        val firstChild = createChildProfileObject(cur.familyId, cleanChild, ageBand, pinHash, existingId = cur.children.firstOrNull()?.childId)
+        val firstChild = createChildProfileObject(cur.familyId, cleanChild, validatedAgeBand, pinHash, existingId = cur.children.firstOrNull()?.childId)
         val updatedChildren = listOf(firstChild)
 
         secureStore.putBoolean(KEY_ONBOARDED, true)
