@@ -40,6 +40,9 @@ interface ApkArtifactEntry {
 }
 
 interface ApkBuildManifest {
+  verificationStatus?: 'VERIFIED' | 'QUARANTINED_UNVERIFIED';
+  quarantineReason?: string;
+  expectedContinuityCertSha256?: string;
   generatedAtIso: string;
   releaseLine?: string;
   copyright?: string;
@@ -246,25 +249,69 @@ export const MobileApkDownloadsConsole: React.FC = () => {
           </div>
           <div className="h-10 w-full bg-slate-800 rounded-lg" />
         </div>
-      ) : loadError || !manifest || manifest.artifacts.length === 0 ? (
-        <div className="rounded-xl bg-slate-900 border border-slate-800 p-8 text-center space-y-4">
-          <div className="mx-auto w-11 h-11 rounded-lg bg-slate-800 flex items-center justify-center text-slate-300">
-            <Smartphone className="w-5 h-5" />
+      ) : loadError ||
+        !manifest ||
+        manifest.verificationStatus === 'QUARANTINED_UNVERIFIED' ||
+        manifest.artifacts.length === 0 ? (
+        <div className="rounded-xl bg-slate-900 border border-amber-500/40 p-8 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-start gap-4">
+            <div className="w-11 h-11 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-300 shrink-0">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div className="space-y-2 min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-amber-300">
+                <span>GATE B PENDING</span>
+                <span aria-hidden="true">·</span>
+                <span>EXTERNAL PILOT STATUS: NO-GO (AMBER)</span>
+              </div>
+              <h3 className="text-base font-semibold text-white">
+                {manifest?.verificationStatus === 'QUARANTINED_UNVERIFIED'
+                  ? 'Pre-Correction APK Manifest Quarantined — Workstation Rebuild Required'
+                  : 'Unified v3.1 APK Build Pending'}
+              </h3>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                {manifest?.quarantineReason ||
+                  loadError ||
+                  'No release-signed unified APK build has been verified and published to /downloads yet.'}
+              </p>
+              {manifest?.expectedContinuityCertSha256 && (
+                <div className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-300 break-all">
+                  <span className="text-slate-400 mr-2">Expected v3.0 Continuity Cert SHA-256:</span>
+                  <span className="text-indigo-300">{manifest.expectedContinuityCertSha256}</span>
+                </div>
+              )}
+              <div className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-emerald-300 flex items-center justify-between gap-3">
+                <span className="truncate">./scripts/certify-android-release.sh</span>
+                <button
+                  type="button"
+                  onClick={() => void copyValue('certify-cmd', './scripts/certify-android-release.sh')}
+                  className="inline-flex items-center gap-1 text-xs text-slate-300 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {copiedId === 'certify-cmd' ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
           </div>
-          <div className="space-y-1 max-w-lg mx-auto">
-            <h3 className="text-base font-semibold text-white">Unified v3.1 APK Build Pending</h3>
-            <p className="text-xs text-slate-400">
-              {loadError || 'No release-signed unified APK build has been published to /downloads yet.'}
-            </p>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={() => void fetchManifest()}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Re-check Manifest</span>
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => void fetchManifest()}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Check Again</span>
-          </button>
         </div>
       ) : (
         <section className="grid grid-cols-1 gap-6">

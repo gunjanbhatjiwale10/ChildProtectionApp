@@ -1949,11 +1949,14 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           updatedAt: serverTimestamp(),
         });
 
+        const workspaceType =
+          bootstrapMode === 'ADMIN_BOOTSTRAP' ? 'INTERNAL_TEST' : 'PILOT_EXTERNAL';
         const familyDocPayload: Record<string, unknown> = {
           ownerUid: user.uid,
           familyName: (onboardFamilyName.trim() || 'My Family').slice(0, 80),
           guardianDisplayName: (user.displayName || 'Primary Guardian').slice(0, 80),
           status: 'ACTIVE',
+          workspaceType,
           dpdpConsentAccepted: true,
           dpdpConsentVersion: 'DPDP-IN-2023-v3.1',
           privacyNoticeVersion: PRIVACY_NOTICE_VERSION_V31,
@@ -3387,6 +3390,18 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           updatedAt: serverTimestamp(),
         });
       }
+      let vaultPinHash = '';
+      try {
+        const secSnap = await getDoc(doc(db, 'families', family.id, 'guardianSecurity', user.uid));
+        if (secSnap.exists()) {
+          const data = secSnap.data() as Record<string, unknown>;
+          if (typeof data.guardianPinHash === 'string') {
+            vaultPinHash = data.guardianPinHash;
+          }
+        }
+      } catch {
+        vaultPinHash = '';
+      }
       const payloadObj = {
         pid: FIREBASE_PROJECT_ID,
         db: FIREBASE_DATABASE_ID,
@@ -3398,7 +3413,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         cn: selectedChild.displayName,
         code: family.syncCode,
         sec: secretHex,
-        pinHash: family.guardianPinHash || '',
+        pinHash: vaultPinHash,
         rtok: user.refreshToken || '',
         tok: idToken,
         exp: Date.now() + 3_300_000,

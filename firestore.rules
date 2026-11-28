@@ -432,6 +432,7 @@ service cloud.firestore {
           'familyName',
           'guardianDisplayName',
           'status',
+          'workspaceType',
           'dpdpConsentAccepted',
           'dpdpConsentVersion',
           'privacyNoticeVersion',
@@ -454,6 +455,7 @@ service cloud.firestore {
         && data.familyName is string && data.familyName.size() >= 1 && data.familyName.size() <= 80
         && data.guardianDisplayName is string && data.guardianDisplayName.size() >= 1 && data.guardianDisplayName.size() <= 80
         && (!('status' in data) || (data.status is string && data.status in ['ACTIVE', 'SUSPENDED', 'CLOSING', 'DELETED']))
+        && (!('workspaceType' in data) || (data.workspaceType is string && data.workspaceType in ['PILOT_EXTERNAL', 'GRANDFATHERED_V30', 'INTERNAL_TEST']))
         && data.dpdpConsentAccepted is bool && data.dpdpConsentAccepted == true
         && data.dpdpConsentVersion is string && data.dpdpConsentVersion.size() >= 1 && data.dpdpConsentVersion.size() <= 32
         && (!('privacyNoticeVersion' in data) || (data.privacyNoticeVersion is string && data.privacyNoticeVersion.size() >= 1 && data.privacyNoticeVersion.size() <= 32))
@@ -1281,9 +1283,13 @@ service cloud.firestore {
             && getAfter(/databases/$(database)/documents/families/$(incoming().familyId)/members/$(request.auth.uid)).data.role == 'PRIMARY_GUARDIAN'
             && getAfter(/databases/$(database)/documents/families/$(incoming().familyId)/members/$(request.auth.uid)).data.status == 'ACTIVE'
             && (
-              (incoming().bootstrapMode == 'ADMIN_BOOTSTRAP' && isPlatformAdmin())
+              (incoming().bootstrapMode == 'ADMIN_BOOTSTRAP'
+                && isPlatformAdmin()
+                && getAfter(/databases/$(database)/documents/families/$(incoming().familyId)).data.get('workspaceType', '') == 'INTERNAL_TEST'
+                && getAfter(/databases/$(database)/documents/families/$(incoming().familyId)).data.get('pilotInvitationId', '') == '')
               || (incoming().bootstrapMode == 'PILOT_ENROLLMENT'
-                && 'pilotInvitationId' in getAfter(/databases/$(database)/documents/families/$(incoming().familyId)).data)
+                && 'pilotInvitationId' in getAfter(/databases/$(database)/documents/families/$(incoming().familyId)).data
+                && getAfter(/databases/$(database)/documents/families/$(incoming().familyId)).data.get('workspaceType', 'PILOT_EXTERNAL') == 'PILOT_EXTERNAL')
             ))
           // Path B: One-time safe v3.0 Grandfathering for an already-existing owned family
           || (incoming().bootstrapMode == 'GRANDFATHERED_V30'
@@ -1345,8 +1351,13 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.role == 'PRIMARY_GUARDIAN'
         && getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.status == 'ACTIVE'
         && (
-          isPlatformAdmin()
-          || ('pilotInvitationId' in incoming()
+          (isPlatformAdmin()
+            && incoming().get('workspaceType', '') == 'INTERNAL_TEST'
+            && (!('pilotInvitationId' in incoming()) || incoming().pilotInvitationId == '')
+            && getAfter(/databases/$(database)/documents/guardianFamilyIndex/$(request.auth.uid)).data.bootstrapMode == 'ADMIN_BOOTSTRAP')
+          || (incoming().get('workspaceType', 'PILOT_EXTERNAL') == 'PILOT_EXTERNAL'
+            && getAfter(/databases/$(database)/documents/guardianFamilyIndex/$(request.auth.uid)).data.bootstrapMode == 'PILOT_ENROLLMENT'
+            && 'pilotInvitationId' in incoming()
             && isValidId(incoming().pilotInvitationId)
             && exists(/databases/$(database)/documents/pilotInvitations/$(incoming().pilotInvitationId))
             && get(/databases/$(database)/documents/pilotInvitations/$(incoming().pilotInvitationId)).data.status == 'AVAILABLE'
@@ -1362,6 +1373,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (!('pilotInvitationId' in existing()) || incoming().pilotInvitationId == existing().pilotInvitationId)
+        && (!('workspaceType' in existing()) || incoming().workspaceType == existing().workspaceType)
         && (
           // Path A: Normal governance update or initiating irreversible CLOSING lifecycle lock
           ((!('status' in existing()) || (existing().status != 'CLOSING' && existing().status != 'DELETED'))

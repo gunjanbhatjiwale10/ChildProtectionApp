@@ -1116,11 +1116,11 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
               <span className="font-mono text-slate-200">pilotInvitations/&#123;docId&#125;</span> via the controlled Firebase Console operator runbook (
               <span className="font-mono text-slate-200">docs/PILOT_OPERATIONS_v3.1.md</span>) and locking client SDK creation and deletion off for all users, including admins. This Web Console inspects actual provisioned inventory, retires unused slots, and exports audit logs — it does not enforce the cap or mint slots.
             </p>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1 text-xs text-slate-400">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 pt-1 text-xs text-slate-400">
               <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 space-y-1">
                 <div className="font-semibold text-slate-200">1. Cumulative 100-Family Cap</div>
                 <p>
-                  Each claimed slot permanently consumes 1 of 100 pilot slots. Claimed slots cannot be deleted or reused by any client.
+                  Each claimed slot permanently consumes 1 of 100 external pilot slots. Claimed slots cannot be deleted or reused by any client.
                 </p>
               </div>
               <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 space-y-1">
@@ -1133,6 +1133,12 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
                 <div className="font-semibold text-slate-200">3. Terminal Retirement</div>
                 <p>
                   Revoking or marking an unused slot expired is terminal and does not automatically open a new slot. Reissues require the audited Console runbook.
+                </p>
+              </div>
+              <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 space-y-1">
+                <div className="font-semibold text-slate-200">4. Admin Workspace Isolation</div>
+                <p>
+                  Admin bootstrap workspaces are strictly locked to immutable <span className="font-mono text-slate-200">workspaceType: INTERNAL_TEST</span> with zero pilot-slot bypass.
                 </p>
               </div>
             </div>

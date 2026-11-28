@@ -32,11 +32,12 @@
   - Prevents concurrent sign-up requests from minting duplicate families for the same UID without Cloud Functions.
   - Existing pre-v3.1 single-family owners receive transparent one-time `GRANDFATHERED_V30` indexing; accounts with multiple legacy families halt into a safe manual recovery flow.
 
-## ADR-015 — Hard 100-Slot Cumulative Pilot Boundary via Non-Client-Creatable Inventory (Phase 3)
+## ADR-015 — Hard 100-Slot Cumulative Pilot Boundary & `INTERNAL_TEST` Admin Workspace Isolation (Phase 3 / WP-02)
 - **Status:** Accepted & Verified *(Hardens ADR-009)*
-- **Decision:** Lock `/pilotInvitations/{invitationId}` with `allow create: if false;` and `allow delete: if false;` for **all** client SDK users (including `platformAdmin` and the Companion Web Console). Seed exactly 100 cumulative hashed slots out-of-band via the Firebase Console runbook (`/docs/PILOT_OPERATIONS_v3.1.md`).
+- **Decision:** Lock `/pilotInvitations/{invitationId}` with `allow create: if false;` and `allow delete: if false;` for **all** client SDK users (including `platformAdmin` and the Companion Web Console). Seed exactly 100 cumulative hashed slots out-of-band via the Firebase Console runbook (`/docs/PILOT_OPERATIONS_v3.1.md`). Technically isolate the `ADMIN_BOOTSTRAP` exception via an immutable `workspaceType` field on `/families/{familyId}` (`"PILOT_EXTERNAL" | "GRANDFATHERED_V30" | "INTERNAL_TEST"`): `ADMIN_BOOTSTRAP` strictly requires `isPlatformAdmin()`, `workspaceType == "INTERNAL_TEST"`, and absent/empty `pilotInvitationId`, whereas `PILOT_ENROLLMENT` requires `workspaceType == "PILOT_EXTERNAL"` coupled atomically to an `AVAILABLE -> CLAIMED` pilot slot.
 - **Consequences:**
-  - The 100-family pilot cap is enforced by Firestore Rules + fixed pre-provisioned inventory rather than bypassable client UI counters.
+  - The 100-family external pilot cap is enforced by Firestore Rules + fixed pre-provisioned inventory rather than bypassable client UI counters.
+  - Internal operator test workspaces can never spoof or relabel as external pilot workspaces, and no external user can bypass the 100-slot cap.
   - Claimed slots are permanent and non-reusable; Support Triage is restricted to inspecting inventory, retiring unused slots (`AVAILABLE -> REVOKED | EXPIRED`), and exporting audit logs.
 
 ## ADR-016 — Guardian PIN Verifier Isolation & ECDSA P-256 One-Time Child Unlock Tokens (Phase 4)

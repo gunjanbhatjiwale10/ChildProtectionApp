@@ -605,6 +605,7 @@ describe('Phase 3 — Hard 100-Slot Pilot Inventory & Server-Enforced Quota Boun
         SECRETS.hmacA,
         Timestamp.now(),
         {
+          workspaceType: 'INTERNAL_TEST',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
           consentTimestamp: serverTimestamp(),

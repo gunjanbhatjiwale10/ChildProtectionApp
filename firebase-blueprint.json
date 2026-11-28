@@ -65,6 +65,11 @@
         "familyName": { "type": "string", "minLength": 1, "maxLength": 80 },
         "guardianDisplayName": { "type": "string", "minLength": 1, "maxLength": 80 },
         "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED", "CLOSING", "DELETED"] },
+        "workspaceType": {
+          "type": "string",
+          "enum": ["PILOT_EXTERNAL", "GRANDFATHERED_V30", "INTERNAL_TEST"],
+          "description": "Immutable workspace isolation classification (WP-02): ADMIN_BOOTSTRAP families MUST be INTERNAL_TEST with no pilotInvitationId; external pilot families MUST be PILOT_EXTERNAL coupled to a claimed slot."
+        },
         "dpdpConsentAccepted": { "type": "boolean" },
         "dpdpConsentVersion": { "type": "string", "minLength": 1, "maxLength": 32 },
         "privacyNoticeVersion": { "type": "string", "minLength": 1, "maxLength": 32 },

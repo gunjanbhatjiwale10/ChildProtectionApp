@@ -106,9 +106,9 @@ Client code **cannot** list, create, edit, or delete `/platformAdmin/{uid}` docu
 
 - **Terminal Retirement:** Revoking (`AVAILABLE → REVOKED`) or expiring (`AVAILABLE → EXPIRED`) an unused invitation in Support Triage is permanent. Retired slots do **not** automatically become a new invitation.
 - **Audited Reissue (Unused Slots Only):** If an operator must replace an unused `REVOKED` or `EXPIRED` slot without exceeding 100 total cumulative pilot families, the project owner must perform an explicit Firebase Console update/re-seed recorded in the operator audit log, **never** deleting or modifying any `CLAIMED` slot and keeping `(CLAIMED + active AVAILABLE) <= 100` and total cumulative claimed families `<= 100`.
-- **Documented Exceptions (Do Not Consume a Pilot Slot):**
-  - **Grandfathered v3.0 Families:** Guardians with an existing pre-v3.1 family workspace sign in normally and receive a one-time `guardianFamilyIndex/{uid}` (`bootstrapMode: "GRANDFATHERED_V30"`) without claiming a pilot slot.
-  - **Admin Bootstrap Path:** Explicitly allowlisted `platformAdmin/{uid}` accounts retain the documented `ADMIN_BOOTSTRAP` family creation path for operator verification.
+- **Documented Exceptions (Technically Isolated; Zero External Pilot Quota Bypass):**
+  - **Grandfathered v3.0 Families (`GRANDFATHERED_V30`):** Guardians with an existing pre-v3.1 family workspace sign in normally and receive a one-time `guardianFamilyIndex/{uid}` (`bootstrapMode: "GRANDFATHERED_V30"`) without claiming a pilot slot.
+  - **Admin Bootstrap Internal Test Path (`INTERNAL_TEST`):** Explicitly allowlisted `platformAdmin/{uid}` accounts using `ADMIN_BOOTSTRAP` are technically restricted by `firestore.rules` to creating a single immutable `workspaceType: "INTERNAL_TEST"` workspace with no `pilotInvitationId`. External pilot workspaces (`workspaceType: "PILOT_EXTERNAL"`) can never bypass the 100-slot inventory gate, and `workspaceType` cannot be mutated after creation.
 
 ---
 

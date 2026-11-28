@@ -698,15 +698,16 @@ object CloudSyncClient {
                 .put("familyId", strVal(newFamilyId))
                 .put("bootstrapMode", strVal(bootstrapMode))
 
+            val workspaceType = if (bootstrapMode == "ADMIN_BOOTSTRAP") "INTERNAL_TEST" else "PILOT_EXTERNAL"
             val famFields = JSONObject()
                 .put("ownerUid", strVal(auth.uid))
                 .put("familyName", strVal(safeFamilyName))
                 .put("guardianDisplayName", strVal(safeOwnerName))
                 .put("status", strVal(FamilyGovernanceConstants.FAMILY_ACTIVE))
+                .put("workspaceType", strVal(workspaceType))
                 .put("dpdpConsentAccepted", boolVal(true))
                 .put("dpdpConsentVersion", strVal("DPDP-2023-v3.1"))
                 .put("privacyNoticeVersion", strVal(privacyNoticeVersion.take(32)))
-                .put("guardianPinHash", strVal(guardianPinHash))
                 .put("syncCode", strVal(newSyncCode))
                 .put("hmacSecretHex", strVal(newHmac))
                 .put("policyPublicKeySpkiB64", strVal(policyPublicKeySpkiB64))

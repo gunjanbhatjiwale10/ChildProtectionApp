@@ -1,77 +1,91 @@
-# FamilyGuard Offline Physical Two-Phone Test Guide
+<!--
+  Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.
+  FamilyGuard™ v3.1 — Unified Single-APK Physical Two-Phone Test Guide.
+-->
+# FamilyGuard™ v3.1 — Unified Physical Two-Phone Test Guide
 
-This guide explains how to build and install the **standalone offline APKs** (`app-parent` and `app-child`) onto **two physical Android phones** without running any backend server.
+This guide covers building, verifying, installing, and testing the **unified single Android APK** (`com.familyguard.app`, active Gradle modules `:app` and `:core-model`, `versionName = "3.1.0"`, `versionCode = 7`) on **two physical Android phones** (Phone A in **Parent Mode** and Phone B in **Child Mode**).
+
+> **Architecture Note:** Legacy standalone modules (`app-parent` and `app-child`) are **excluded** from `android/settings.gradle.kts` and are **not** built or shipped in v3.1. Install the single unified APK `familyguard-v3.1-unified-release.apk` on **both** phones and choose **Parent Mode** or **Child Mode** on first launch.
 
 ---
 
-## Architecture Overview (Offline Standalone Mode)
+## 1. Build & Certify the Unified Release APK (Android SDK/Gradle Workstation)
 
-- **Phone A (`FamilyGuard Parent`, `com.familyguard.parent`)**: Manages family profile, pairing QR/PIN, app limits, Instant Lock, and DNS domain/category rules locally. Discovers the Child phone on the same Wi-Fi/hotspot via `NsdManager` (`_familyguard._tcp.`) and pushes HMAC-SHA256-signed policies directly over port `8765` (with signed `FGP1:` Policy QR fallback if LAN is isolated).
-- **Phone B (`FamilyGuard Child`, `com.familyguard.child`)**: Runs `GuardianMonitorService` (foreground `UsageStatsManager` watcher + local `OfflinePeerSyncServer` on port `8765`), `LockOverlayActivity` (Instant Lock & app limit shield), and `VpnFilterService` (local loopback UDP port `53` DNS filter with **Zero TLS/HTTPS decryption**).
+Run the turnkey Gate B certification script from the repository root:
 
----
-
-## 1. Download or Build Both APKs
-
-### Option A: Direct Download from the Running Web App (Fastest)
-1. Open the FamilyGuard web app URL on **Phone A** and **Phone B** (or download onto your PC and transfer/ADB install).
-2. On the **Mobile APKs** tab, download:
-   - **`familyguard-parent-debug.apk`** -> install on **Phone A (Parent)**
-   - **`familyguard-child-debug.apk`** -> install on **Phone B (Child)**
-3. When prompted by Android, enable **Install unknown apps** for your browser.
-
-### Option B: Headless CLI Build (No Android Studio Required)
 ```bash
-./android/build-apks.sh
+./scripts/certify-android-release.sh
 ```
 
-### Option C: Android Studio / Gradle CLI on Local Machine
-1. Open the `/android` folder in **Android Studio** (or run `gradle :app-parent:assembleDebug :app-child:assembleDebug` inside `android/`).
-2. Install onto connected phones via USB Debugging:
+To compare against an independently retained v3.0 release APK file directly:
+
 ```bash
-adb -s <PARENT_PHONE_SERIAL> install -r app-parent/build/outputs/apk/debug/app-parent-debug.apk
-adb -s <CHILD_PHONE_SERIAL>  install -r app-child/build/outputs/apk/debug/app-child-debug.apk
+V30_REFERENCE_APK=/path/to/familyguard-v3.0-unified-release.apk ./scripts/certify-android-release.sh
 ```
+
+The script automatically executes and logs:
+1. `:core-model:testDebugUnitTest` (all 10 Kotlin unit test suites)
+2. `:app:verifyNoMocksInRelease` (`FG30-FR-001` zero-mocks release guard)
+3. `:app:assembleRelease` (signed unified `com.familyguard.app` v3.1.0, `versionCode = 7`)
+4. `unzip -tq`, `zipalign -c -v 4`, and `apksigner verify --verbose --print-certs`
+5. Strict SHA-256 signing certificate continuity comparison against `52a4917c301392606585ddcb5ed0763867f6afff9a424eb56aa00d47b704adc7` (aborts without publishing on mismatch)
+6. Publishes `public/downloads/familyguard-v3.1-unified-release.apk` and updates `public/downloads/apk-manifest.json` (`verificationStatus: "VERIFIED"`).
+
+### Install via ADB on Both Physical Phones
+
+```bash
+adb -s <PHONE_A_PARENT_SERIAL> install -r public/downloads/familyguard-v3.1-unified-release.apk
+adb -s <PHONE_B_CHILD_SERIAL>  install -r public/downloads/familyguard-v3.1-unified-release.apk
+```
+
+*(For an in-place v3.0 → v3.1 upgrade check, install directly over an existing v3.0 `com.familyguard.app` installation without uninstalling first; Android will accept the upgrade only if the continuity certificate matches.)*
 
 ---
 
-## 2. Two-Phone Physical MVP Test Plan
+## 2. Two-Phone Physical Acceptance Procedures (Record Results in `docs/GATE_B_PHYSICAL_TEST_LOG_v3.1.md`)
 
-Connect **both phones to the same Wi-Fi network** (or turn on Phone A's mobile hotspot and connect Phone B to it).
+### Test 1 (`R-01`, `R-15`): Independent Parent Mode Onboarding (Web Console Offline)
+1. Ensure the Optional Companion Web Console is **not** used.
+2. Launch **FamilyGuard™** on Phone A → select **Parent Mode**.
+3. Complete **Create Account** (Email/Password), verify email address via Firebase Auth verification link, enter a valid Console-seeded `FG31-XXXX-XXXX-XXXX` pilot invitation code, and create the initial child profile (selecting a specific `ageBand`).
+4. **Expected:** Atomic family creation succeeds on Phone A alone; selected `ageBand` persists exactly across app restarts; Parent Mode never launches Child enforcement services (`GuardianMonitorService` / `VpnFilterService`).
 
-### Test 1: Offline Pairing (QR or 6-Digit PIN)
-1. Open **FamilyGuard Parent** on Phone A -> tap the **Devices** tab.
-2. Open **FamilyGuard Child** on Phone B -> tap **Scan Parent Pairing QR** and scan the QR shown on Phone A (or type the **6-digit code** displayed on Phone A).
-3. **Expected:** Phone B transitions to the Child Dashboard and displays `LAN Peer Endpoint: <Child_IP>:8765`.
-4. On Phone A (**Devices** tab), tap the discovered Child device (or enter the Child IP shown on Phone B) and tap **Connect & Sync**.
-5. **Expected:** Parent shows `Enforced` status chip and pulls initial device health & battery telemetry.
+### Test 2 (`R-06`): High-Entropy `FGCHILD31:` QR Cloud Pairing, Cancel & Reissue (Numeric Cloud Fallback Disabled)
+1. On Phone A (**Devices** tab), generate a **`FGCHILD31:` QR pairing session** (256-bit secret, 15-minute expiry; confirm no 6-digit numeric cloud pairing code is shown).
+2. Tap **Cancel Session** and attempt to scan the cancelled QR on Phone B (**Child Mode**): **Expected:** Claim rejected cleanly.
+3. Issue a fresh **`FGCHILD31:` QR** on Phone A and scan it on Phone B (**Child Mode**).
+4. **Expected:** Phone B binds cleanly via isolated Firebase Anonymous Auth UID, transitions to the Child Dashboard, and reports live device health. Re-scanning the already-claimed QR on a third device is rejected.
 
-### Test 2: Grant Required OS Permissions on Child Phone (Phone B)
-On Phone B (**Device Status** tab -> *Required Android Permissions*):
-1. **Usage Access (`PACKAGE_USAGE_STATS`)**: Tap *Open Usage Settings* -> enable **FamilyGuard Child**.
-2. **Display Over Other Apps (`SYSTEM_ALERT_WINDOW`)**: Tap *Grant Overlay* -> enable **FamilyGuard Child**.
-3. **Local VPN Web Shield (`VpnService`)**: Tap *Enable VPN* -> accept the Android VPN connection dialog.
-4. **Notifications (`POST_NOTIFICATIONS`)**: Tap *Allow Notifications* -> allow so background monitoring stays alive.
+### Test 3 (`R-08`): Truthful 6-State Android OS Permissions on Child Phone (Phone B)
+On Phone B (**Device Status** → *Required Android Permissions*), verify each state reports truthfully before and after granting:
+1. **Usage Access (`PACKAGE_USAGE_STATS`)**
+2. **Display Over Other Apps (`SYSTEM_ALERT_WINDOW`)**
+3. **Local VPN Web Shield (`VpnService`)**
+4. **Notifications (`POST_NOTIFICATIONS`)**
+5. **Battery Optimization Exemption (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`)**
+6. **Camera (`CAMERA`, required for QR scanning)**
 
-Confirm on Phone A (**Home** tab -> tap **Sync Now**) that all 3 permission rows show `GRANTED`.
+Confirm Phone A displays the matching 6-state matrix after sync.
 
-### Test 3: App Usage Limit & Instant App Block (`LockOverlayActivity`)
-1. On Phone A (**Rules** tab), find **Chrome Browser** (`com.android.chrome`) or **YouTube** (`com.google.android.youtube`).
-2. Tap **1m Test** (or **Block**) -> tap **Push via Wi-Fi** (or use **Policy QR** -> scan from Phone B if testing offline without Wi-Fi).
-3. On Phone B, open Chrome or YouTube.
-4. **Expected:** Within ~2 seconds (immediately if blocked, or after 1 min used if `1m Test`), `LockOverlayActivity` opens over the app with **"Ask Parent for +15 Min"**, **"Return to Home Screen"**, and **"Emergency Call"**.
-5. Optional Bonus Time Flow: Tap **Ask Parent for +15 Min** on Phone B -> on Phone A open **Requests** tab -> tap **Pull from Child** -> tap **Approve +15m** -> Chrome/YouTube becomes accessible again on Phone B.
+### Test 4 (`R-04`): Guardian PIN Isolation & Offline `FGUNLOCK1:` One-Time Child Unlock
+1. Verify on Phone B (Child Mode) that no Guardian PIN hash is stored in Child local storage or readable from Firestore.
+2. Disconnect Phone B from Wi-Fi and mobile data (Airplane Mode).
+3. On Phone A (Parent Mode), generate a single-use ECDSA P-256 **`FGUNLOCK1:` Unlock Token** scoped to `PAUSE_VPN` (5-minute TTL).
+4. Scan/apply the token on offline Phone B: **Expected:** `PAUSE_VPN` succeeds offline; attempting to reuse the same token nonce or apply it to `UNPAIR_DEVICE` is **rejected**.
 
-### Test 4: Guardian Instant Lock
-1. On Phone A (**Home** tab), tap **Lock Child Phone Instantly**.
-2. **Expected:** Phone B locks within ~2 seconds (`Device Locked`), preventing opening apps while preserving **Emergency Call**.
-3. On Phone A (**Home** tab), tap **Unlock Child Phone Now**.
-4. **Expected:** Phone B automatically dismisses the lock screen within ~2 seconds.
+### Test 5 (`R-08`): App Enforcement, Instant Lock, Local DNS/VPN & Policy Rollback
+1. On Phone A (**Rules**), set a 1-minute limit or block on Chrome (`com.android.chrome`) and add a custom blocked domain (e.g., `example.org`) → **Publish Policy**.
+2. On Phone B, open Chrome: **Expected:** `LockOverlayActivity` shields the app within ~2s while preserving **Emergency Call** and **Ask Parent for +15 Min**.
+3. On Phone B with Local VPN Web Shield enabled: visit the blocked domain (fails via local `NXDOMAIN`; zero HTTPS MitM) while an allowed domain (`wikipedia.org`) loads normally.
+4. Test **Instant Lock / Unlock**, **Extra-Time Request (+15m)**, **Policy Rollback** (monotonic `policyVersion` increments), and **Device Reboot** (`BootCompletedReceiver` restores monitoring).
 
-### Test 5: Local VPN DNS Web Shield (Zero TLS Decryption)
-1. Ensure **Local VPN Web Shield** is active on Phone B (key/VPN icon in status bar) and enabled in Phone A **Rules**.
-2. On Phone A (**Rules** tab -> *Custom Blocked Domains*), add a test domain (e.g., `reddit.com`; `tiktok.com` is already blocked by default) -> tap **Push via Wi-Fi**.
-3. On Phone B Chrome browser:
-   - Visit `https://tiktok.com` (or `https://reddit.com`): **Expected:** Fails to resolve (`NXDOMAIN` synthesized locally; page cannot load).
-   - Visit `https://wikipedia.org`: **Expected:** Loads normally via protected upstream DNS forwarding (`1.1.1.1:53`) with zero HTTPS decryption.
-4. On Phone A (**Home** tab), tap **Sync Now** and open **Settings** -> inspect live DNS blocked counter and blocked domain log.
+### Test 6 (`R-09`): Offline Queue Reconciliation & Encrypted Local LAN Sync (`_familyguard._tcp.`, Port `8765`)
+1. Disconnect internet access on both phones while keeping them on the same local Wi-Fi / hotspot.
+2. On Phone A, edit a child profile / rule offline: **Expected:** UI shows explicit **`Pending Cloud Sync`** (never false `Synced`).
+3. Perform encrypted AES-256-GCM LAN sync over `_familyguard._tcp.` port `8765` (or `FG1:` local LAN pairing): **Expected:** Policy syncs cleanly over LAN; tampered or replayed frames are rejected; last-known-valid policy remains enforced.
+4. Restore internet access on both phones: **Expected:** `DurableOutboxQueue` reconciles non-destructively without duplicating children or losing policy revisions.
+
+### Test 7 (`R-06`, `R-08`): Synchronous Child Device Revocation
+1. On Phone A (**Devices**), tap **Revoke Device** for Phone B.
+2. **Expected:** Phone B immediately loses Cloud Firestore read/write access on its next request and receives `REVOKED` status.
