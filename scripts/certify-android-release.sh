@@ -115,6 +115,8 @@ echo "zipalign:        $ZIPALIGN_BIN"
 echo "apksigner:       $APKSIGNER_BIN"
 echo "aapt2:           ${AAPT2_BIN:-not available}"
 
+QUARANTINED_STALE_SHA256="d345062caa82ae643df53961f26f5e24b2121135fe9c8ca84177e1753afdac30"
+
 # Determine trusted v3.0 continuity certificate SHA-256
 if [ -n "${V30_REFERENCE_APK:-}" ]; then
   if [ ! -f "$V30_REFERENCE_APK" ]; then
@@ -133,6 +135,12 @@ else
   echo "Expected v3.0 Continuity Cert SHA-256: $TRUSTED_CERT_SHA256"
 fi
 
+if [ "$TRUSTED_CERT_SHA256" = "$QUARANTINED_STALE_SHA256" ]; then
+  echo "CRITICAL FAIL [DEF-001]: Quarantined stale manifest digest ($QUARANTINED_STALE_SHA256) is NOT a valid signing substitute." >&2
+  echo "Inspect your original v3.0 APK or keystore using ./scripts/inspect-signing-cert.sh first." >&2
+  exit 7
+fi
+
 # 2. Verify active Gradle modules only (:core-model + :app)
 echo "=== [1/5] Verifying Active Unified Gradle Settings ==="
 grep -E 'include\(":(core-model|app)"\)' "$ANDROID_DIR/settings.gradle.kts"
@@ -141,11 +149,16 @@ if grep -qE 'app-parent|app-child' "$ANDROID_DIR/settings.gradle.kts"; then
   exit 4
 fi
 
+GRADLE_EXTRA_ARGS=()
+if [ -n "${GRADLE_CI_JVMARGS:-}" ]; then
+  GRADLE_EXTRA_ARGS+=("-Dorg.gradle.jvmargs=${GRADLE_CI_JVMARGS}")
+fi
+
 # 3. Run :core-model unit tests, zero-mocks release guard, and release APK assembly
 echo "=== [2/5] Running :core-model:testDebugUnitTest, :app:verifyNoMocksInRelease, :app:assembleRelease ==="
 (
   cd "$ANDROID_DIR"
-  "${GRADLE_CMD[@]}" --no-daemon --console=plain \
+  "${GRADLE_CMD[@]}" --no-daemon --console=plain "${GRADLE_EXTRA_ARGS[@]}" \
     :core-model:testDebugUnitTest \
     :app:verifyNoMocksInRelease \
     :app:assembleRelease
@@ -174,10 +187,14 @@ fi
 
 if [ "$ACTUAL_CERT_SHA256" != "$TRUSTED_CERT_SHA256" ]; then
   echo "========================================================================" >&2
-  echo "CRITICAL FAIL [DEF-001]: SIGNING CERTIFICATE CONTINUITY MISMATCH!" >&2
+  echo "CRITICAL FAIL [DEF-001 / G6 HARD-STOP]: SIGNING CERTIFICATE CONTINUITY MISMATCH!" >&2
   echo "  Expected (v3.0 Continuity): $TRUSTED_CERT_SHA256" >&2
   echo "  Actual   (Built v3.1 APK):  $ACTUAL_CERT_SHA256" >&2
-  echo "Aborting publication. public/downloads/apk-manifest.json remains QUARANTINED." >&2
+  echo "Consequence: Devices signed by the original v3.0 key CANNOT upgrade in place" >&2
+  echo "             (Android throws INSTALL_FAILED_UPDATE_INCOMPATIBLE)." >&2
+  echo "Action:      Aborting publication. public/downloads/apk-manifest.json remains" >&2
+  echo "             QUARANTINED_UNVERIFIED. Locate the original v3.0 keystore or" >&2
+  echo "             obtain explicit release-owner decision before any key rotation." >&2
   echo "========================================================================" >&2
   exit 7
 fi
@@ -185,7 +202,8 @@ echo "SIGNING_CONTINUITY_MATCH=PASS ($ACTUAL_CERT_SHA256)"
 
 # Optional aapt2 package/version inspection
 if [ -n "$AAPT2_BIN" ]; then
-  BADGING="$("$AAPT2_BIN" dump badging "$BUILT_APK" | head -n 5)"
+  FULL_BADGING="$("$AAPT2_BIN" dump badging "$BUILT_APK")"
+  BADGING="$(printf '%s\n' "$FULL_BADGING" | head -n 5)"
   echo "--- aapt2 Package Metadata ---"
   echo "$BADGING"
   echo "$BADGING" | grep -q "name='$EXPECTED_APP_ID'" || { echo "ERROR: applicationId mismatch" >&2; exit 8; }
@@ -199,8 +217,9 @@ mkdir -p "$DOWNLOADS_DIR"
 TARGET_APK="$DOWNLOADS_DIR/familyguard-v3.1-unified-release.apk"
 cp -f "$BUILT_APK" "$TARGET_APK"
 
-# Remove any legacy or stale APK artifacts
-rm -f "$DOWNLOADS_DIR/familyguard-parent-release.apk" \
+# Remove any legacy, debug, or stale APK artifacts
+rm -f "$DOWNLOADS_DIR/familyguard-v3.1-physical-test-debug.apk" \
+      "$DOWNLOADS_DIR/familyguard-parent-release.apk" \
       "$DOWNLOADS_DIR/familyguard-child-release.apk" \
       "$DOWNLOADS_DIR/familyguard-parent-debug.apk" \
       "$DOWNLOADS_DIR/familyguard-child-debug.apk" \
@@ -208,11 +227,13 @@ rm -f "$DOWNLOADS_DIR/familyguard-parent-release.apk" \
 
 APK_SIZE="$(wc -c < "$TARGET_APK" | tr -d ' ')"
 APK_SHA="$(sha256sum "$TARGET_APK" | awk '{print $1}')"
+CI_RUN_REF="${GITHUB_RUN_ID:-local-workstation}"
 
 cat > "$DOWNLOADS_DIR/apk-manifest.json" <<EOF
 {
   "verificationStatus": "VERIFIED",
   "expectedContinuityCertSha256": "$TRUSTED_CERT_SHA256",
+  "ciRunRef": "$CI_RUN_REF",
   "generatedAtIso": "$NOW_ISO",
   "releaseLine": "FamilyGuard™ v3.1 — Independent Parent Access & Multi-Family Pilot",
   "copyright": "Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.",

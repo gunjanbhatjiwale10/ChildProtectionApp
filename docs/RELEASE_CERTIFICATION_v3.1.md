@@ -113,15 +113,12 @@
 
 External pilot enrollment remains **blocked (`NO-GO`)** until every item below is executed and logged:
 
-1. **Execute Gate B Workstation Android Certification (`R-10`, closes `DEF-001`):**
-   - On an Android SDK + Gradle workstation with the official v3.0 continuity keystore configured, run:
-     ```bash
-     ./scripts/certify-android-release.sh
-     ```
-     *(or pass `V30_REFERENCE_APK=/path/to/familyguard-v3.0.apk ./scripts/certify-android-release.sh` to verify directly against a retained v3.0 APK).*
-   - Confirm `GATE_B_APK_CERTIFICATION=PASS`, `SIGNING_CONTINUITY_MATCH=PASS`, `public/downloads/apk-manifest.json` updated to `"verificationStatus": "VERIFIED"`, and retain the generated `artifacts/gate-b-logs/gate-b-cert-<UTC>.log`.
-2. **Complete Physical Two-Phone Acceptance Suite (`R-01`, `R-04`, `R-05`, `R-06`, `R-08`, `R-09`, `R-10`):**
-   - Follow `/android/PHYSICAL_MOBILE_TEST_GUIDE.md` and record every `PASS` row (`GB-BUILD-001` through `GB-LAN-009`) in `/docs/GATE_B_PHYSICAL_TEST_LOG_v3.1.md`.
+1. **Execute Controlled Android CI Verification (`G1`, `G2`, `G6`, `R-10`, closes `DEF-008` and `DEF-001`):**
+   - **Mode A — `verify_only` (Zero Secrets — closes `G1`, `G2`, `DEF-008`):** Run `.github/workflows/android-gate-b-certification.yml` with `build_mode=verify_only` (`gh workflow run android-gate-b-certification.yml -f build_mode=verify_only`). Executes `:core-model:testDebugUnitTest`, `:app:verifyNoMocksInRelease`, and `:app:assembleDebug`, retaining raw logs, JUnit XML counts, `aapt2` metadata, and the debug APK strictly as GitHub Actions artifacts while keeping `public/downloads/apk-manifest.json` quarantined.
+   - **Mode B — Signing Continuity Inspection & Hard-Stop `release_signed` (closes `G6`, `DEF-001`):** Inspect your original v3.0 APK/installed app/keystore with `./scripts/inspect-signing-cert.sh` to positively match `52a4917c...` (the stale `d345062c...` digest is rejected automatically), add the 4 encrypted GitHub Secrets (`FAMILYGUARD_KEYSTORE_BASE64`, `FAMILYGUARD_KEYSTORE_PASSWORD`, `FAMILYGUARD_KEY_ALIAS`, `FAMILYGUARD_KEY_PASSWORD`), and run `gh workflow run android-gate-b-certification.yml -f build_mode=release_signed`.
+   - Confirm `GATE_B_APK_CERTIFICATION=PASS`, `SIGNING_CONTINUITY_MATCH=PASS`, `public/downloads/apk-manifest.json` updated to `"verificationStatus": "VERIFIED"`, and retain the generated `artifacts/gate-b-logs/gate-b-cert-<UTC>.log` + JUnit XML reports.
+2. **Complete Two-Phone & Three-Family Physical Acceptance Suites (`G3`–`G5`, `R-01`, `R-04`, `R-05`, `R-06`, `R-08`, `R-09`, `R-10`):**
+   - Install the Mode A debug APK artifact (`adb install -r`) on at least two physical Android phones and execute all 9 Gate B core checks (`GB-BUILD-001`–`GB-LAN-009`) plus all 9 three-family physical isolation checks (`PHY-01`–`PHY-09` using three separate guardian accounts for Families A, B, and C). Record and export the combined evidence into `/docs/GATE_B_PHYSICAL_TEST_LOG_v3.1.md` via the Web Console tracker.
 3. **Provision Live Firebase Console Controls (`steam-tine-083d0`):**
    - Create `/platformAdmin/{ownerUid}` (`{ "active": true, "role": "PLATFORM_OWNER", "displayName": "Project Owner" }`) per `/docs/PILOT_OPERATIONS_v3.1.md` Section 2.
    - Seed exactly 100 hashed single-use `/pilotInvitations/{docId}` slots (`slotNumber` `1..100`) and verify `100 / 100` in **Support Triage → Pilot Inventory** per Section 3.

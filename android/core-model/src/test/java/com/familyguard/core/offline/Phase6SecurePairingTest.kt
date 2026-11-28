@@ -115,8 +115,8 @@ class Phase6SecurePairingTest {
             childName = "Aarav",
             pairingCode = "839201",
             hmacSecretHex = secret,
-            parentHost = "192.168.1.42",
-            parentPort = 8765,
+            parentHostHint = "192.168.1.42",
+            createdAtMillis = 1_770_000_000_000L,
             expiresAtMillis = 1_770_000_900_000L
         )
         val lanQr = lanInvite.toQrString()

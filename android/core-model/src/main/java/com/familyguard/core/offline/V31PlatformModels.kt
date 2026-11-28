@@ -146,19 +146,23 @@ object PilotInvitationClaimHelper {
  * Strict AgeBand enumeration & validator (Phase 2).
  * Never silently coerces an unknown age band to a default value.
  */
-object ChildAgeBand {
-    const val UNDER_9 = "UNDER_9"
-    const val AGE_9_TO_12 = "9_TO_12"
-    const val AGE_13_TO_15 = "13_TO_15"
-    const val AGE_16_PLUS = "16_PLUS"
+enum class ChildAgeBand(val wireValue: String) {
+    UNDER_9("UNDER_9"),
+    AGE_9_TO_12("9_TO_12"),
+    AGE_13_TO_15("13_TO_15"),
+    AGE_16_PLUS("16_PLUS");
 
-    val VALID_AGE_BANDS = setOf(UNDER_9, AGE_9_TO_12, AGE_13_TO_15, AGE_16_PLUS)
+    companion object {
+        val VALID_AGE_BANDS: Set<String> = entries.map { it.wireValue }.toSet()
 
-    fun requireValidOrNull(raw: String?): String? =
-        raw?.trim()?.uppercase()?.takeIf { it in VALID_AGE_BANDS }
+        fun requireValidOrNull(raw: String?): String? =
+            raw?.trim()?.uppercase()?.takeIf { it in VALID_AGE_BANDS }
 
-    fun fromWire(raw: String?): String =
-        requireValidOrNull(raw) ?: AGE_9_TO_12
+        fun fromWire(raw: String?): ChildAgeBand {
+            val normalized = raw?.trim()?.uppercase()
+            return entries.firstOrNull { it.wireValue == normalized || it.name == normalized } ?: AGE_9_TO_12
+        }
+    }
 }
 
 /**
@@ -347,22 +351,6 @@ object DiagnosticScrubber {
         )
 }
 
-/**
- * Phase 9: Server-authoritative UID-only Platform Admin allowlist contract.
- * Mirrors `firestore.rules` `isPlatformAdminDoc(d)` with ZERO hardcoded email bypasses.
- */
-object PlatformAdminPolicy {
-    const val ROLE_PLATFORM_OWNER = "PLATFORM_OWNER"
-    const val ROLE_SUPPORT_ADMIN = "SUPPORT_ADMIN"
-
-    val ALLOWED_ROLES: Set<String> = setOf(ROLE_PLATFORM_OWNER, ROLE_SUPPORT_ADMIN)
-
-    fun isAllowedRole(role: String?): Boolean = !role.isNullOrBlank() && role in ALLOWED_ROLES
-
-    fun isAuthorizedAdmin(active: Boolean?, role: String?): Boolean =
-        active == true && isAllowedRole(role)
-}
-
 data class FeedbackRecord(
     val feedbackId: String,
     val familyId: String,
@@ -475,5 +463,19 @@ class NumericPairingRateLimiter(
     fun recordSuccess() {
         failedAttempts = 0
         lockedUntilMs = 0L
+    }
+}
+
+/**
+ * FR-11 / FR-12: UID-only platform admin authorization policy.
+ * Accepts only active PLATFORM_OWNER or SUPPORT_ADMIN records.
+ */
+object PlatformAdminPolicy {
+    const val ROLE_PLATFORM_OWNER = "PLATFORM_OWNER"
+    const val ROLE_SUPPORT_ADMIN = "SUPPORT_ADMIN"
+
+    fun isAuthorizedAdmin(active: Boolean?, role: String?): Boolean {
+        if (active != true) return false
+        return role == ROLE_PLATFORM_OWNER || role == ROLE_SUPPORT_ADMIN
     }
 }

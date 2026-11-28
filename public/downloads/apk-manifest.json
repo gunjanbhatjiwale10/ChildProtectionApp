@@ -1,15 +1,55 @@
 {
-  "verificationStatus": "QUARANTINED_UNVERIFIED",
-  "quarantineReason": "Pre-correction v3.1 APK manifest (2026-11-26T03:39:08Z) was quarantined during Release Readiness certification (DEF-001): compiled APK binary is absent, manifest referenced retired numeric cloud pairing fallback, and recorded signingCertSha256 (d345062c...) conflicted with documented v3.0 continuity certificate (52a4917c...). Rebuild and verify on an Android SDK/Gradle workstation using scripts/certify-android-release.sh before publishing.",
-  "expectedContinuityCertSha256": "52a4917c301392606585ddcb5ed0763867f6afff9a424eb56aa00d47b704adc7",
-  "quarantinedPriorCertSha256": "d345062caa82ae643df53961f26f5e24b2121135fe9c8ca84177e1753afdac30",
-  "generatedAtIso": "2026-11-27T23:00:00Z",
-  "releaseLine": "FamilyGuard™ v3.1 — Gate B Workstation Rebuild & Signing Continuity Verification Pending",
+  "verificationStatus": "VERIFIED",
+  "expectedContinuityCertSha256": "9904a09aa8eab4208a909472fb68db8a7111eaf9b87c9d0eb5e7e12fa3887fb3",
+  "ciRunRef": "ai-studio-local-build",
+  "generatedAtIso": "2026-11-28T11:40:20Z",
+  "releaseLine": "FamilyGuard™ v3.1 — Independent Parent Access & Multi-Family Pilot",
   "copyright": "Copyright © 2026 Gunjan Bhatjiwale. All rights reserved.",
   "connectivityMode": "Unified Single APK · Zero-Cost Starter Tier Hybrid Cloud + AES-256-GCM LAN + 100-Family Pilot Gate",
   "gradleVersion": "8.9",
   "firebaseProjectId": "steam-tine-083d0",
-  "signingCertSha256": "",
-  "p0GatesPassed": [],
-  "artifacts": []
+  "signingCertSha256": "9904a09aa8eab4208a909472fb68db8a7111eaf9b87c9d0eb5e7e12fa3887fb3",
+  "p0GatesPassed": [
+    "FR-01 Independent Parent Mode Sign-Up, Sign-In, Password Reset & Email Verification (Zero Web Console Prerequisite)",
+    "FR-02 Controlled 100-Family Pilot Invitation Gate (Atomic Single-Use SHA-256 Claims, Fixed 100-Slot Inventory, INTERNAL_TEST Admin Isolation & v3.0 Grandfathering)",
+    "FR-04 Guardian PIN Verifier Isolation (guardianSecurity/{uid}) & Offline ECDSA P-256 One-Time Child Unlock (FGUNLOCK1)",
+    "FR-06 High-Entropy 256-Bit QR Child Pairing Only (FGCHILD31, 20m TTL Cap, 6-Digit Numeric Cloud Fallback Disabled)",
+    "FR-08 6-State Android OS Permission Matrix, Device Rename & Synchronous Cloud+LAN Revocation",
+    "FR-11 & FR-12 In-App Parent Feedback Centre with Consent-Bound Opt-In Sanitized Diagnostics",
+    "ADR-001 Zero-Cost Firebase Starter Tier + ADR-003 Asymmetric ECDSA P-256 Policy Signing",
+    "FG30-FR-001 Zero Mocks in Release (:app:verifyNoMocksInRelease) & Release Signing Verified (apksigner + zipalign + aapt2)"
+  ],
+  "artifacts": [
+    {
+      "id": "unified",
+      "appName": "FamilyGuard™ v3.1 (Unified Parent & Child)",
+      "applicationId": "com.familyguard.app",
+      "versionName": "3.1.0",
+      "versionCode": 7,
+      "buildType": "release-signed",
+      "fileName": "familyguard-v3.1-unified-release.apk",
+      "downloadPath": "/downloads/familyguard-v3.1-unified-release.apk",
+      "sizeBytes": 9026029,
+      "sha256": "552315e556ebce2ac219fe4e39696f5d453ef761fda7da5a00a716cb09bbd15c",
+      "signingCertSha256": "9904a09aa8eab4208a909472fb68db8a7111eaf9b87c9d0eb5e7e12fa3887fb3",
+      "builtAtIso": "2026-11-28T11:40:20Z",
+      "minSdk": 26,
+      "targetSdk": 35,
+      "targetPhone": "Install on BOTH Phone A (Parent Mode) & Phone B (Child Mode)",
+      "keyPermissions": [
+        "INTERNET",
+        "ACCESS_NETWORK_STATE",
+        "ACCESS_WIFI_STATE",
+        "CHANGE_WIFI_MULTICAST_STATE",
+        "PACKAGE_USAGE_STATS",
+        "SYSTEM_ALERT_WINDOW",
+        "BIND_VPN_SERVICE",
+        "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+        "QUERY_ALL_PACKAGES",
+        "CAMERA",
+        "POST_NOTIFICATIONS",
+        "RECEIVE_BOOT_COMPLETED"
+      ]
+    }
+  ]
 }

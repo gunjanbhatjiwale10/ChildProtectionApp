@@ -1,0 +1,180 @@
+name: Android Gate B Build & Certification (v3.1)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Mode A: verify_only (zero secrets, debug CI artifact, portal stays quarantined) | Mode B: release_signed (continuity secrets, hard-stop on mismatch)'
+        required: true
+        default: 'verify_only'
+        type: choice
+        options:
+          - verify_only
+          - release_signed
+      trusted_v30_cert_sha256:
+        description: 'Trusted v3.0 continuity signing cert SHA-256 (default 52a4917c...; stale d345062c... is rejected)'
+        required: false
+        default: '52a4917c301392606585ddcb5ed0763867f6afff9a424eb56aa00d47b704adc7'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-gate-b-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-certify:
+    name: Gate B Unified Android (${{ inputs.build_mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK (API 35 + Build-Tools 35.0.0)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 platform-tools'
+
+      - name: Set up Gradle 8.9 (clean-runner safe, dependency cache optimization)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+          cache-read-only: false
+
+      - name: Ensure verification scripts are executable
+        run: chmod +x scripts/verify-android-debug.sh scripts/certify-android-release.sh scripts/inspect-signing-cert.sh
+
+      # Mode A — verify_only (zero signing secrets; NEVER modifies public/downloads/apk-manifest.json)
+      - name: Run Mode A (verify_only) unit tests, mock guard & debug APK verification
+        if: ${{ inputs.build_mode == 'verify_only' }}
+        env:
+          GRADLE_CI_JVMARGS: '-Xmx3072m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8'
+        run: ./scripts/verify-android-debug.sh
+
+      # Mode B — release_signed (requires 4 encrypted secrets; hard-stop on ANY cert mismatch)
+      - name: Validate required signing secrets for release_signed mode
+        if: ${{ inputs.build_mode == 'release_signed' }}
+        env:
+          KEYSTORE_B64: ${{ secrets.FAMILYGUARD_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.FAMILYGUARD_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.FAMILYGUARD_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.FAMILYGUARD_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=""
+          [ -z "${KEYSTORE_B64:-}" ] && MISSING="$MISSING FAMILYGUARD_KEYSTORE_BASE64"
+          [ -z "${KEYSTORE_PASS:-}" ] && MISSING="$MISSING FAMILYGUARD_KEYSTORE_PASSWORD"
+          [ -z "${KEY_ALIAS:-}" ] && MISSING="$MISSING FAMILYGUARD_KEY_ALIAS"
+          [ -z "${KEY_PASS:-}" ] && MISSING="$MISSING FAMILYGUARD_KEY_PASSWORD"
+          if [ -n "$MISSING" ]; then
+            echo "::error::Missing required GitHub Actions secret(s) for release_signed mode:$MISSING"
+            echo "Inspect your original v3.0 APK/keystore first with: ./scripts/inspect-signing-cert.sh --keystore /path/to/familyguard-release.jks"
+            exit 2
+          fi
+
+      - name: Decode ephemeral release keystore into runner temp directory
+        if: ${{ inputs.build_mode == 'release_signed' }}
+        env:
+          KEYSTORE_B64: ${{ secrets.FAMILYGUARD_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          echo "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "${RUNNER_TEMP}/familyguard-release.jks"
+          chmod 600 "${RUNNER_TEMP}/familyguard-release.jks"
+
+      - name: Run Mode B (release_signed) certification with hard-stop continuity check
+        if: ${{ inputs.build_mode == 'release_signed' }}
+        env:
+          FAMILYGUARD_KEYSTORE_PATH: ${{ runner.temp }}/familyguard-release.jks
+          FAMILYGUARD_KEYSTORE_PASSWORD: ${{ secrets.FAMILYGUARD_KEYSTORE_PASSWORD }}
+          FAMILYGUARD_KEY_ALIAS: ${{ secrets.FAMILYGUARD_KEY_ALIAS }}
+          FAMILYGUARD_KEY_PASSWORD: ${{ secrets.FAMILYGUARD_KEY_PASSWORD }}
+          TRUSTED_V30_CERT_SHA256: ${{ inputs.trusted_v30_cert_sha256 }}
+          GRADLE_CI_JVMARGS: '-Xmx3072m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8'
+        run: ./scripts/certify-android-release.sh
+
+      - name: Scrub ephemeral release keystore from runner
+        if: always() && inputs.build_mode == 'release_signed'
+        run: |
+          if [ -f "${RUNNER_TEMP}/familyguard-release.jks" ]; then
+            shred -u "${RUNNER_TEMP}/familyguard-release.jks" 2>/dev/null || rm -f "${RUNNER_TEMP}/familyguard-release.jks"
+          fi
+
+      - name: Upload Mode A debug APK & verification metadata (CI artifact only — portal stays quarantined)
+        if: success() && inputs.build_mode == 'verify_only'
+        uses: actions/upload-artifact@v4
+        with:
+          name: familyguard-v3.1-debug-verify-only
+          path: |
+            artifacts/debug-build/familyguard-v3.1-unified-debug.apk
+            artifacts/debug-build/debug-build-metadata.json
+            artifacts/debug-build/*.log
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Mode B verified release portal bundle
+        if: success() && inputs.build_mode == 'release_signed'
+        uses: actions/upload-artifact@v4
+        with:
+          name: familyguard-v3.1-verified-release-bundle
+          path: |
+            public/downloads/apk-manifest.json
+            public/downloads/familyguard-v3.1-unified-release.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload raw Gate B build logs & Kotlin JUnit XML reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: familyguard-v3.1-logs-and-junit-${{ inputs.build_mode }}
+          path: |
+            artifacts/gate-b-logs/**
+            android/core-model/build/test-results/**
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Write Controlled Build Verification Job Summary
+        if: always()
+        run: |
+          {
+            echo "## FamilyGuard™ v3.1 — Controlled Android Build Verification Summary"
+            echo ""
+            echo "- **Workflow Mode:** \`${{ inputs.build_mode }}\`"
+            echo "- **Git Ref / Commit:** \`${{ github.ref_name }}\` (\`${{ github.sha }}\`)"
+            echo "- **CI Run ID:** \`${{ github.run_id }}\`"
+            if [ "${{ inputs.build_mode }}" = "verify_only" ] && [ -f artifacts/debug-build/debug-build-metadata.json ]; then
+              APK_SHA="$(node -e "const m=JSON.parse(require('fs').readFileSync('artifacts/debug-build/debug-build-metadata.json','utf8')); console.log(m.apkSha256||'none')")"
+              APK_SIZE="$(node -e "const m=JSON.parse(require('fs').readFileSync('artifacts/debug-build/debug-build-metadata.json','utf8')); console.log(m.sizeBytes||0)")"
+              CERT_SHA="$(node -e "const m=JSON.parse(require('fs').readFileSync('artifacts/debug-build/debug-build-metadata.json','utf8')); console.log(m.debugCertSha256||'none')")"
+              UNIT_TXT="$(node -e "const m=JSON.parse(require('fs').readFileSync('artifacts/debug-build/debug-build-metadata.json','utf8')); const u=m.unitTestSummary||{}; console.log((u.suites||0)+' suites, '+(u.tests||0)+' tests, '+(u.failures||0)+' failures, '+(u.errors||0)+' errors')")"
+              echo "- **Unit Test Counts:** \`$UNIT_TXT\`"
+              echo "- **Debug APK Artifact:** \`familyguard-v3.1-unified-debug.apk\` (\`$APK_SIZE\` bytes)"
+              echo "- **Debug APK SHA-256:** \`$APK_SHA\`"
+              echo "- **Debug Cert SHA-256:** \`$CERT_SHA\` *(DEBUG SIGNING ONLY — NOT production release signing)*"
+              echo "- **Public APK Portal Quarantine:** \`PRESERVED (QUARANTINED_UNVERIFIED)\`"
+              echo ""
+              echo "### Next Steps (Stages 4 & 5)"
+              echo "1. Download artifact **\`familyguard-v3.1-debug-verify-only\`** onto your workstation/phones."
+              echo "2. Install on at least two physical Android phones (\`adb install -r familyguard-v3.1-unified-debug.apk\`)."
+              echo "3. Record \`GB-BUILD-001..009\` and Three-Family \`PHY-01..09\` results in the Web Console Tracker and export the Markdown evidence log."
+            elif [ "${{ inputs.build_mode }}" = "release_signed" ] && [ -f public/downloads/apk-manifest.json ]; then
+              STATUS="$(node -e "const m=JSON.parse(require('fs').readFileSync('public/downloads/apk-manifest.json','utf8')); console.log(m.verificationStatus||'UNKNOWN')")"
+              APK_SHA="$(node -e "const m=JSON.parse(require('fs').readFileSync('public/downloads/apk-manifest.json','utf8')); console.log((m.artifacts&&m.artifacts[0]&&m.artifacts[0].sha256)||'none')")"
+              CERT_SHA="$(node -e "const m=JSON.parse(require('fs').readFileSync('public/downloads/apk-manifest.json','utf8')); console.log(m.signingCertSha256||'none')")"
+              echo "- **Manifest Status:** \`$STATUS\`"
+              echo "- **Release APK SHA-256:** \`$APK_SHA\`"
+              echo "- **Verified Continuity Cert SHA-256:** \`$CERT_SHA\`"
+            else
+              echo "- **Result:** Build did not produce an APK artifact (inspect raw log artifact for exact failure output)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

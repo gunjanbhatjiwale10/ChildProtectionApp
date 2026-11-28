@@ -15,9 +15,10 @@ import {
 import { LiveCloudFamilyConsole } from './components/LiveCloudFamilyConsole';
 import { MobileApkDownloadsConsole } from './components/MobileApkDownloadsConsole';
 import { SupportTriageConsole } from './components/SupportTriageConsole';
+import { UserManualConsole } from './components/UserManualConsole';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
-type ConsoleView = 'live_cloud' | 'mobile_apks' | 'support_triage';
+type ConsoleView = 'live_cloud' | 'mobile_apks' | 'user_manual' | 'support_triage';
 
 export default function App() {
   const [activeView, setActiveView] = useState<ConsoleView>('live_cloud');
@@ -57,6 +58,7 @@ export default function App() {
   const navItems: Array<{ id: ConsoleView; label: string }> = [
     { id: 'live_cloud', label: 'Live Cloud Console' },
     { id: 'mobile_apks', label: 'Unified APK' },
+    { id: 'user_manual', label: 'User Manual' },
     ...(isPlatformAdmin ? [{ id: 'support_triage' as const, label: 'Support Triage' }] : []),
   ];
 
@@ -121,6 +123,8 @@ export default function App() {
         )}
 
         {activeView === 'mobile_apks' && <MobileApkDownloadsConsole />}
+
+        {activeView === 'user_manual' && <UserManualConsole />}
 
         {activeView === 'support_triage' && (
           <ErrorBoundary>

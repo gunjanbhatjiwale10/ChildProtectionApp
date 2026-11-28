@@ -6,19 +6,21 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 
 private val FamilyGuardLightColorScheme = lightColorScheme(
-    primary = FamilyGuardColors.PrimaryNavy,
+    primary = FamilyGuardColors.AccentBlue,
     onPrimary = FamilyGuardColors.SurfaceWhite,
     primaryContainer = FamilyGuardColors.AccentBlueSubtle,
     onPrimaryContainer = FamilyGuardColors.PrimaryNavyDark,
-    secondary = FamilyGuardColors.AccentBlue,
+    secondary = FamilyGuardColors.PrimaryNavy,
     onSecondary = FamilyGuardColors.SurfaceWhite,
+    secondaryContainer = FamilyGuardColors.AccentBlueSubtle,
+    onSecondaryContainer = FamilyGuardColors.PrimaryNavyDark,
     background = FamilyGuardColors.NeutralBackground,
     onBackground = FamilyGuardColors.BodyText,
     surface = FamilyGuardColors.SurfaceWhite,
     onSurface = FamilyGuardColors.BodyText,
     surfaceVariant = FamilyGuardColors.NeutralBackground,
     onSurfaceVariant = FamilyGuardColors.SecondaryText,
-    outline = FamilyGuardColors.DividerBorder,
+    outline = FamilyGuardColors.MutedText,
     error = FamilyGuardColors.ErrorText,
     onError = FamilyGuardColors.SurfaceWhite
 )

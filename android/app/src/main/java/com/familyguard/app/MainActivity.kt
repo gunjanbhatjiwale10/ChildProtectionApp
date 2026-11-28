@@ -14,24 +14,27 @@ import com.familyguard.app.parent.ui.ParentAppRoot
 import com.familyguard.app.role.AppRole
 import com.familyguard.app.role.AppRoleStore
 import com.familyguard.app.role.RoleSelectionScreen
+import com.familyguard.core.theme.FamilyGuardTheme
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val roleStore = AppRoleStore.getInstance(this)
         setContent {
-            val activeRole by roleStore.role.collectAsState()
-            when (activeRole) {
-                AppRole.UNSELECTED -> RoleSelectionScreen(
-                    onSelectParent = { roleStore.selectRole(AppRole.PARENT) },
-                    onSelectChild = { roleStore.selectRole(AppRole.CHILD) }
-                )
-                AppRole.PARENT -> ParentAppRoot(
-                    onSwitchRole = { roleStore.resetRole() }
-                )
-                AppRole.CHILD -> ChildAppRoot(
-                    onSwitchRoleConfirmed = { roleStore.resetRole() }
-                )
+            FamilyGuardTheme {
+                val activeRole by roleStore.role.collectAsState()
+                when (activeRole) {
+                    AppRole.UNSELECTED -> RoleSelectionScreen(
+                        onSelectParent = { roleStore.selectRole(AppRole.PARENT) },
+                        onSelectChild = { roleStore.selectRole(AppRole.CHILD) }
+                    )
+                    AppRole.PARENT -> ParentAppRoot(
+                        onSwitchRole = { roleStore.resetRole() }
+                    )
+                    AppRole.CHILD -> ChildAppRoot(
+                        onSwitchRoleConfirmed = { roleStore.resetRole() }
+                    )
+                }
             }
         }
     }

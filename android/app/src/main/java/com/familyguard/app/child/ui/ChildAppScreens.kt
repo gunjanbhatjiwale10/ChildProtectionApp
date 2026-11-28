@@ -621,7 +621,7 @@ fun ChildPairingOnboardingScreen(
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
                     )
-                    OutlinedButton(
+                    Button(
                         onClick = { onManualPinPair(pinInput, childNameInput) },
                         enabled = pinInput.length == 6 && !isClaiming,
                         modifier = Modifier.fillMaxWidth()

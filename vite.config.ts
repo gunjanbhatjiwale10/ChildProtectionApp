@@ -12,6 +12,12 @@ function createDownloadsMiddleware(baseDir: string) {
     if (!safeName || safeName === '.' || safeName === '..') return next();
     const filePath = path.join(baseDir, safeName);
     if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      if (safeName.endsWith('.apk') || safeName.endsWith('.json')) {
+        res.statusCode = 404;
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.end(JSON.stringify({error: 'Download artifact not found', file: safeName}));
+        return;
+      }
       return next();
     }
     const stat = fs.statSync(filePath);
@@ -59,16 +65,11 @@ export default defineConfig(() => {
       },
     },
     server: {
-      // Allow AI Studio preview reverse-proxy hostnames (required in Vite 6+/8).
-      allowedHosts: true,
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
-    },
-    preview: {
-      allowedHosts: true,
     },
   };
 });

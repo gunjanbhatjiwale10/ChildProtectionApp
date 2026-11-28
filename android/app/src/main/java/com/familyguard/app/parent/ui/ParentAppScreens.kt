@@ -46,6 +46,7 @@ import com.familyguard.core.offline.ChildPairingPayload
 import com.familyguard.core.offline.ChildRosterReconciler
 import com.familyguard.core.offline.ChildUnlockTokenCodec
 import com.familyguard.core.offline.CloudSyncClient
+import com.familyguard.core.offline.DiagnosticScrubber
 import com.familyguard.core.offline.DomainRuleImportResult
 import com.familyguard.core.offline.FamilyGovernanceConstants
 import com.familyguard.core.offline.FeedbackCategory
@@ -131,6 +132,9 @@ fun ParentAppRoot(
     var accountDeletionFeedback by remember { mutableStateOf<String?>(null) }
     var isFeedbackBusy by remember { mutableStateOf(false) }
     var feedbackBanner by remember { mutableStateOf<String?>(null) }
+    var isGeneratingPairingQr by remember { mutableStateOf(false) }
+    var pairingStatusMessage by remember { mutableStateOf<String?>(null) }
+    var pairingStatusIsError by remember { mutableStateOf(false) }
 
     val notifLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -736,29 +740,48 @@ fun ParentAppRoot(
     }
 
     fun issueCloudChildPairingSession() {
-        val cloud = stateStore.state.value.parentCloudSession
+        val snap = stateStore.state.value
+        val cloud = snap.parentCloudSession
         if (cloud == null) {
-            stateStore.setSyncStatus("Sign in with Guardian Email/Password above to issue a 15-min single-use Child pairing QR.", isError = true)
+            val msg = "Sign in with Guardian Email/Password above to issue a 15-min single-use Child pairing QR."
+            pairingStatusMessage = msg
+            pairingStatusIsError = true
+            stateStore.setSyncStatus(msg, isError = true)
             return
         }
+        val activeChild = snap.activeChild
         scope.launch {
-            isSyncing = true
+            isGeneratingPairingQr = true
+            pairingStatusMessage = "Generating 15-min single-use Child pairing QR..."
+            pairingStatusIsError = false
             try {
                 val res = CloudSyncClient.createPairingSession(
                     parentSession = cloud,
-                    childId = stateStore.state.value.childId,
-                    childName = stateStore.state.value.childName
+                    childId = activeChild.childId,
+                    childName = activeChild.displayName,
+                    ageBand = activeChild.ageBand,
+                    policySnapshot = activeChild.policy,
+                    avatarId = activeChild.avatarId
                 )
                 res.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
                 val payload = res.payload
                 if (res.success && payload != null) {
                     stateStore.setActiveChildPairingPayload(payload)
+                    pairingStatusMessage = res.message
+                    pairingStatusIsError = false
                     stateStore.setSyncStatus(res.message)
                 } else {
+                    pairingStatusMessage = res.message.ifBlank { "Unable to generate pairing QR. Please try again." }
+                    pairingStatusIsError = true
                     stateStore.setSyncStatus(res.message, isError = true)
                 }
+            } catch (t: Throwable) {
+                val msg = "Unable to generate pairing QR (${t.message ?: "unexpected error"})"
+                pairingStatusMessage = msg
+                pairingStatusIsError = true
+                stateStore.setSyncStatus(msg, isError = true)
             } finally {
-                isSyncing = false
+                isGeneratingPairingQr = false
             }
         }
     }
@@ -767,15 +790,17 @@ fun ParentAppRoot(
         val cloud = stateStore.state.value.parentCloudSession
         val activePair = stateStore.state.value.activeChildPairingPayload ?: return
         scope.launch {
-            isSyncing = true
+            isGeneratingPairingQr = true
             try {
                 if (cloud != null) {
                     val res = CloudSyncClient.cancelPairingSession(cloud, activePair.sessionId)
+                    pairingStatusMessage = res.message
+                    pairingStatusIsError = !res.success
                     stateStore.setSyncStatus(res.message, isError = !res.success)
                 }
                 stateStore.setActiveChildPairingPayload(null)
             } finally {
-                isSyncing = false
+                isGeneratingPairingQr = false
             }
         }
     }
@@ -1092,6 +1117,9 @@ fun ParentAppRoot(
                             discoveredPeers = discoveredPeers,
                             isDiscovering = isDiscovering,
                             isSyncing = isSyncing,
+                            isGeneratingPairingQr = isGeneratingPairingQr,
+                            pairingStatusMessage = pairingStatusMessage,
+                            pairingStatusIsError = pairingStatusIsError,
                             isAuthBusy = isAuthBusy,
                             inAppAuthMessage = inAppAuthMessage,
                             awaitingEmailVerification = pendingAuthResult != null,
@@ -1562,7 +1590,7 @@ private fun GuardianOnboardingScreen(
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.AccentBlue)
                         ) {
-                            Text("Complete Guardian Onboarding", fontWeight = FontWeight.Bold, color = Color.White)
+                            Text("Complete Guardian Onboarding", fontWeight = FontWeight.Bold)
                         }
 
                         OutlinedButton(
@@ -2190,6 +2218,9 @@ private fun ParentDevicesScreen(
     discoveredPeers: List<DiscoveredChildPeer>,
     isDiscovering: Boolean,
     isSyncing: Boolean,
+    isGeneratingPairingQr: Boolean,
+    pairingStatusMessage: String?,
+    pairingStatusIsError: Boolean,
     isAuthBusy: Boolean,
     inAppAuthMessage: String?,
     awaitingEmailVerification: Boolean,
@@ -2261,15 +2292,34 @@ private fun ParentDevicesScreen(
                         )
                         Button(
                             onClick = onIssueCloudChildPairing,
-                            enabled = !isSyncing,
+                            enabled = !isGeneratingPairingQr,
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.AccentBlue)
                         ) {
-                            Text("Generate 15-Min Single-Use Child Pairing QR (FGCHILD31)")
+                            if (isGeneratingPairingQr) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Generating 15-Min Child Pairing QR...")
+                            } else {
+                                Text("Generate 15-Min Single-Use Child Pairing QR (FGCHILD31)")
+                            }
                         }
 
-                        if (cloudChildPair != null && cloudChildQrBmp != null) {
+                        if (!pairingStatusMessage.isNullOrBlank()) {
+                            Text(
+                                text = pairingStatusMessage,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (pairingStatusIsError) FamilyGuardColors.ErrorText else FamilyGuardColors.StatusEnforcedText
+                            )
+                        }
+
+                        if (cloudChildPair != null) {
                             val remainingMin = ((cloudChildPair.expiresAtMillis - System.currentTimeMillis()).coerceAtLeast(0L) / 60_000L)
                             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                             Column(
@@ -2278,7 +2328,7 @@ private fun ParentDevicesScreen(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = "Single-Use Child Pairing QR (${remainingMin}m remaining)",
+                                    text = "Single-Use Child Pairing QR for ${cloudChildPair.childName} (${remainingMin}m remaining)",
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = FamilyGuardColors.PrimaryNavy
@@ -2288,28 +2338,37 @@ private fun ParentDevicesScreen(
                                     fontSize = 11.sp,
                                     color = FamilyGuardColors.SecondaryText
                                 )
-                                Box(
-                                    modifier = Modifier
-                                        .size(210.dp)
-                                        .border(2.dp, FamilyGuardColors.AccentBlue, RoundedCornerShape(12.dp))
-                                        .padding(8.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Image(
-                                        bitmap = cloudChildQrBmp.asImageBitmap(),
-                                        contentDescription = "Isolated Child Cloud Pairing QR",
-                                        modifier = Modifier.fillMaxSize()
+                                if (cloudChildQrBmp != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(210.dp)
+                                            .border(2.dp, FamilyGuardColors.AccentBlue, RoundedCornerShape(12.dp))
+                                            .padding(8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Image(
+                                            bitmap = cloudChildQrBmp.asImageBitmap(),
+                                            contentDescription = "Isolated Child Cloud Pairing QR",
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                } else {
+                                    Text(
+                                        text = "QR bitmap could not be rendered — use Copy FGCHILD31 Token below to paste on the Child phone.",
+                                        fontSize = 11.sp,
+                                        color = FamilyGuardColors.ErrorText
                                     )
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedButton(
-                                        onClick = { clipboard.setText(AnnotatedString(cloudChildQrStr!!)) }
+                                        onClick = { cloudChildQrStr?.let { clipboard.setText(AnnotatedString(it)) } },
+                                        enabled = !cloudChildQrStr.isNullOrBlank()
                                     ) {
                                         Text("Copy FGCHILD31 Token", fontSize = 12.sp)
                                     }
                                     OutlinedButton(
                                         onClick = onCancelCloudChildPairing,
-                                        enabled = !isSyncing
+                                        enabled = !isGeneratingPairingQr
                                     ) {
                                         Text("Cancel Session", fontSize = 12.sp, color = FamilyGuardColors.ErrorText)
                                     }
@@ -2400,6 +2459,12 @@ private fun ParentDevicesScreen(
                             onValueChange = { pilotInviteCode = it.uppercase() },
                             label = { Text("Pilot Invitation Code (new families only)") },
                             placeholder = { Text("FG31-XXXX-XXXX-XXXX") },
+                            supportingText = {
+                                Text(
+                                    text = "Issued by the pilot coordinator (generated via scripts/generate-pilot-invitations.mjs & seeded in Firestore pilotInvitations). Existing v3.0 families & allowlisted Platform Admins leave blank.",
+                                    fontSize = 11.sp
+                                )
+                            },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -2407,14 +2472,16 @@ private fun ParentDevicesScreen(
                             Button(
                                 onClick = { onInAppAuth(authEmail, authPassword, false, pilotInviteCode) },
                                 enabled = authEmail.contains("@") && authPassword.length >= 6 && !isAuthBusy,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.AccentBlue)
                             ) {
                                 Text(if (isAuthBusy) "Working..." else "Sign In", fontSize = 12.sp)
                             }
-                            OutlinedButton(
+                            Button(
                                 onClick = { onInAppAuth(authEmail, authPassword, true, pilotInviteCode) },
                                 enabled = authEmail.contains("@") && authPassword.length >= 6 && !isAuthBusy,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.AccentBlue)
                             ) {
                                 Text("Create Account", fontSize = 12.sp)
                             }
@@ -3320,7 +3387,7 @@ private fun ParentRulesScreen(
                             modifier = Modifier.weight(1f),
                             singleLine = true
                         )
-                        OutlinedButton(
+                        Button(
                             onClick = {
                                 onAddAllowedDomain(domainAllowInput)
                                 domainAllowInput = ""

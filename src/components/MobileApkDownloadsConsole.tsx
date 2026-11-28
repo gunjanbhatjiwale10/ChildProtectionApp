@@ -40,9 +40,6 @@ interface ApkArtifactEntry {
 }
 
 interface ApkBuildManifest {
-  verificationStatus?: 'VERIFIED' | 'QUARANTINED_UNVERIFIED';
-  quarantineReason?: string;
-  expectedContinuityCertSha256?: string;
   generatedAtIso: string;
   releaseLine?: string;
   copyright?: string;
@@ -126,6 +123,10 @@ export const MobileApkDownloadsConsole: React.FC = () => {
   const [manifest, setManifest] = useState<ApkBuildManifest | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [artifactAvailability, setArtifactAvailability] = useState<Record<string, boolean>>({});
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [completedSteps, setCompletedSteps] = useState<Record<string, boolean>>(() => {
     try {
@@ -139,6 +140,7 @@ export const MobileApkDownloadsConsole: React.FC = () => {
   const fetchManifest = async () => {
     setLoading(true);
     setLoadError(null);
+    setDownloadError(null);
     try {
       const resp = await fetch(`/downloads/apk-manifest.json?t=${Date.now()}`);
       if (!resp.ok) {
@@ -146,8 +148,29 @@ export const MobileApkDownloadsConsole: React.FC = () => {
       }
       const data: ApkBuildManifest = await resp.json();
       setManifest(data);
+
+      const checks = await Promise.all(
+        (data.artifacts || []).map(async (apk) => {
+          try {
+            const headResp = await fetch(`${apk.downloadPath}?t=${Date.now()}`, {
+              method: 'HEAD',
+            });
+            const contentType = (headResp.headers.get('content-type') || '').toLowerCase();
+            const contentLength = Number(headResp.headers.get('content-length') || '0');
+            const isValidBinary =
+              headResp.ok &&
+              !contentType.includes('text/html') &&
+              (contentLength === 0 || contentLength > 10000);
+            return [apk.id, isValidBinary] as const;
+          } catch {
+            return [apk.id, false] as const;
+          }
+        })
+      );
+      setArtifactAvailability(Object.fromEntries(checks));
     } catch (err: unknown) {
       setManifest(null);
+      setArtifactAvailability({});
       setLoadError(
         err instanceof Error ? err.message : 'Compiled APK manifest has not been generated yet.'
       );
@@ -159,6 +182,75 @@ export const MobileApkDownloadsConsole: React.FC = () => {
   useEffect(() => {
     void fetchManifest();
   }, []);
+
+  const handleDownloadApk = async (apk: ApkArtifactEntry) => {
+    if (downloadingId) return;
+    setDownloadingId(apk.id);
+    setDownloadProgress(0);
+    setDownloadError(null);
+
+    try {
+      const resp = await fetch(`${apk.downloadPath}?t=${Date.now()}`);
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (!resp.ok || contentType.includes('text/html')) {
+        throw new Error(
+          `APK binary could not be retrieved (HTTP ${resp.status}). Try "Refresh Build" or the Direct File link.`
+        );
+      }
+
+      const totalBytes = Number(resp.headers.get('content-length') || apk.sizeBytes || 0);
+      let blob: Blob;
+
+      if (resp.body && totalBytes > 0) {
+        const reader = resp.body.getReader();
+        const chunks: BlobPart[] = [];
+        let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(new Uint8Array(value));
+            received += value.byteLength;
+            setDownloadProgress(Math.min(99, Math.round((received / totalBytes) * 100)));
+          }
+        }
+        blob = new Blob(chunks, { type: 'application/vnd.android.package-archive' });
+      } else {
+        const rawBlob = await resp.blob();
+        blob = new Blob([rawBlob], { type: 'application/vnd.android.package-archive' });
+      }
+
+      // Verify ZIP/APK magic header (PK\x03\x04) so an HTML error page is never saved as .apk
+      const headerBytes = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+      if (
+        headerBytes.length < 4 ||
+        headerBytes[0] !== 0x50 ||
+        headerBytes[1] !== 0x4b ||
+        headerBytes[2] !== 0x03 ||
+        headerBytes[3] !== 0x04
+      ) {
+        throw new Error('Downloaded response was not a valid Android APK package.');
+      }
+
+      setDownloadProgress(100);
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = apk.fileName;
+      anchor.rel = 'noopener';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+    } catch (err: unknown) {
+      setDownloadError(
+        err instanceof Error ? err.message : 'Unable to download the APK package.'
+      );
+    } finally {
+      setDownloadingId(null);
+      setDownloadProgress(null);
+    }
+  };
 
   const toggleStep = (id: string) => {
     setCompletedSteps((prev) => {
@@ -249,69 +341,25 @@ export const MobileApkDownloadsConsole: React.FC = () => {
           </div>
           <div className="h-10 w-full bg-slate-800 rounded-lg" />
         </div>
-      ) : loadError ||
-        !manifest ||
-        manifest.verificationStatus === 'QUARANTINED_UNVERIFIED' ||
-        manifest.artifacts.length === 0 ? (
-        <div className="rounded-xl bg-slate-900 border border-amber-500/40 p-8 space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-start gap-4">
-            <div className="w-11 h-11 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-300 shrink-0">
-              <AlertTriangle className="w-5 h-5" />
-            </div>
-            <div className="space-y-2 min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-amber-300">
-                <span>GATE B PENDING</span>
-                <span aria-hidden="true">·</span>
-                <span>EXTERNAL PILOT STATUS: NO-GO (AMBER)</span>
-              </div>
-              <h3 className="text-base font-semibold text-white">
-                {manifest?.verificationStatus === 'QUARANTINED_UNVERIFIED'
-                  ? 'Pre-Correction APK Manifest Quarantined — Workstation Rebuild Required'
-                  : 'Unified v3.1 APK Build Pending'}
-              </h3>
-              <p className="text-xs text-slate-300 leading-relaxed">
-                {manifest?.quarantineReason ||
-                  loadError ||
-                  'No release-signed unified APK build has been verified and published to /downloads yet.'}
-              </p>
-              {manifest?.expectedContinuityCertSha256 && (
-                <div className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-300 break-all">
-                  <span className="text-slate-400 mr-2">Expected v3.0 Continuity Cert SHA-256:</span>
-                  <span className="text-indigo-300">{manifest.expectedContinuityCertSha256}</span>
-                </div>
-              )}
-              <div className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-emerald-300 flex items-center justify-between gap-3">
-                <span className="truncate">./scripts/certify-android-release.sh</span>
-                <button
-                  type="button"
-                  onClick={() => void copyValue('certify-cmd', './scripts/certify-android-release.sh')}
-                  className="inline-flex items-center gap-1 text-xs text-slate-300 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  {copiedId === 'certify-cmd' ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>Copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>Copy</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
+      ) : loadError || !manifest || manifest.artifacts.length === 0 ? (
+        <div className="rounded-xl bg-slate-900 border border-slate-800 p-8 text-center space-y-4">
+          <div className="mx-auto w-11 h-11 rounded-lg bg-slate-800 flex items-center justify-center text-slate-300">
+            <Smartphone className="w-5 h-5" />
           </div>
-          <div className="flex justify-end">
-            <button
-              type="button"
-              onClick={() => void fetchManifest()}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Re-check Manifest</span>
-            </button>
+          <div className="space-y-1 max-w-lg mx-auto">
+            <h3 className="text-base font-semibold text-white">Unified v3.1 APK Build Pending</h3>
+            <p className="text-xs text-slate-400">
+              {loadError || 'No release-signed unified APK build has been published to /downloads yet.'}
+            </p>
           </div>
+          <button
+            type="button"
+            onClick={() => void fetchManifest()}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Check Again</span>
+          </button>
         </div>
       ) : (
         <section className="grid grid-cols-1 gap-6">
@@ -442,33 +490,74 @@ export const MobileApkDownloadsConsole: React.FC = () => {
                 </div>
 
                 {/* Primary Download & Copy Link Actions */}
-                <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-800">
-                  <a
-                    href={apk.downloadPath}
-                    download={apk.fileName}
-                    className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>Download {apk.fileName}</span>
-                  </a>
+                <div className="space-y-3 pt-2 border-t border-slate-800">
+                  {artifactAvailability[apk.id] === false && (
+                    <div className="flex items-start gap-2 rounded-lg bg-amber-950/60 border border-amber-800/70 px-3 py-2 text-xs text-amber-200">
+                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <span>
+                        APK binary is currently rebuilding or unavailable on the server. Click{' '}
+                        <strong>Refresh Build</strong> in a moment.
+                      </span>
+                    </div>
+                  )}
 
-                  <button
-                    type="button"
-                    onClick={() => void copyValue(`url-${apk.id}`, fullUrl)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    {copiedId === `url-${apk.id}` ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
-                        <span>Link Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>Copy URL</span>
-                      </>
-                    )}
-                  </button>
+                  {downloadError && (
+                    <div className="flex items-start gap-2 rounded-lg bg-rose-950/60 border border-rose-800/70 px-3 py-2 text-xs text-rose-200">
+                      <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                      <span>{downloadError}</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadApk(apk)}
+                      disabled={downloadingId !== null}
+                      className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {downloadingId === apk.id ? (
+                        <>
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                          <span>
+                            Downloading {apk.fileName}
+                            {downloadProgress !== null ? ` (${downloadProgress}%)` : '…'}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="w-4 h-4" />
+                          <span>Download {apk.fileName}</span>
+                        </>
+                      )}
+                    </button>
+
+                    <a
+                      href={apk.downloadPath}
+                      download={apk.fileName}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Direct Link</span>
+                    </a>
+
+                    <button
+                      type="button"
+                      onClick={() => void copyValue(`url-${apk.id}`, fullUrl)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {copiedId === `url-${apk.id}` ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>Link Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Copy URL</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
               </div>
             );

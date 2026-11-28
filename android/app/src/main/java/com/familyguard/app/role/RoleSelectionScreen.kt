@@ -134,9 +134,12 @@ fun RoleSelectionScreen(
                         Button(
                             onClick = onSelectParent,
                             modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.PrimaryNavy)
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = FamilyGuardColors.AccentBlue,
+                                contentColor = Color.White
+                            )
                         ) {
-                            Text("Continue as Parent / Guardian")
+                            Text("Continue as Parent / Guardian", fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -188,11 +191,15 @@ fun RoleSelectionScreen(
                             color = FamilyGuardColors.BodyText,
                             lineHeight = 19.sp
                         )
-                        OutlinedButton(
+                        Button(
                             onClick = onSelectChild,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = FamilyGuardColors.AccentBlue,
+                                contentColor = Color.White
+                            )
                         ) {
-                            Text("Continue as Child Device", color = FamilyGuardColors.StatusEnforcedText, fontWeight = FontWeight.Bold)
+                            Text("Continue as Child Device", fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
