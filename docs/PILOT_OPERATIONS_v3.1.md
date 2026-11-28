@@ -70,12 +70,15 @@ Client code **cannot** list, create, edit, or delete `/platformAdmin/{uid}` docu
 ### Step-by-Step Fixed 100-Slot Provisioning Procedure (Firebase Console)
 
 1. **Generate 100 High-Entropy Codes Offline (Never Commit to Git / Never Store Plaintext in Firestore):**
-   - On a secured operator workstation, generate **100** unique codes using alphabet `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` in format `FG31-XXXX-XXXX-XXXX` (60 bits of entropy each).
-   - For each code `i = 1..100`:
+   - On a secured operator workstation, run the zero-dependency offline generator targeting an external directory outside the repository:
+     ```bash
+     node scripts/generate-pilot-invitations.mjs --out-dir /secure/offline/fg31-pilot --count 100 --cohort pilot-wave-1 --ttl-days 90
+     ```
+   - The script generates **100** unique codes using alphabet `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` in format `FG31-XXXX-XXXX-XXXX` (60 bits of entropy each), computing exact byte-for-byte hash parity with `src/firebase.ts` and `PilotInvitationClaimHelper.kt`:
      - Normalize: `normalized = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')`
      - Hash: `codeHash = SHA-256("FG31_PILOT_INVITE:" + normalized)` (64 lowercase hex characters)
      - Deterministic Document ID: `docId = "inv_" + codeHash.slice(0, 24)`
-   - Save the plaintext code mapping (`slotNumber, docId, plaintextCode, cohortLabel, expiresAtIso`) **once** into an encrypted private operator distribution sheet. **Never** write plaintext codes into Firestore, source control, logs, or APK assets.
+   - Store `pilot-invitations-PRIVATE-distribution.csv` **once** inside an encrypted private operator vault. **Never** write plaintext codes into Firestore, source control, logs, or APK assets.
 2. **Seed Exactly 100 Documents in Firebase Console → Firestore Database (`ai-studio-parentalcontrolp-f972d27d-393b-4202-87ed-02bb6b8b2899`):**
    - Under top-level collection `pilotInvitations`, create exactly 100 documents (`slotNumber` `1` through `100`) using each derived `docId` and the exact schema below:
      ```json

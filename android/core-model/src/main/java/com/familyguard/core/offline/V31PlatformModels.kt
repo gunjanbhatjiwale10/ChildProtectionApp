@@ -156,6 +156,9 @@ object ChildAgeBand {
 
     fun requireValidOrNull(raw: String?): String? =
         raw?.trim()?.uppercase()?.takeIf { it in VALID_AGE_BANDS }
+
+    fun fromWire(raw: String?): String =
+        requireValidOrNull(raw) ?: AGE_9_TO_12
 }
 
 /**
@@ -165,6 +168,10 @@ object FamilyGovernanceConstants {
     const val ROLE_PRIMARY_GUARDIAN = "PRIMARY_GUARDIAN"
     const val ROLE_GUARDIAN = "GUARDIAN"
     const val ROLE_READ_ONLY_GUARDIAN = "READ_ONLY_GUARDIAN"
+    const val ROLE_READ_ONLY = ROLE_READ_ONLY_GUARDIAN
+
+    const val MEMBER_ACTIVE = "ACTIVE"
+    const val MEMBER_REVOKED = "REVOKED"
 
     const val FAMILY_ACTIVE = "ACTIVE"
     const val FAMILY_SUSPENDED = "SUSPENDED"

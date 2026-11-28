@@ -101,7 +101,7 @@ object ChildRosterReconciler {
             ChildAgeBand.UNDER_9 -> AgePreset(60, "20:00", "07:00", "21:00", "08:00", mapOf("GAMES" to 20, "SOCIAL" to 0, "ENTERTAINMENT" to 30, "EDUCATION" to 60))
             ChildAgeBand.AGE_13_TO_15 -> AgePreset(180, "22:00", "06:30", "23:00", "08:00", mapOf("GAMES" to 60, "SOCIAL" to 45, "ENTERTAINMENT" to 60, "EDUCATION" to 180))
             ChildAgeBand.AGE_16_PLUS -> AgePreset(240, "23:00", "06:30", "23:30", "08:30", mapOf("GAMES" to 90, "SOCIAL" to 90, "ENTERTAINMENT" to 90, "EDUCATION" to 240))
-            ChildAgeBand.AGE_9_TO_12 -> AgePreset(120, "21:00", "07:00", "22:00", "08:00", mapOf("GAMES" to 45, "SOCIAL" to 20, "ENTERTAINMENT" to 45, "EDUCATION" to 120))
+            else -> AgePreset(120, "21:00", "07:00", "22:00", "08:00", mapOf("GAMES" to 45, "SOCIAL" to 20, "ENTERTAINMENT" to 45, "EDUCATION" to 120))
         }
         return OfflinePolicySnapshot(
             version = 1,

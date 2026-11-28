@@ -736,7 +736,7 @@ object CloudSyncClient {
                 .put("policyVersion", intVal(1))
                 .put("dailyTotalLimitMinutes", intVal(initialPolicy.dailyTotalLimitMinutes.coerceIn(15, 720)))
                 .put("instantLockActive", boolVal(initialPolicy.instantLockActive))
-                .put("instantLockReason", strVal(initialPolicy.instantLockReason.take(120)))
+                .put("instantLockReason", strVal((initialPolicy.instantLockReason ?: "").take(120)))
                 .put("bedtimeEnabled", boolVal(initialPolicy.bedtimeEnabled))
                 .put("bedtimeWeekdayStart", strVal(initialPolicy.bedtimeWeekdayStart))
                 .put("bedtimeWeekdayEnd", strVal(initialPolicy.bedtimeWeekdayEnd))
@@ -1623,7 +1623,7 @@ object CloudSyncClient {
             return@withContext ChildCreateCloudResult(false, message = "Child name cannot be empty.")
         }
         val safeChildId = ChildRosterReconciler.buildIdempotentChildId(childId)
-        val validAgeBand = ChildAgeBand.fromWire(ageBand).wireValue
+        val validAgeBand = ChildAgeBand.fromWire(ageBand)
         val safeAvatar = avatarId.trim().take(40).ifBlank { "avatar_default" }
         try {
             var active = ensureFreshParentSession(parentSession)
@@ -1683,7 +1683,7 @@ object CloudSyncClient {
                 .put("ownerUid", strVal(active.ownerUid))
                 .put("childId", strVal(safeChildId))
                 .put("version", intVal(signed.version))
-                .put("summary", strVal("Initial child profile ($validAgeBand, ${signed.dailyTotalLimitMinutes}m/day)").take(200))
+                .put("summary", strVal("Initial child profile ($validAgeBand, ${signed.dailyTotalLimitMinutes}m/day)".take(200)))
                 .put("publishedByActor", strVal("PARENT_ANDROID"))
                 .put("rollbackFromVersion", intVal(0))
                 .put("policyChecksum", strVal(signed.policyChecksum.take(64)))
@@ -1735,7 +1735,7 @@ object CloudSyncClient {
 
             if (code in 200..299) {
                 runCatching {
-                    pushAuditLog(
+                    pushAuditEntry(
                         session = active.toLegacyCloudSession(),
                         entry = OfflineAuditEntry(
                             id = "child_create_$safeChildId",
@@ -1818,7 +1818,7 @@ object CloudSyncClient {
                     refreshToken = res.refreshedRefreshToken ?: parentSession.refreshToken,
                     idTokenExpiresAtMs = if (res.refreshedExpiresAtMs > 0L) res.refreshedExpiresAtMs else parentSession.idTokenExpiresAtMs
                 )
-                pushAuditLog(
+                pushAuditEntry(
                     session = active.toLegacyCloudSession(),
                     entry = OfflineAuditEntry(
                         id = "child_${nextStatus.lowercase()}_${childId}_${System.currentTimeMillis() / 1000}",
@@ -1914,7 +1914,7 @@ object CloudSyncClient {
         val childId = docObj.optString("name", "").substringAfterLast('/').trim()
         if (childId.isBlank()) return null
         val displayName = fsString(fields, "displayName")?.takeIf { it.isNotBlank() } ?: "Child"
-        val ageBand = ChildAgeBand.fromWire(fsString(fields, "ageBand")).wireValue
+        val ageBand = ChildAgeBand.fromWire(fsString(fields, "ageBand"))
         val avatarId = fsString(fields, "avatarId")?.takeIf { it.isNotBlank() } ?: "avatar_default"
         val rawStatus = fsString(fields, "status") ?: FamilyGovernanceConstants.CHILD_ACTIVE
         val status = if (rawStatus == FamilyGovernanceConstants.CHILD_ARCHIVED) {
@@ -2856,7 +2856,7 @@ object CloudSyncClient {
         val maskPaths = JSONArray().put("deletionCheckpoint")
         val transforms = JSONArray().put(serverTimeTransform("updatedAt"))
         if (setClosingStatus) {
-            fields.put("status", strVal(V31Statuses.FAMILY_CLOSING))
+            fields.put("status", strVal(FamilyGovernanceConstants.FAMILY_CLOSING))
             maskPaths.put("status")
             transforms.put(serverTimeTransform("closingInitiatedAt"))
         }
@@ -2925,12 +2925,12 @@ object CloudSyncClient {
             val (lockCode, lockBody) = updateFamilyDeletionCheckpoint(
                 active = active,
                 checkpoint = lastCheckpoint,
-                setClosingStatus = existingStatus != V31Statuses.FAMILY_CLOSING
+                setClosingStatus = existingStatus != FamilyGovernanceConstants.FAMILY_CLOSING
             )
             if (lockCode !in 200..299) {
                 return@withContext FamilyDeletionResult(
                     success = false,
-                    closingLockApplied = existingStatus == V31Statuses.FAMILY_CLOSING,
+                    closingLockApplied = existingStatus == FamilyGovernanceConstants.FAMILY_CLOSING,
                     resumable = true,
                     lastCheckpoint = lastCheckpoint,
                     statusCode = lockCode,
@@ -3664,11 +3664,11 @@ object CloudSyncClient {
 
             var resolvedFamilyOwnerUid = active.ownerUid
             runCatching {
-                val famUrl = URL(docUrl(active.projectId, active.databaseId, "families/${active.familyId}"))
-                val (fCode, fBody) = executeRequest(famUrl, "GET", active.idToken)
+                val famUrl = URL("${baseUrl(active.projectId, active.databaseId)}/families/${active.familyId}")
+                val (fCode, fBody) = executeRequest(famUrl, "GET", active.idToken, null)
                 if (fCode in 200..299) {
                     val fFields = JSONObject(fBody).optJSONObject("fields")
-                    val docOwner = extractStr(fFields, "ownerUid")
+                    val docOwner = fsString(fFields, "ownerUid") ?: ""
                     if (docOwner.isNotBlank()) resolvedFamilyOwnerUid = docOwner
                 }
             }
@@ -3905,7 +3905,7 @@ object CloudSyncClient {
                 message = "Only GUARDIAN or READ_ONLY_GUARDIAN roles can be invited."
             )
         }
-        val active = ensureFreshParentToken(session)
+        val active = ensureFreshParentSession(session)
         val clampedTtl = ttlMillis.coerceIn(5 * 60_000L, GuardianInvitePayload.MAX_TTL_MILLIS - 60_000L)
         val nowMs = System.currentTimeMillis()
         val expiresAtMs = nowMs + clampedTtl
@@ -4137,7 +4137,7 @@ object CloudSyncClient {
         pageSize: Int = 25,
         maxPages: Int = 10
     ): GuardianMembersFetchResult = withContext(Dispatchers.IO) {
-        val active = ensureFreshParentToken(session)
+        val active = ensureFreshParentSession(session)
         try {
             val clampedSize = pageSize.coerceIn(1, 100)
             val all = mutableListOf<CloudGuardianMember>()
@@ -4194,7 +4194,7 @@ object CloudSyncClient {
         pageSize: Int = 25,
         maxPages: Int = 10
     ): GuardianInvitationsFetchResult = withContext(Dispatchers.IO) {
-        val active = ensureFreshParentToken(session)
+        val active = ensureFreshParentSession(session)
         try {
             val clampedSize = pageSize.coerceIn(1, 100)
             val all = mutableListOf<CloudGuardianInvitation>()
@@ -4256,7 +4256,7 @@ object CloudSyncClient {
         if (!GuardianRoleCapabilities.isValidSecondaryRole(newRole)) {
             return@withContext CloudSyncResult(false, message = "Invalid secondary guardian role: $newRole")
         }
-        val active = ensureFreshParentToken(session)
+        val active = ensureFreshParentSession(session)
         try {
             val memberPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}/members/$targetMemberUid")
             val auditId = "audit_${System.currentTimeMillis()}_${OfflineCryptoHelper.generateSecretHex(4)}"
@@ -4317,7 +4317,7 @@ object CloudSyncClient {
         session: ParentCloudSession,
         targetMemberUid: String
     ): CloudSyncResult = withContext(Dispatchers.IO) {
-        val active = ensureFreshParentToken(session)
+        val active = ensureFreshParentSession(session)
         try {
             val memberPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}/members/$targetMemberUid")
             val auditId = "audit_${System.currentTimeMillis()}_${OfflineCryptoHelper.generateSecretHex(4)}"
@@ -4382,7 +4382,7 @@ object CloudSyncClient {
         session: ParentCloudSession,
         inviteId: String
     ): CloudSyncResult = withContext(Dispatchers.IO) {
-        val active = ensureFreshParentToken(session)
+        val active = ensureFreshParentSession(session)
         try {
             val invPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}/guardianInvitations/$inviteId")
             val auditId = "audit_${System.currentTimeMillis()}_${OfflineCryptoHelper.generateSecretHex(4)}"
@@ -4448,7 +4448,7 @@ object CloudSyncClient {
         session: ParentCloudSession,
         currentGuardianUid: String
     ): GuardianMembershipVerifyResult = withContext(Dispatchers.IO) {
-        val active = ensureFreshParentToken(session)
+        val active = ensureFreshParentSession(session)
         try {
             val memberUrl = URL("${baseUrl(active.projectId, active.databaseId)}/families/${active.familyId}/members/$currentGuardianUid")
             val (code, body) = executeRequest(memberUrl, "GET", active.idToken, null)

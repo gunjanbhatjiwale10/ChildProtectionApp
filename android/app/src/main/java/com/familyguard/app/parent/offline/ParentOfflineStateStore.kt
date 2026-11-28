@@ -913,7 +913,7 @@ class ParentOfflineStateStore private constructor(context: Context) {
     @Synchronized
     fun addChildProfile(name: String, ageBand: String): ManagedChildEntry? {
         val clean = name.trim().take(60).ifBlank { return null }
-        val validBand = ChildAgeBand.fromWire(ageBand).wireValue
+        val validBand = ChildAgeBand.fromWire(ageBand)
         val cur = _state.value
         val nowMs = System.currentTimeMillis()
         val idempotentId = ChildRosterReconciler.buildIdempotentChildId(
