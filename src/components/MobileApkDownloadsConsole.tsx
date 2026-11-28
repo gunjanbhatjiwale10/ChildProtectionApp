@@ -78,7 +78,7 @@ const PHYSICAL_TEST_STEPS: ChecklistStep[] = [
     phase: '03. 15-Minute FGCHILD31 Pairing & 6-State Permissions',
     title: 'Generate FGCHILD31 QR on Phone A, Scan on Phone B, and Verify 6-State OS Permission Matrix',
     instruction:
-      'Issue a 15-minute single-use FGCHILD31 QR (with 6-digit fallback & Cancel Session button) directly from Parent Mode. Scan on Phone B (Child Mode), confirm isolated Anonymous UID binding, and verify Parent Mode truthfully displays all 6 Android permission states (Usage Access, Overlay, Local VPN, Battery Optimization, Accessibility, Device Admin).',
+      'Issue a 15-minute single-use 256-bit FGCHILD31 QR (with Cancel Session button; 6-digit numeric cloud fallback disabled for pilot) directly from Parent Mode. Scan on Phone B (Child Mode), confirm isolated Anonymous UID binding, and verify Parent Mode truthfully displays all 6 Android permission states (Usage Access, Overlay, Local VPN, Battery Optimization, Accessibility, Device Admin).',
   },
   {
     id: 'step_three_family_isolation',

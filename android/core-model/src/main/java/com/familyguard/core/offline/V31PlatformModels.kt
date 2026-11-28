@@ -256,7 +256,8 @@ data class SanitizedDiagnosticPayload(
         "Connectivity" to connectivityState.ifBlank { "UNKNOWN" },
         "Policy Version" to "v$policyVersionNumber",
         "Last Error Code" to errorCode.ifBlank { "NONE" },
-        "Scrubbed Trace" to scrubbedStackTrace.ifBlank { "None" }
+        "Scrubbed Trace" to scrubbedStackTrace.ifBlank { "None" },
+        "Captured At" to capturedAtIso.ifBlank { "Pending" }
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -337,6 +338,22 @@ object DiagnosticScrubber {
             scrubbedStackTrace = scrubText(raw.scrubbedStackTrace, 2000),
             capturedAtIso = raw.capturedAtIso.trim().take(40)
         )
+}
+
+/**
+ * Phase 9: Server-authoritative UID-only Platform Admin allowlist contract.
+ * Mirrors `firestore.rules` `isPlatformAdminDoc(d)` with ZERO hardcoded email bypasses.
+ */
+object PlatformAdminPolicy {
+    const val ROLE_PLATFORM_OWNER = "PLATFORM_OWNER"
+    const val ROLE_SUPPORT_ADMIN = "SUPPORT_ADMIN"
+
+    val ALLOWED_ROLES: Set<String> = setOf(ROLE_PLATFORM_OWNER, ROLE_SUPPORT_ADMIN)
+
+    fun isAllowedRole(role: String?): Boolean = !role.isNullOrBlank() && role in ALLOWED_ROLES
+
+    fun isAuthorizedAdmin(active: Boolean?, role: String?): Boolean =
+        active == true && isAllowedRole(role)
 }
 
 data class FeedbackRecord(

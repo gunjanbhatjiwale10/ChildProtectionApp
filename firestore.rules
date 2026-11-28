@@ -15,7 +15,7 @@ service cloud.firestore {
     }
 
     function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn() && request.auth.token.get('email_verified', false) == true;
     }
 
     function isValidId(id) {
@@ -40,15 +40,17 @@ service cloud.firestore {
         && val.matches('^([a-f0-9]{64}|pbkdf2_sha256\\$[0-9]{5,6}\\$[a-f0-9]{32}\\$[a-f0-9]{64})?$');
     }
 
-    // Platform Support/Admin gate: strictly Console-provisioned allowlist + verified bootstrapped owner email.
-    // Never client-writable; never trusts client-editable claims.
+    // Phase 9: UID-only Platform Support/Admin gate — strictly Console-provisioned allowlist with explicit role check.
+    // Zero hardcoded email bypasses; never client-writable; never trusts client-editable claims.
+    function isPlatformAdminDoc(d) {
+      return d.get('active', false) == true
+        && d.get('role', '') in ['PLATFORM_OWNER', 'SUPPORT_ADMIN'];
+    }
+
     function isPlatformAdmin() {
       return isVerifiedUser()
-        && (
-          (exists(/databases/$(database)/documents/platformAdmin/$(request.auth.uid))
-            && get(/databases/$(database)/documents/platformAdmin/$(request.auth.uid)).data.active == true)
-          || request.auth.token.email == 'gunjan.bhatjiwale@gmail.com'
-        );
+        && exists(/databases/$(database)/documents/platformAdmin/$(request.auth.uid))
+        && isPlatformAdminDoc(get(/databases/$(database)/documents/platformAdmin/$(request.auth.uid)).data);
     }
 
     function isValidNotificationPrefs(prefs) {
@@ -99,14 +101,7 @@ service cloud.firestore {
 
     function isValidDevicePermissions(perms) {
       return perms is map
-        && perms.keys().hasAll([
-          'usageAccess',
-          'overlay',
-          'vpn',
-          'batteryOptimization',
-          'accessibility',
-          'deviceAdmin'
-        ])
+        && perms.size() == 6
         && perms.keys().hasOnly([
           'usageAccess',
           'overlay',
@@ -115,12 +110,14 @@ service cloud.firestore {
           'accessibility',
           'deviceAdmin'
         ])
-        && isValidPermissionState(perms.usageAccess)
-        && isValidPermissionState(perms.overlay)
-        && isValidPermissionState(perms.vpn)
-        && isValidPermissionState(perms.batteryOptimization)
-        && isValidPermissionState(perms.accessibility)
-        && isValidPermissionState(perms.deviceAdmin);
+        && perms.values().hasOnly([
+          'NOT_REQUESTED',
+          'REQUIRED',
+          'GRANTED',
+          'REVOKED',
+          'NOT_APPLICABLE',
+          'UNKNOWN'
+        ]);
     }
 
     function isFamilyOwnerByDoc(familyId) {
@@ -137,12 +134,199 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/guardianFamilyIndex/$(request.auth.uid)).data.familyId == familyId;
     }
 
+    function familyOwnerUid(familyId) {
+      return get(/databases/$(database)/documents/families/$(familyId)).data.ownerUid;
+    }
+
+    // Phase 7: Server-authoritative multi-guardian RBAC helpers (revoked members & child devices strictly denied)
+    function isActiveMemberDoc(m, familyId) {
+      return m.status == 'ACTIVE' && m.familyId == familyId;
+    }
+
+    function isWriteGuardianMemberDoc(m, familyId) {
+      return m.status == 'ACTIVE'
+        && m.familyId == familyId
+        && m.role in ['PRIMARY_GUARDIAN', 'GUARDIAN'];
+    }
+
+    function isActiveGuardianMember(familyId) {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid))
+        && isActiveMemberDoc(get(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data, familyId);
+    }
+
+    function isGuardianWithWriteRole(familyId) {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid))
+        && isWriteGuardianMemberDoc(get(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data, familyId);
+    }
+
+    // Phase 8: CLOSING lifecycle lock helpers (blocks operational writes during deletion while permitting Primary Owner revocation & delete)
+    function isFamilyNotClosingDoc(f) {
+      return !(f.get('status', 'ACTIVE') in ['CLOSING', 'DELETED']);
+    }
+
+    function isFamilyOpenForWrites(familyId) {
+      return exists(/databases/$(database)/documents/families/$(familyId))
+        && isFamilyNotClosingDoc(get(/databases/$(database)/documents/families/$(familyId)).data);
+    }
+
+    function isFamilyOwnerOpenDoc(f) {
+      return f.ownerUid == request.auth.uid && isFamilyNotClosingDoc(f);
+    }
+
+    function isFamilyOwnerOpenForWrites(familyId) {
+      return exists(/databases/$(database)/documents/families/$(familyId))
+        && isFamilyOwnerOpenDoc(get(/databases/$(database)/documents/families/$(familyId)).data);
+    }
+
+    function canWriteFamilyAsGuardianDoc(f, familyId) {
+      return isFamilyNotClosingDoc(f)
+        && (f.ownerUid == request.auth.uid || isGuardianWithWriteRole(familyId));
+    }
+
+    function canWriteFamilyAsGuardian(familyId) {
+      return exists(/databases/$(database)/documents/families/$(familyId))
+        && canWriteFamilyAsGuardianDoc(get(/databases/$(database)/documents/families/$(familyId)).data, familyId);
+    }
+
+    function canWriteOwnedFamilyDoc(f, familyId, docOwnerUid) {
+      return f.ownerUid == docOwnerUid
+        && isFamilyNotClosingDoc(f)
+        && (docOwnerUid == request.auth.uid || isGuardianWithWriteRole(familyId));
+    }
+
+    function canWriteOwnedFamily(familyId, docOwnerUid) {
+      return exists(/databases/$(database)/documents/families/$(familyId))
+        && canWriteOwnedFamilyDoc(get(/databases/$(database)/documents/families/$(familyId)).data, familyId, docOwnerUid);
+    }
+
+    function isDeviceRevokeKeys(inc, cur) {
+      return inc.status == 'REVOKED'
+        && (!('revokedAt' in inc) || inc.revokedAt == request.time)
+        && inc.diff(cur).affectedKeys().hasOnly(['status', 'revokedAt', 'updatedAt']);
+    }
+
+    function canUpdateChildDeviceDoc(inc, cur, familyId, deviceId) {
+      return cur.status != 'REVOKED'
+        && inc.ownerUid == cur.ownerUid
+        && inc.familyId == cur.familyId
+        && inc.createdAt == cur.createdAt
+        && inc.updatedAt == request.time
+        && (!('deviceAuthUid' in cur) || inc.deviceAuthUid == cur.deviceAuthUid)
+        && (
+          (isVerifiedUser()
+            && isDeviceRevokeKeys(inc, cur)
+            && cur.ownerUid == request.auth.uid
+            && isFamilyOwnerByDoc(familyId))
+          || (isFamilyOpenForWrites(familyId)
+            && (
+              (isVerifiedUser()
+                && (isDeviceRevokeKeys(inc, cur)
+                  || (inc.status in ['ACTIVE', 'DEGRADED']
+                    && !('revokedAt' in inc)
+                    && (inc.lastSeenAt == cur.lastSeenAt || inc.lastSeenAt == request.time)))
+                && familyOwnerUid(familyId) == cur.ownerUid
+                && (cur.ownerUid == request.auth.uid || isGuardianWithWriteRole(familyId)))
+              || (cur.deviceAuthUid == request.auth.uid
+                && inc.childId == cur.childId
+                && inc.status in ['ACTIVE', 'DEGRADED']
+                && !('revokedAt' in inc)
+                && inc.lastSeenAt == request.time
+                && !inc.diff(cur).affectedKeys().hasAny(['deviceLabel', 'revokedAt'])
+                && hasActiveDeviceBindingFor(familyId, deviceId))
+            ))
+        );
+    }
+
+    function canUpdatePairingSessionDoc(inc, cur, fam, familyId, sessionId) {
+      return cur.status in ['PENDING', 'OPEN']
+        && inc.familyId == cur.familyId
+        && inc.ownerUid == cur.ownerUid
+        && inc.childId == cur.childId
+        && inc.childName == cur.childName
+        && inc.claimCodeHash == cur.claimCodeHash
+        && (!('numericCodeHash' in cur) || inc.numericCodeHash == cur.numericCodeHash)
+        && (!('pairingProtocol' in cur) || inc.pairingProtocol == cur.pairingProtocol)
+        && (!('createdByUid' in cur) || inc.createdByUid == cur.createdByUid)
+        && inc.expiresAt == cur.expiresAt
+        && inc.createdAt == cur.createdAt
+        && inc.updatedAt == request.time
+        && (
+          (isVerifiedUser()
+            && inc.status in ['EXPIRED', 'CANCELLED']
+            && canWriteOwnedFamilyDoc(fam, familyId, cur.ownerUid)
+            && inc.diff(cur).affectedKeys().hasOnly(['status', 'cancelledAt', 'updatedAt'])
+            && (!('cancelledAt' in inc) || (inc.status == 'CANCELLED' && inc.cancelledAt == request.time)))
+          || (inc.status == 'CLAIMED'
+            && isFamilyNotClosingDoc(fam)
+            && request.time < cur.expiresAt
+            && inc.claimProof == cur.claimCodeHash
+            && inc.claimedByDeviceUid == request.auth.uid
+            && isValidId(inc.claimedDeviceId)
+            && inc.diff(cur).affectedKeys().hasOnly(['status', 'claimProof', 'claimedByDeviceUid', 'claimedDeviceId', 'claimedAt', 'updatedAt'])
+            && (!('claimedAt' in inc) || inc.claimedAt == request.time)
+            && !exists(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid))
+            && isValidClaimedDeviceAuthDoc(getAfter(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid)).data, sessionId, inc.claimedDeviceId, cur.childId)
+            && !exists(/databases/$(database)/documents/families/$(familyId)/devices/$(inc.claimedDeviceId))
+            && existsAfter(/databases/$(database)/documents/families/$(familyId)/devices/$(inc.claimedDeviceId))
+            && isValidClaimedDeviceDoc(getAfter(/databases/$(database)/documents/families/$(familyId)/devices/$(inc.claimedDeviceId)).data, cur.childId))
+        );
+    }
+
+    function canUpdateChildProfileDoc(inc, cur, fam, familyId) {
+      return inc.ownerUid == cur.ownerUid
+        && inc.familyId == cur.familyId
+        && inc.createdAt == cur.createdAt
+        && inc.updatedAt == request.time
+        && inc.policyVersion >= cur.policyVersion
+        && (
+          (!('guardianPinHash' in cur)
+            && canWriteOwnedFamilyDoc(fam, familyId, cur.ownerUid))
+          || ('guardianPinHash' in cur
+            && !('guardianPinHash' in inc)
+            && cur.ownerUid == request.auth.uid
+            && fam.ownerUid == request.auth.uid
+            && isFamilyNotClosingDoc(fam)
+            && inc.diff(cur).affectedKeys().hasOnly(['guardianPinHash', 'updatedAt'])
+            && (exists(/databases/$(database)/documents/families/$(familyId)/guardianSecurity/$(request.auth.uid))
+              || existsAfter(/databases/$(database)/documents/families/$(familyId)/guardianSecurity/$(request.auth.uid))))
+        );
+    }
+
     // Isolated Child Device Gate (O(1) lookup via deviceAuth + synchronous revocation check on device doc)
+    function isActiveDeviceBindingDoc(da, familyId) {
+      return da.status == 'ACTIVE' && da.familyId == familyId;
+    }
+
     function hasActiveDeviceBinding(familyId) {
       return isSignedIn()
         && exists(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid))
-        && get(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid)).data.status == 'ACTIVE'
-        && get(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid)).data.familyId == familyId;
+        && isActiveDeviceBindingDoc(get(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid)).data, familyId);
+    }
+
+    function isActiveDeviceBindingForDoc(da, familyId, deviceId) {
+      return da.status == 'ACTIVE' && da.familyId == familyId && da.deviceId == deviceId;
+    }
+
+    function hasActiveDeviceBindingFor(familyId, deviceId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid))
+        && isActiveDeviceBindingForDoc(get(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid)).data, familyId, deviceId);
+    }
+
+    function isValidClaimedDeviceAuthDoc(da, sessionId, deviceId, childId) {
+      return da.pairingSessionId == sessionId
+        && da.deviceId == deviceId
+        && da.childId == childId
+        && da.status == 'ACTIVE';
+    }
+
+    function isValidClaimedDeviceDoc(dev, childId) {
+      return dev.deviceAuthUid == request.auth.uid
+        && dev.childId == childId
+        && dev.status in ['ACTIVE', 'DEGRADED'];
     }
 
     function getBoundDeviceId(familyId) {
@@ -150,8 +334,7 @@ service cloud.firestore {
     }
 
     function isActiveBoundDevice(familyId, deviceId) {
-      return hasActiveDeviceBinding(familyId)
-        && getBoundDeviceId(familyId) == deviceId
+      return hasActiveDeviceBindingFor(familyId, deviceId)
         && exists(/databases/$(database)/documents/families/$(familyId)/devices/$(deviceId))
         && get(/databases/$(database)/documents/families/$(familyId)/devices/$(deviceId)).data.deviceAuthUid == request.auth.uid
         && get(/databases/$(database)/documents/families/$(familyId)/devices/$(deviceId)).data.status != 'REVOKED';
@@ -240,7 +423,6 @@ service cloud.firestore {
           'guardianDisplayName',
           'dpdpConsentAccepted',
           'dpdpConsentVersion',
-          'guardianPinHash',
           'syncCode',
           'createdAt',
           'updatedAt'
@@ -262,6 +444,8 @@ service cloud.firestore {
           'schemaVersion',
           'planTier',
           'notificationPrefs',
+          'closingInitiatedAt',
+          'deletionCheckpoint',
           'createdAt',
           'updatedAt'
         ])
@@ -275,13 +459,46 @@ service cloud.firestore {
         && (!('privacyNoticeVersion' in data) || (data.privacyNoticeVersion is string && data.privacyNoticeVersion.size() >= 1 && data.privacyNoticeVersion.size() <= 32))
         && (!('consentTimestamp' in data) || data.consentTimestamp is timestamp)
         && (!('pilotInvitationId' in data) || (data.pilotInvitationId is string && data.pilotInvitationId.size() <= 128))
-        && isValidPinVerifier(data.guardianPinHash)
+        && (!('guardianPinHash' in data) || isValidPinVerifier(data.guardianPinHash))
         && data.syncCode is string && data.syncCode.size() >= 6 && data.syncCode.size() <= 16 && data.syncCode.matches('^[A-Z0-9]+$')
         && (!('hmacSecretHex' in data) || (data.hmacSecretHex is string && data.hmacSecretHex.size() <= 64 && data.hmacSecretHex.matches('^([a-f0-9]{64})?$')))
         && (!('policyPublicKeySpkiB64' in data) || (data.policyPublicKeySpkiB64 is string && data.policyPublicKeySpkiB64.size() <= 256))
         && (!('schemaVersion' in data) || (data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 100))
         && (!('planTier' in data) || (data.planTier is string && data.planTier in ['FREE_STARTER', 'FAMILY_PLUS_PREVIEW']))
         && (!('notificationPrefs' in data) || isValidNotificationPrefs(data.notificationPrefs))
+        && (!('closingInitiatedAt' in data) || data.closingInitiatedAt is timestamp)
+        && (!('deletionCheckpoint' in data) || (data.deletionCheckpoint is string && data.deletionCheckpoint.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGuardianSecurity(data, familyId, guardianUid) {
+      return data.keys().hasAll([
+          'familyId',
+          'ownerUid',
+          'guardianUid',
+          'guardianPinHash',
+          'kdfAlgorithm',
+          'migrationVersion',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'familyId',
+          'ownerUid',
+          'guardianUid',
+          'guardianPinHash',
+          'kdfAlgorithm',
+          'migrationVersion',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.familyId) && data.familyId == familyId
+        && isValidId(data.ownerUid) && data.ownerUid == request.auth.uid
+        && isValidId(data.guardianUid) && data.guardianUid == guardianUid && data.guardianUid == request.auth.uid
+        && data.guardianPinHash is string && data.guardianPinHash.size() >= 64 && isValidPinVerifier(data.guardianPinHash)
+        && data.kdfAlgorithm is string && data.kdfAlgorithm in ['PBKDF2_HMAC_SHA256', 'SHA256_LEGACY']
+        && data.migrationVersion is int && data.migrationVersion >= 1 && data.migrationVersion <= 100
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -305,6 +522,7 @@ service cloud.firestore {
           'role',
           'status',
           'invitedBy',
+          'invitationId',
           'createdAt',
           'updatedAt',
           'revokedAt'
@@ -316,9 +534,56 @@ service cloud.firestore {
         && data.role is string && data.role in ['PRIMARY_GUARDIAN', 'GUARDIAN', 'READ_ONLY_GUARDIAN']
         && data.status is string && data.status in ['ACTIVE', 'INVITED', 'REVOKED']
         && isValidId(data.invitedBy)
+        && (!('invitationId' in data) || (data.invitationId is string && data.invitationId.size() <= 128 && data.invitationId.matches('^([a-zA-Z0-9_\\-]+)?$')))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && (!('revokedAt' in data) || data.revokedAt is timestamp);
+    }
+
+    function isValidGuardianInvitation(data, familyId) {
+      return data.keys().hasAll([
+          'familyId',
+          'ownerUid',
+          'invitedBy',
+          'role',
+          'inviteCodeHash',
+          'claimProof',
+          'status',
+          'claimedByUid',
+          'expiresAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'familyId',
+          'ownerUid',
+          'invitedBy',
+          'role',
+          'inviteCodeHash',
+          'claimProof',
+          'status',
+          'targetEmailHint',
+          'claimedByUid',
+          'expiresAt',
+          'claimedAt',
+          'revokedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.familyId) && data.familyId == familyId
+        && isValidId(data.ownerUid)
+        && isValidId(data.invitedBy)
+        && data.role is string && data.role in ['GUARDIAN', 'READ_ONLY_GUARDIAN']
+        && data.inviteCodeHash is string && data.inviteCodeHash.size() == 64 && data.inviteCodeHash.matches('^[a-f0-9]{64}$')
+        && data.claimProof is string && data.claimProof.size() <= 64 && data.claimProof.matches('^([a-f0-9]{64})?$')
+        && data.status is string && data.status in ['OPEN', 'ACCEPTED', 'REVOKED', 'EXPIRED']
+        && (!('targetEmailHint' in data) || (data.targetEmailHint is string && data.targetEmailHint.size() <= 120))
+        && data.claimedByUid is string && data.claimedByUid.size() <= 128
+        && data.expiresAt is timestamp
+        && (!('claimedAt' in data) || data.claimedAt is timestamp)
+        && (!('revokedAt' in data) || data.revokedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     function isValidPairingSession(data, familyId) {
@@ -410,7 +675,7 @@ service cloud.firestore {
 
     function isValidCategoryLimits(limits) {
       return limits is map
-        && limits.keys().hasAll(['GAMES', 'SOCIAL', 'ENTERTAINMENT', 'EDUCATION'])
+        && limits.size() == 4
         && limits.keys().hasOnly(['GAMES', 'SOCIAL', 'ENTERTAINMENT', 'EDUCATION'])
         && limits.GAMES is int && limits.GAMES >= 0 && limits.GAMES <= 720
         && limits.SOCIAL is int && limits.SOCIAL >= 0 && limits.SOCIAL <= 720
@@ -419,31 +684,7 @@ service cloud.firestore {
     }
 
     function isValidChildProfile(data, familyId) {
-      return data.keys().hasAll([
-          'familyId',
-          'ownerUid',
-          'displayName',
-          'ageBand',
-          'policyVersion',
-          'dailyTotalLimitMinutes',
-          'instantLockActive',
-          'instantLockReason',
-          'bedtimeEnabled',
-          'bedtimeWeekdayStart',
-          'bedtimeWeekdayEnd',
-          'bedtimeWeekendStart',
-          'bedtimeWeekendEnd',
-          'categoryLimits',
-          'appRules',
-          'blockedDomains',
-          'allowedDomains',
-          'vpnFilterEnabled',
-          'activeBonusMinutes',
-          'activeBonusExpiresAtMs',
-          'createdAt',
-          'updatedAt'
-        ])
-        && data.keys().hasOnly([
+      return data.keys().hasOnly([
           'familyId',
           'ownerUid',
           'displayName',
@@ -467,7 +708,6 @@ service cloud.firestore {
           'vpnFilterEnabled',
           'activeBonusMinutes',
           'activeBonusExpiresAtMs',
-          'guardianPinHash',
           'policyChecksum',
           'policySignature',
           'policyAlgorithm',
@@ -476,8 +716,8 @@ service cloud.firestore {
           'createdAt',
           'updatedAt'
         ])
-        && isValidId(data.familyId) && data.familyId == familyId
-        && isValidId(data.ownerUid) && data.ownerUid == request.auth.uid
+        && data.familyId == familyId
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
         && data.ageBand is string && data.ageBand in ['UNDER_9', '9_TO_12', '13_TO_15', '16_PLUS']
         && (!('avatarId' in data) || (data.avatarId is string && data.avatarId.size() <= 40))
@@ -502,7 +742,6 @@ service cloud.firestore {
         && data.vpnFilterEnabled is bool
         && data.activeBonusMinutes is int && data.activeBonusMinutes >= 0 && data.activeBonusMinutes <= 240
         && data.activeBonusExpiresAtMs is int && data.activeBonusExpiresAtMs >= 0
-        && (!('guardianPinHash' in data) || isValidPinVerifier(data.guardianPinHash))
         && (!('policyChecksum' in data) || (data.policyChecksum is string && data.policyChecksum.size() <= 64))
         && (!('policySignature' in data) || (data.policySignature is string && data.policySignature.size() <= 256))
         && (!('policyAlgorithm' in data) || (data.policyAlgorithm is string && data.policyAlgorithm in ['ECDSA_P256', 'HMAC_SHA256']))
@@ -563,7 +802,7 @@ service cloud.firestore {
           'createdAt'
         ])
         && isValidId(data.familyId) && data.familyId == familyId
-        && isValidId(data.ownerUid) && data.ownerUid == request.auth.uid
+        && isValidId(data.ownerUid)
         && isValidId(data.childId)
         && data.version is int && data.version >= 1 && data.version <= 1000000
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 200
@@ -593,28 +832,7 @@ service cloud.firestore {
     }
 
     function isValidChildDevice(data, familyId) {
-      return data.keys().hasAll([
-          'familyId',
-          'ownerUid',
-          'childId',
-          'deviceName',
-          'osVersion',
-          'agentVersion',
-          'syncTransport',
-          'status',
-          'batteryPercent',
-          'todayUsedMinutes',
-          'usageAccessGranted',
-          'overlayGranted',
-          'vpnRunning',
-          'batteryUnoptimized',
-          'appliedPolicyVersion',
-          'installedApps',
-          'lastSeenAt',
-          'createdAt',
-          'updatedAt'
-        ])
-        && data.keys().hasOnly([
+      return data.keys().hasOnly([
           'familyId',
           'ownerUid',
           'childId',
@@ -648,8 +866,8 @@ service cloud.firestore {
           'createdAt',
           'updatedAt'
         ])
-        && isValidId(data.familyId) && data.familyId == familyId
-        && isValidId(data.ownerUid)
+        && data.familyId == familyId
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
         && isValidId(data.childId)
         && (!('deviceAuthUid' in data) || (data.deviceAuthUid is string && data.deviceAuthUid.size() <= 128))
         && (!('provisioningMode' in data) || (data.provisioningMode is string && data.provisioningMode in ['STANDARD_COMPANION', 'MANAGED_DEVICE_OWNER', 'INCOMPLETE']))
@@ -1093,12 +1311,21 @@ service cloud.firestore {
       allow read: if isPlatformAdmin();
     }
 
+    // Phase 7: Self-scoped active guardian membership discovery across devices (strictly own UID + ACTIVE only)
+    match /{path=**}/members/{memberUid} {
+      allow get, list: if isVerifiedUser()
+        && resource.data.uid == request.auth.uid
+        && resource.data.status == 'ACTIVE';
+    }
+
     // ---------------------------------------------------------
     // Family-Scoped Multi-Tenant Collections
     // ---------------------------------------------------------
     match /families/{familyId} {
-      // Strictly Guardian-only: Child device MUST NEVER read family profile or PII
-      allow get: if isSignedIn() && isValidId(familyId) && existing().ownerUid == request.auth.uid;
+      // Strictly Guardian-only: Primary Owner or Active Secondary Guardian (Child device & revoked guardians strictly DENIED)
+      allow get: if isSignedIn()
+        && isValidId(familyId)
+        && (existing().ownerUid == request.auth.uid || isActiveGuardianMember(familyId));
       allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
 
       // New v3.1 family creation requires atomic guardianFamilyIndex/{uid} + PRIMARY_GUARDIAN member + single-use pilot invitation claim (or platform admin bootstrap).
@@ -1130,63 +1357,145 @@ service cloud.firestore {
 
       allow update: if isVerifiedUser()
         && isValidId(familyId)
-        && isValidFamily(incoming())
         && existing().ownerUid == request.auth.uid
         && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (!('pilotInvitationId' in existing()) || incoming().pilotInvitationId == existing().pilotInvitationId)
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['familyName', 'guardianDisplayName', 'status', 'privacyNoticeVersion', 'consentTimestamp', 'guardianPinHash', 'syncCode', 'hmacSecretHex', 'policyPublicKeySpkiB64', 'schemaVersion', 'notificationPrefs', 'updatedAt'])
-          || incoming().diff(existing()).affectedKeys().hasOnly(['guardianPinHash', 'updatedAt'])
-          || incoming().diff(existing()).affectedKeys().hasOnly(['syncCode', 'updatedAt'])
-          || incoming().diff(existing()).affectedKeys().hasOnly(['hmacSecretHex', 'updatedAt'])
-          || incoming().diff(existing()).affectedKeys().hasOnly(['policyPublicKeySpkiB64', 'updatedAt'])
-          || incoming().diff(existing()).affectedKeys().hasOnly(['notificationPrefs', 'updatedAt'])
-          || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-        );
+          // Path A: Normal governance update or initiating irreversible CLOSING lifecycle lock
+          ((!('status' in existing()) || (existing().status != 'CLOSING' && existing().status != 'DELETED'))
+            && (
+              ((!('status' in incoming()) || incoming().status in ['ACTIVE', 'SUSPENDED'])
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'familyName', 'guardianDisplayName', 'status', 'privacyNoticeVersion',
+                  'consentTimestamp', 'guardianPinHash', 'syncCode', 'hmacSecretHex',
+                  'policyPublicKeySpkiB64', 'schemaVersion', 'notificationPrefs', 'updatedAt'
+                ]))
+              || (incoming().status == 'CLOSING'
+                && (!('closingInitiatedAt' in incoming()) || incoming().closingInitiatedAt == request.time)
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'closingInitiatedAt', 'deletionCheckpoint', 'updatedAt'
+                ]))
+            ))
+          // Path B: Already CLOSING — irreversible (cannot revert to ACTIVE); checkpoint updates only
+          || ('status' in existing()
+            && existing().status == 'CLOSING'
+            && incoming().status == 'CLOSING'
+            && (!('closingInitiatedAt' in existing()) || incoming().closingInitiatedAt == existing().closingInitiatedAt)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['deletionCheckpoint', 'updatedAt']))
+        )
+        && isValidFamily(incoming());
 
       // Verifiable family privacy deletion (FR-15 / FG30-FR-030) - Guardian owner only
       allow delete: if isVerifiedUser()
         && isValidId(familyId)
         && existing().ownerUid == request.auth.uid;
 
-      // Subcollection: Guardian Membership Roles (FR-04) — Child devices strictly denied
+      // Subcollection: Guardian-Only PIN Verifier Vault (Phase 4) — Child devices & other families strictly DENIED
+      match /guardianSecurity/{guardianUid} {
+        allow get: if isVerifiedUser()
+          && isValidId(familyId)
+          && isValidId(guardianUid)
+          && guardianUid == request.auth.uid
+          && isFamilyOwnerByDoc(familyId)
+          && (resource == null
+            || (existing().ownerUid == request.auth.uid
+              && existing().guardianUid == request.auth.uid));
+
+        // Strictly non-listable: owner accesses own verifier document by deterministic UID path only
+        allow list: if false;
+
+        allow create: if isVerifiedUser()
+          && isValidId(familyId)
+          && isValidId(guardianUid)
+          && guardianUid == request.auth.uid
+          && isValidGuardianSecurity(incoming(), familyId, guardianUid)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isFamilyOwnerOpenForWrites(familyId) || isFamilyOwnerCreatedInBatch(familyId));
+
+        allow update: if isVerifiedUser()
+          && isValidId(familyId)
+          && isValidId(guardianUid)
+          && guardianUid == request.auth.uid
+          && isValidGuardianSecurity(incoming(), familyId, guardianUid)
+          && existing().ownerUid == request.auth.uid
+          && existing().guardianUid == request.auth.uid
+          && incoming().familyId == existing().familyId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().guardianUid == existing().guardianUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isFamilyOwnerOpenForWrites(familyId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'guardianPinHash', 'kdfAlgorithm', 'migrationVersion', 'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(familyId)
+          && isValidId(guardianUid)
+          && guardianUid == request.auth.uid
+          && existing().ownerUid == request.auth.uid
+          && isFamilyOwnerByDoc(familyId);
+      }
+
+      // Subcollection: Guardian Membership Roles (FR-04, Phase 7) — Child devices & revoked guardians strictly denied
       match /members/{memberUid} {
         allow get: if isVerifiedUser()
           && isValidId(familyId)
           && isValidId(memberUid)
           && (
             (existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
-            || (memberUid == request.auth.uid && existing().uid == request.auth.uid && existing().status == 'ACTIVE')
+            || isActiveGuardianMember(familyId)
           );
 
         allow list: if isVerifiedUser()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.familyId == familyId;
+          && isValidId(familyId)
+          && (
+            (resource.data.ownerUid == request.auth.uid && resource.data.familyId == familyId)
+            || isActiveGuardianMember(familyId)
+          );
 
         allow create: if isVerifiedUser()
           && isValidId(familyId)
           && isValidId(memberUid)
           && isValidFamilyMember(incoming(), familyId, memberUid)
-          && incoming().ownerUid == request.auth.uid
-          && incoming().invitedBy == request.auth.uid
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && (
-            // Primary guardian bootstrap atomically with family creation or v3.0 upgrade
+            // Path A: Primary guardian bootstrap atomically with family creation or v3.0 upgrade
             (memberUid == request.auth.uid
+              && incoming().ownerUid == request.auth.uid
+              && incoming().invitedBy == request.auth.uid
               && incoming().role == 'PRIMARY_GUARDIAN'
               && incoming().status == 'ACTIVE'
               && (
-                isFamilyOwnerByDoc(familyId)
+                isFamilyOwnerOpenForWrites(familyId)
                 || isFamilyOwnerCreatedInBatch(familyId)
               ))
-            // Owner invites additional secondary/read-only guardian (no self-promotion to PRIMARY_GUARDIAN)
+            // Path B: Primary owner directly adds secondary/read-only guardian (no self-promotion to PRIMARY_GUARDIAN)
             || (memberUid != request.auth.uid
+              && incoming().ownerUid == request.auth.uid
+              && incoming().invitedBy == request.auth.uid
               && incoming().role in ['GUARDIAN', 'READ_ONLY_GUARDIAN']
               && incoming().status in ['INVITED', 'ACTIVE']
-              && isFamilyOwnerByDoc(familyId))
+              && isFamilyOwnerOpenForWrites(familyId))
+            // Path C (Phase 7): Verified secondary guardian atomically accepts a valid OPEN guardianInvitation
+            || (memberUid == request.auth.uid
+              && incoming().ownerUid != request.auth.uid
+              && incoming().role in ['GUARDIAN', 'READ_ONLY_GUARDIAN']
+              && incoming().status == 'ACTIVE'
+              && isFamilyOpenForWrites(familyId)
+              && 'invitationId' in incoming()
+              && isValidId(incoming().invitationId)
+              && exists(/databases/$(database)/documents/families/$(familyId)/guardianInvitations/$(incoming().invitationId))
+              && get(/databases/$(database)/documents/families/$(familyId)/guardianInvitations/$(incoming().invitationId)).data.status == 'OPEN'
+              && get(/databases/$(database)/documents/families/$(familyId)/guardianInvitations/$(incoming().invitationId)).data.role == incoming().role
+              && get(/databases/$(database)/documents/families/$(familyId)/guardianInvitations/$(incoming().invitationId)).data.ownerUid == incoming().ownerUid
+              && get(/databases/$(database)/documents/families/$(familyId)/guardianInvitations/$(incoming().invitationId)).data.invitedBy == incoming().invitedBy
+              && getAfter(/databases/$(database)/documents/families/$(familyId)/guardianInvitations/$(incoming().invitationId)).data.status == 'ACCEPTED'
+              && getAfter(/databases/$(database)/documents/families/$(familyId)/guardianInvitations/$(incoming().invitationId)).data.claimedByUid == request.auth.uid)
           );
 
         allow update: if isVerifiedUser()
@@ -1194,13 +1503,15 @@ service cloud.firestore {
           && isValidId(memberUid)
           && isValidFamilyMember(incoming(), familyId, memberUid)
           && existing().ownerUid == request.auth.uid
-          && isFamilyOwnerByDoc(familyId)
+          && isFamilyOwnerOpenForWrites(familyId)
           && existing().role != 'PRIMARY_GUARDIAN'
+          && existing().status != 'REVOKED'
           && incoming().role in ['GUARDIAN', 'READ_ONLY_GUARDIAN']
           && incoming().familyId == existing().familyId
           && incoming().ownerUid == existing().ownerUid
           && incoming().uid == existing().uid
           && incoming().invitedBy == existing().invitedBy
+          && (!('invitationId' in existing()) || incoming().invitationId == existing().invitationId)
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
@@ -1217,74 +1528,129 @@ service cloud.firestore {
           && isFamilyOwnerByDoc(familyId);
       }
 
-      // Subcollection: Single-Use Time-Limited Pairing Sessions (OPEN/PENDING -> CLAIMED/EXPIRED/CANCELLED)
-      match /pairingSessions/{sessionId} {
-        allow get: if isSignedIn()
+      // Subcollection: Single-Use Time-Limited Secondary Guardian Invitations (Phase 7)
+      // Issued/listed/revoked strictly by PRIMARY_GUARDIAN; accepted atomically with members/{uid}.
+      match /guardianInvitations/{inviteId} {
+        allow get: if isVerifiedUser()
           && isValidId(familyId)
-          && isValidId(sessionId)
+          && isValidId(inviteId)
           && existing().ownerUid == request.auth.uid
           && isFamilyOwnerByDoc(familyId);
 
-        allow list: if isSignedIn()
+        allow list: if isVerifiedUser()
           && resource.data.ownerUid == request.auth.uid
           && resource.data.familyId == familyId;
 
         allow create: if isVerifiedUser()
           && isValidId(familyId)
+          && isValidId(inviteId)
+          && isValidGuardianInvitation(incoming(), familyId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().invitedBy == request.auth.uid
+          && incoming().role in ['GUARDIAN', 'READ_ONLY_GUARDIAN']
+          && incoming().status == 'OPEN'
+          && incoming().claimProof == ''
+          && incoming().claimedByUid == ''
+          && incoming().expiresAt > request.time
+          && incoming().expiresAt <= request.time + duration.value(7, 'd')
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isFamilyOwnerOpenForWrites(familyId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(familyId)
+          && isValidId(inviteId)
+          && existing().status == 'OPEN'
+          && isFamilyOpenForWrites(familyId)
+          && incoming().familyId == existing().familyId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().invitedBy == existing().invitedBy
+          && incoming().role == existing().role
+          && incoming().inviteCodeHash == existing().inviteCodeHash
+          && incoming().expiresAt == existing().expiresAt
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (!('targetEmailHint' in existing()) || incoming().targetEmailHint == existing().targetEmailHint)
+          && (
+            // Action 1 (Primary Guardian): Revoke or expire open invitation
+            (existing().ownerUid == request.auth.uid
+              && isFamilyOwnerByDoc(familyId)
+              && (
+                (incoming().status == 'REVOKED'
+                  && incoming().revokedAt == request.time
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'revokedAt', 'updatedAt']))
+                || (incoming().status == 'EXPIRED'
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+              ))
+            // Action 2 (Verified Secondary Guardian): Atomic single-use acceptance coupled with members/{uid}
+            || (request.auth.uid != existing().ownerUid
+              && request.time < existing().expiresAt
+              && incoming().status == 'ACCEPTED'
+              && incoming().claimProof == existing().inviteCodeHash
+              && incoming().claimedByUid == request.auth.uid
+              && incoming().claimedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'claimProof', 'claimedByUid', 'claimedAt', 'updatedAt'])
+              && !exists(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid))
+              && existsAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid))
+              && getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.role == existing().role
+              && getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.status == 'ACTIVE'
+              && getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.uid == request.auth.uid
+              && getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.ownerUid == existing().ownerUid
+              && getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.invitedBy == existing().invitedBy
+              && getAfter(/databases/$(database)/documents/families/$(familyId)/members/$(request.auth.uid)).data.invitationId == inviteId)
+          )
+          && isValidGuardianInvitation(incoming(), familyId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(familyId)
+          && isValidId(inviteId)
+          && existing().ownerUid == request.auth.uid
+          && isFamilyOwnerByDoc(familyId);
+      }
+
+      // Subcollection: Single-Use Time-Limited 256-Bit QR Pairing Sessions (Phase 6 Hardened)
+      // 6-digit numeric cloud pairing fallback is strictly DISABLED for the external pilot.
+      match /pairingSessions/{sessionId} {
+        allow get: if isSignedIn()
+          && isValidId(familyId)
+          && isValidId(sessionId)
+          && (
+            (existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
+            || isActiveGuardianMember(familyId)
+          );
+
+        allow list: if isSignedIn()
+          && (
+            (resource.data.ownerUid == request.auth.uid && resource.data.familyId == familyId)
+            || isActiveGuardianMember(familyId)
+          );
+
+        allow create: if isVerifiedUser()
+          && isValidId(familyId)
           && isValidId(sessionId)
           && isValidPairingSession(incoming(), familyId)
-          && incoming().ownerUid == request.auth.uid
           && incoming().status in ['PENDING', 'OPEN']
           && incoming().claimProof == ''
+          && (!('numericCodeHash' in incoming()) || incoming().numericCodeHash == '')
+          && (!('pairingProtocol' in incoming()) || incoming().pairingProtocol in ['FGCHILD31', 'FGCHILD30'])
           && incoming().claimedByDeviceUid == ''
           && incoming().claimedDeviceId == ''
           && incoming().expiresAt > request.time
+          && incoming().expiresAt <= request.time + duration.value(20, 'm')
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && isFamilyOwnerByDoc(familyId);
+          && canWriteFamilyAsGuardian(familyId)
+          && incoming().ownerUid == familyOwnerUid(familyId)
+          && exists(/databases/$(database)/documents/families/$(familyId)/children/$(incoming().childId))
+          && (!('status' in get(/databases/$(database)/documents/families/$(familyId)/children/$(incoming().childId)).data)
+            || get(/databases/$(database)/documents/families/$(familyId)/children/$(incoming().childId)).data.status != 'ARCHIVED');
 
         allow update: if isSignedIn()
           && isValidId(familyId)
           && isValidId(sessionId)
-          && isValidPairingSession(incoming(), familyId)
-          && existing().status in ['PENDING', 'OPEN']
-          && incoming().familyId == existing().familyId
-          && incoming().ownerUid == existing().ownerUid
-          && incoming().childId == existing().childId
-          && incoming().childName == existing().childName
-          && incoming().claimCodeHash == existing().claimCodeHash
-          && incoming().expiresAt == existing().expiresAt
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && (
-            // Action 1 (Guardian): Expire or cancel pending/open session manually
-            (isVerifiedUser()
-              && existing().ownerUid == request.auth.uid
-              && isFamilyOwnerByDoc(familyId)
-              && incoming().status in ['EXPIRED', 'CANCELLED']
-              && (
-                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-                || (incoming().status == 'CANCELLED'
-                  && incoming().cancelledAt == request.time
-                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelledAt', 'updatedAt']))
-              ))
-            // Action 2 (Child Device): Atomic single-use claim proving secret claimProof == claimCodeHash or numericCodeHash
-            || (request.time < existing().expiresAt
-              && incoming().status == 'CLAIMED'
-              && (
-                incoming().claimProof == existing().claimCodeHash
-                || ('numericCodeHash' in existing() && existing().numericCodeHash.size() == 64 && incoming().claimProof == existing().numericCodeHash)
-              )
-              && incoming().claimedByDeviceUid == request.auth.uid
-              && isValidId(incoming().claimedDeviceId)
-              && (
-                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'claimProof', 'claimedByDeviceUid', 'claimedDeviceId', 'updatedAt'])
-                || (incoming().claimedAt == request.time
-                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'claimProof', 'claimedByDeviceUid', 'claimedDeviceId', 'claimedAt', 'updatedAt']))
-              )
-              && existsAfter(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid))
-              && existsAfter(/databases/$(database)/documents/families/$(familyId)/devices/$(incoming().claimedDeviceId)))
-          );
+          && exists(/databases/$(database)/documents/families/$(familyId))
+          && canUpdatePairingSessionDoc(incoming(), existing(), get(/databases/$(database)/documents/families/$(familyId)).data, familyId, sessionId)
+          && isValidPairingSession(incoming(), familyId);
 
         allow delete: if isVerifiedUser()
           && isValidId(familyId)
@@ -1300,33 +1666,40 @@ service cloud.firestore {
           && isValidId(authUid)
           && (
             (existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
+            || isActiveGuardianMember(familyId)
             || (authUid == request.auth.uid && existing().deviceAuthUid == request.auth.uid)
           );
 
         allow list: if isSignedIn()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.familyId == familyId;
+          && (
+            (resource.data.ownerUid == request.auth.uid && resource.data.familyId == familyId)
+            || isActiveGuardianMember(familyId)
+          );
 
         allow create: if isSignedIn()
           && isValidId(familyId)
           && isValidId(authUid)
           && authUid == request.auth.uid
+          && isFamilyOpenForWrites(familyId)
           && isValidDeviceAuthBinding(incoming(), familyId, authUid)
           && incoming().status == 'ACTIVE'
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && exists(/databases/$(database)/documents/families/$(familyId)/pairingSessions/$(incoming().pairingSessionId))
+          && get(/databases/$(database)/documents/families/$(familyId)/pairingSessions/$(incoming().pairingSessionId)).data.status in ['PENDING', 'OPEN']
           && getAfter(/databases/$(database)/documents/families/$(familyId)/pairingSessions/$(incoming().pairingSessionId)).data.status == 'CLAIMED'
           && getAfter(/databases/$(database)/documents/families/$(familyId)/pairingSessions/$(incoming().pairingSessionId)).data.claimedByDeviceUid == request.auth.uid
           && getAfter(/databases/$(database)/documents/families/$(familyId)/pairingSessions/$(incoming().pairingSessionId)).data.claimedDeviceId == incoming().deviceId
           && getAfter(/databases/$(database)/documents/families/$(familyId)/pairingSessions/$(incoming().pairingSessionId)).data.childId == incoming().childId
-          && getAfter(/databases/$(database)/documents/families/$(familyId)/pairingSessions/$(incoming().pairingSessionId)).data.ownerUid == incoming().ownerUid;
+          && getAfter(/databases/$(database)/documents/families/$(familyId)/pairingSessions/$(incoming().pairingSessionId)).data.ownerUid == incoming().ownerUid
+          && existsAfter(/databases/$(database)/documents/families/$(familyId)/devices/$(incoming().deviceId))
+          && getAfter(/databases/$(database)/documents/families/$(familyId)/devices/$(incoming().deviceId)).data.deviceAuthUid == request.auth.uid
+          && getAfter(/databases/$(database)/documents/families/$(familyId)/devices/$(incoming().deviceId)).data.childId == incoming().childId;
 
         allow update: if isVerifiedUser()
           && isValidId(familyId)
           && isValidId(authUid)
           && isValidDeviceAuthBinding(incoming(), familyId, authUid)
-          && existing().ownerUid == request.auth.uid
           && existing().status != 'REVOKED'
           && incoming().ownerUid == existing().ownerUid
           && incoming().familyId == existing().familyId
@@ -1335,11 +1708,13 @@ service cloud.firestore {
           && incoming().pairingSessionId == existing().pairingSessionId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && isFamilyOwnerByDoc(familyId)
           && (
-            incoming().diff(existing()).affectedKeys().hasOnly(['childId', 'updatedAt'])
+            (incoming().diff(existing()).affectedKeys().hasOnly(['childId', 'updatedAt'])
+              && canWriteOwnedFamily(familyId, existing().ownerUid))
             || (incoming().status == 'REVOKED'
-              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              && ((existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
+                || canWriteOwnedFamily(familyId, existing().ownerUid)))
           );
 
         allow delete: if isVerifiedUser()
@@ -1349,63 +1724,42 @@ service cloud.firestore {
           && isFamilyOwnerByDoc(familyId);
       }
 
-      // Subcollection: Children (Guardian read/write; Bound Child Device read-only for own childId)
+      // Subcollection: Children (PRIMARY/GUARDIAN read/write; READ_ONLY_GUARDIAN read-only; Bound Child read-only for own childId)
       match /children/{childId} {
         allow get: if isSignedIn()
           && isValidId(familyId)
           && isValidId(childId)
           && (
             (existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
+            || isActiveGuardianMember(familyId)
             || isActiveBoundDeviceForChild(familyId, childId)
           );
 
-        allow list: if isSignedIn()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.familyId == familyId;
+        allow list: if isVerifiedUser()
+          && isValidId(familyId)
+          && (
+            isFamilyOwnerByDoc(familyId)
+            || isActiveGuardianMember(familyId)
+            || (resource.data.ownerUid == request.auth.uid && resource.data.familyId == familyId)
+          );
 
         allow create: if isVerifiedUser()
           && isValidId(familyId)
           && isValidId(childId)
-          && isValidChildProfile(incoming(), familyId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && (isFamilyOwnerByDoc(familyId) || isFamilyOwnerCreatedInBatch(familyId));
+          && (
+            (canWriteFamilyAsGuardian(familyId) && incoming().ownerUid == familyOwnerUid(familyId))
+            || (incoming().ownerUid == request.auth.uid && isFamilyOwnerCreatedInBatch(familyId))
+          )
+          && isValidChildProfile(incoming(), familyId);
 
         allow update: if isVerifiedUser()
           && isValidId(familyId)
           && isValidId(childId)
-          && isValidChildProfile(incoming(), familyId)
-          && existing().ownerUid == request.auth.uid
-          && incoming().ownerUid == existing().ownerUid
-          && incoming().familyId == existing().familyId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && incoming().policyVersion >= existing().policyVersion
-          && isFamilyOwnerByDoc(familyId)
-          && (
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'displayName', 'ageBand', 'avatarId', 'status', 'policyVersion', 'dailyTotalLimitMinutes',
-              'bedtimeEnabled', 'bedtimeWeekdayStart', 'bedtimeWeekdayEnd',
-              'bedtimeWeekendStart', 'bedtimeWeekendEnd', 'categoryLimits',
-              'appRules', 'scheduleWindows', 'blockedDomains', 'allowedDomains', 'vpnFilterEnabled',
-              'guardianPinHash', 'policyChecksum', 'policySignature', 'policyAlgorithm',
-              'publishedByActor', 'schemaVersion', 'instantLockActive', 'instantLockReason', 'updatedAt'
-            ])
-            || incoming().diff(existing()).affectedKeys().hasOnly([
-              'displayName', 'ageBand', 'avatarId', 'status', 'updatedAt'
-            ])
-            || incoming().diff(existing()).affectedKeys().hasOnly([
-              'instantLockActive', 'instantLockReason', 'policyVersion',
-              'policyChecksum', 'policySignature', 'policyAlgorithm', 'publishedByActor', 'updatedAt'
-            ])
-            || incoming().diff(existing()).affectedKeys().hasOnly([
-              'activeBonusMinutes', 'activeBonusExpiresAtMs', 'policyVersion',
-              'policyChecksum', 'policySignature', 'policyAlgorithm', 'publishedByActor', 'updatedAt'
-            ])
-            || incoming().diff(existing()).affectedKeys().hasOnly([
-              'guardianPinHash', 'policyVersion', 'publishedByActor', 'updatedAt'
-            ])
-          );
+          && exists(/databases/$(database)/documents/families/$(familyId))
+          && canUpdateChildProfileDoc(incoming(), existing(), get(/databases/$(database)/documents/families/$(familyId)).data, familyId)
+          && isValidChildProfile(incoming(), familyId);
 
         allow delete: if isVerifiedUser()
           && isValidId(familyId)
@@ -1414,26 +1768,32 @@ service cloud.firestore {
           && isFamilyOwnerByDoc(familyId);
       }
 
-      // Subcollection: Immutable Policy History Revisions (append-only; Guardian delete only for privacy purge)
+      // Subcollection: Immutable Policy History Revisions (append-only; Primary Owner delete only for privacy purge)
       match /policies/{policyId} {
         allow get: if isSignedIn()
           && isValidId(familyId)
           && isValidId(policyId)
           && (
             (existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
+            || isActiveGuardianMember(familyId)
             || isActiveBoundDeviceForChild(familyId, existing().childId)
           );
 
         allow list: if isSignedIn()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.familyId == familyId;
+          && (
+            (resource.data.ownerUid == request.auth.uid && resource.data.familyId == familyId)
+            || isActiveGuardianMember(familyId)
+          );
 
         allow create: if isVerifiedUser()
           && isValidId(familyId)
           && isValidId(policyId)
           && isValidPolicyRevision(incoming(), familyId)
           && incoming().createdAt == request.time
-          && (isFamilyOwnerByDoc(familyId) || isFamilyOwnerCreatedInBatch(familyId));
+          && (
+            (canWriteFamilyAsGuardian(familyId) && incoming().ownerUid == familyOwnerUid(familyId))
+            || (isFamilyOwnerCreatedInBatch(familyId) && incoming().ownerUid == request.auth.uid)
+          );
 
         allow update: if false;
 
@@ -1451,12 +1811,15 @@ service cloud.firestore {
           && isValidId(deviceId)
           && (
             (existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
+            || isActiveGuardianMember(familyId)
             || isActiveBoundDevice(familyId, deviceId)
           );
 
         allow list: if isSignedIn()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.familyId == familyId;
+          && (
+            (resource.data.ownerUid == request.auth.uid && resource.data.familyId == familyId)
+            || isActiveGuardianMember(familyId)
+          );
 
         allow create: if isSignedIn()
           && isValidId(familyId)
@@ -1467,12 +1830,15 @@ service cloud.firestore {
           && incoming().lastSeenAt == request.time
           && (
             (isVerifiedUser()
-              && incoming().ownerUid == request.auth.uid
-              && isFamilyOwnerByDoc(familyId))
+              && canWriteFamilyAsGuardian(familyId)
+              && incoming().ownerUid == familyOwnerUid(familyId))
             || (incoming().status in ['ACTIVE', 'DEGRADED']
+              && isFamilyOpenForWrites(familyId)
               && 'deviceAuthUid' in incoming()
               && incoming().deviceAuthUid == request.auth.uid
+              && !exists(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid))
               && existsAfter(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid))
+              && getAfter(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid)).data.status == 'ACTIVE'
               && getAfter(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid)).data.deviceId == deviceId
               && getAfter(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid)).data.childId == incoming().childId
               && getAfter(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid)).data.ownerUid == incoming().ownerUid)
@@ -1481,50 +1847,8 @@ service cloud.firestore {
         allow update: if isSignedIn()
           && isValidId(familyId)
           && isValidId(deviceId)
-          && isValidChildDevice(incoming(), familyId)
-          && existing().status != 'REVOKED'
-          && incoming().ownerUid == existing().ownerUid
-          && incoming().familyId == existing().familyId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && (!('deviceAuthUid' in existing()) || incoming().deviceAuthUid == existing().deviceAuthUid)
-          && (
-            (isVerifiedUser()
-              && existing().ownerUid == request.auth.uid
-              && isFamilyOwnerByDoc(familyId)
-              && (
-                incoming().diff(existing()).affectedKeys().hasOnly(['childId', 'updatedAt'])
-                || incoming().diff(existing()).affectedKeys().hasOnly(['deviceName', 'deviceLabel', 'updatedAt'])
-                || (incoming().status == 'REVOKED'
-                  && (
-                    incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-                    || (incoming().revokedAt == request.time
-                      && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'revokedAt', 'updatedAt']))
-                  ))
-                || (incoming().status in ['ACTIVE', 'DEGRADED']
-                  && incoming().lastSeenAt == request.time
-                  && incoming().diff(existing()).affectedKeys().hasOnly([
-                    'deviceName', 'deviceLabel', 'model', 'osVersion', 'agentVersion', 'provisioningMode',
-                    'syncTransport', 'connectivity', 'status', 'batteryPercent', 'charging', 'todayUsedMinutes',
-                    'usageAccessGranted', 'overlayGranted', 'vpnRunning', 'batteryUnoptimized', 'permissions',
-                    'privateDnsActive', 'privateDnsServer', 'appliedPolicyVersion', 'receivedPolicyVersion',
-                    'enforcedPolicyVersion', 'enforcedAt', 'installedApps', 'lastSeenAt', 'updatedAt'
-                  ]))
-              ))
-            || (isActiveBoundDevice(familyId, deviceId)
-              && existing().deviceAuthUid == request.auth.uid
-              && incoming().deviceAuthUid == existing().deviceAuthUid
-              && incoming().childId == existing().childId
-              && incoming().status in ['ACTIVE', 'DEGRADED']
-              && incoming().lastSeenAt == request.time
-              && incoming().diff(existing()).affectedKeys().hasOnly([
-                'deviceName', 'model', 'osVersion', 'agentVersion', 'provisioningMode',
-                'syncTransport', 'connectivity', 'status', 'batteryPercent', 'charging', 'todayUsedMinutes',
-                'usageAccessGranted', 'overlayGranted', 'vpnRunning', 'batteryUnoptimized', 'permissions',
-                'privateDnsActive', 'privateDnsServer', 'appliedPolicyVersion', 'receivedPolicyVersion',
-                'enforcedPolicyVersion', 'enforcedAt', 'installedApps', 'lastSeenAt', 'updatedAt'
-              ]))
-          );
+          && canUpdateChildDeviceDoc(incoming(), existing(), familyId, deviceId)
+          && isValidChildDevice(incoming(), familyId);
 
         allow delete: if isVerifiedUser()
           && isValidId(familyId)
@@ -1540,12 +1864,15 @@ service cloud.firestore {
           && isValidId(deviceId)
           && (
             (existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
+            || isActiveGuardianMember(familyId)
             || isActiveBoundDevice(familyId, deviceId)
           );
 
         allow list: if isSignedIn()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.familyId == familyId;
+          && (
+            (resource.data.ownerUid == request.auth.uid && resource.data.familyId == familyId)
+            || isActiveGuardianMember(familyId)
+          );
 
         allow create: if isSignedIn()
           && isValidId(familyId)
@@ -1555,10 +1882,11 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (
             (isVerifiedUser()
-              && incoming().ownerUid == request.auth.uid
               && incoming().role == 'PARENT'
-              && isFamilyOwnerByDoc(familyId))
+              && canWriteFamilyAsGuardian(familyId)
+              && incoming().ownerUid == familyOwnerUid(familyId))
             || (incoming().role == 'CHILD'
+              && isFamilyOpenForWrites(familyId)
               && isActiveBoundDevice(familyId, deviceId)
               && incoming().ownerUid == get(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid)).data.ownerUid)
           );
@@ -1580,10 +1908,11 @@ service cloud.firestore {
           ])
           && (
             (isVerifiedUser()
-              && existing().ownerUid == request.auth.uid
               && existing().role == 'PARENT'
-              && isFamilyOwnerByDoc(familyId))
+              && canWriteFamilyAsGuardian(familyId)
+              && existing().ownerUid == familyOwnerUid(familyId))
             || (existing().role == 'CHILD'
+              && isFamilyOpenForWrites(familyId)
               && isActiveBoundDevice(familyId, deviceId))
           );
 
@@ -1599,12 +1928,16 @@ service cloud.firestore {
         allow get: if isSignedIn()
           && isValidId(familyId)
           && isValidId(eventId)
-          && existing().ownerUid == request.auth.uid
-          && isFamilyOwnerByDoc(familyId);
+          && (
+            (existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
+            || isActiveGuardianMember(familyId)
+          );
 
         allow list: if isSignedIn()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.familyId == familyId;
+          && (
+            (resource.data.ownerUid == request.auth.uid && resource.data.familyId == familyId)
+            || isActiveGuardianMember(familyId)
+          );
 
         allow create: if isSignedIn()
           && isValidId(familyId)
@@ -1612,8 +1945,9 @@ service cloud.firestore {
           && isValidTelemetryEvent(incoming(), familyId)
           && incoming().createdAt == request.time
           && (
-            (isVerifiedUser() && incoming().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
-            || (isActiveBoundDevice(familyId, incoming().deviceId)
+            (isVerifiedUser() && canWriteFamilyAsGuardian(familyId) && incoming().ownerUid == familyOwnerUid(familyId))
+            || (isFamilyOpenForWrites(familyId)
+              && isActiveBoundDevice(familyId, incoming().deviceId)
               && isActiveBoundDeviceForChild(familyId, incoming().childId)
               && incoming().ownerUid == get(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid)).data.ownerUid)
           );
@@ -1634,12 +1968,15 @@ service cloud.firestore {
           && isValidId(requestId)
           && (
             (existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
+            || isActiveGuardianMember(familyId)
             || isActiveBoundDeviceForChild(familyId, existing().childId)
           );
 
         allow list: if isSignedIn()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.familyId == familyId;
+          && (
+            (resource.data.ownerUid == request.auth.uid && resource.data.familyId == familyId)
+            || isActiveGuardianMember(familyId)
+          );
 
         allow create: if isSignedIn()
           && isValidId(familyId)
@@ -1649,10 +1986,11 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (
             (isVerifiedUser()
-              && incoming().ownerUid == request.auth.uid
               && incoming().status in ['PENDING', 'GRANTED_DIRECT']
-              && isFamilyOwnerByDoc(familyId))
+              && canWriteFamilyAsGuardian(familyId)
+              && incoming().ownerUid == familyOwnerUid(familyId))
             || (incoming().status == 'PENDING'
+              && isFamilyOpenForWrites(familyId)
               && isActiveBoundDeviceForChild(familyId, incoming().childId)
               && incoming().ownerUid == get(/databases/$(database)/documents/families/$(familyId)/deviceAuth/$(request.auth.uid)).data.ownerUid)
           );
@@ -1661,7 +1999,6 @@ service cloud.firestore {
           && isValidId(familyId)
           && isValidId(requestId)
           && isValidExtraTimeRequest(incoming(), familyId)
-          && existing().ownerUid == request.auth.uid
           && existing().status == 'PENDING'
           && (
             incoming().status == 'DENIED'
@@ -1672,7 +2009,8 @@ service cloud.firestore {
           && incoming().familyId == existing().familyId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && isFamilyOwnerByDoc(familyId)
+          && canWriteFamilyAsGuardian(familyId)
+          && existing().ownerUid == familyOwnerUid(familyId)
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
 
         allow delete: if isVerifiedUser()
@@ -1689,12 +2027,14 @@ service cloud.firestore {
           && isValidId(feedbackId)
           && (
             (existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
+            || isActiveGuardianMember(familyId)
             || isPlatformAdmin()
           );
 
         allow list: if isVerifiedUser()
           && (
             (resource.data.ownerUid == request.auth.uid && resource.data.familyId == familyId)
+            || isActiveGuardianMember(familyId)
             || isPlatformAdmin()
           );
 
@@ -1702,13 +2042,21 @@ service cloud.firestore {
           && isValidId(familyId)
           && isValidId(feedbackId)
           && isValidFeedbackEntry(incoming(), familyId)
-          && incoming().ownerUid == request.auth.uid
           && incoming().submittedByUid == request.auth.uid
           && incoming().status == 'SUBMITTED'
           && (!('triageNote' in incoming()) || incoming().triageNote == '')
+          && (
+            (incoming().diagnosticsOptIn == false
+              && (!('diagnosticReportId' in incoming()) || incoming().diagnosticReportId == ''))
+            || (incoming().diagnosticsOptIn == true
+              && 'diagnosticReportId' in incoming()
+              && isValidId(incoming().diagnosticReportId)
+              && existsAfter(/databases/$(database)/documents/families/$(familyId)/diagnosticReports/$(incoming().diagnosticReportId)))
+          )
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && isFamilyOwnerByDoc(familyId);
+          && canWriteFamilyAsGuardian(familyId)
+          && incoming().ownerUid == familyOwnerUid(familyId);
 
         // Only Support/Platform Admin can triage feedback status; parents cannot self-resolve
         allow update: if isPlatformAdmin()
@@ -1743,12 +2091,14 @@ service cloud.firestore {
           && isValidId(reportId)
           && (
             (existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
+            || isActiveGuardianMember(familyId)
             || isPlatformAdmin()
           );
 
         allow list: if isVerifiedUser()
           && (
             (resource.data.ownerUid == request.auth.uid && resource.data.familyId == familyId)
+            || isActiveGuardianMember(familyId)
             || isPlatformAdmin()
           );
 
@@ -1756,12 +2106,15 @@ service cloud.firestore {
           && isValidId(familyId)
           && isValidId(reportId)
           && isValidDiagnosticReport(incoming(), familyId)
-          && incoming().ownerUid == request.auth.uid
           && incoming().submittedByUid == request.auth.uid
           && incoming().deletionStatus == 'ACTIVE'
           && incoming().createdAt == request.time
           && incoming().retentionUntil > request.time
-          && isFamilyOwnerByDoc(familyId);
+          && canWriteFamilyAsGuardian(familyId)
+          && incoming().ownerUid == familyOwnerUid(familyId)
+          && existsAfter(/databases/$(database)/documents/families/$(familyId)/feedback/$(incoming().feedbackId))
+          && getAfter(/databases/$(database)/documents/families/$(familyId)/feedback/$(incoming().feedbackId)).data.diagnosticsOptIn == true
+          && getAfter(/databases/$(database)/documents/families/$(familyId)/feedback/$(incoming().feedbackId)).data.diagnosticReportId == reportId;
 
         allow update: if isPlatformAdmin()
           && isValidId(familyId)
@@ -1774,26 +2127,32 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().diff(existing()).affectedKeys().hasOnly(['deletionStatus']);
 
+        // Phase 8: Primary Owner may withdraw/delete anytime; Platform Admin purge permitted strictly after 90-day retentionUntil expiry or PENDING_DELETION
         allow delete: if isVerifiedUser()
           && isValidId(familyId)
           && isValidId(reportId)
           && (
             (existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
-            || isPlatformAdmin()
+            || (isPlatformAdmin()
+              && (existing().retentionUntil <= request.time || existing().deletionStatus == 'PENDING_DELETION'))
           );
       }
 
-      // Subcollection: Immutable Append-Only Audit Logs (Guardian delete only for privacy purge)
+      // Subcollection: Immutable Append-Only Audit Logs (Primary Owner delete only for privacy purge)
       match /auditLogs/{logId} {
         allow get: if isSignedIn()
           && isValidId(familyId)
           && isValidId(logId)
-          && existing().ownerUid == request.auth.uid
-          && isFamilyOwnerByDoc(familyId);
+          && (
+            (existing().ownerUid == request.auth.uid && isFamilyOwnerByDoc(familyId))
+            || isActiveGuardianMember(familyId)
+          );
 
         allow list: if isSignedIn()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.familyId == familyId;
+          && (
+            (resource.data.ownerUid == request.auth.uid && resource.data.familyId == familyId)
+            || isActiveGuardianMember(familyId)
+          );
 
         allow create: if isSignedIn()
           && isValidId(familyId)
@@ -1803,12 +2162,18 @@ service cloud.firestore {
           && (
             (isVerifiedUser()
               && incoming().ownerUid == request.auth.uid
-              && isFamilyOwnerByDoc(familyId))
+              && isFamilyOwnerOpenForWrites(familyId))
+            || (isGuardianWithWriteRole(familyId)
+              && isFamilyOpenForWrites(familyId)
+              && incoming().actorType == 'GUARDIAN'
+              && incoming().ownerUid == familyOwnerUid(familyId)
+              && (!('actorUid' in incoming()) || incoming().actorUid == request.auth.uid))
             || (isPlatformAdmin()
+              && isFamilyOpenForWrites(familyId)
               && incoming().actorType == 'SUPPORT_ADMIN'
-              && exists(/databases/$(database)/documents/families/$(familyId))
               && incoming().ownerUid == get(/databases/$(database)/documents/families/$(familyId)).data.ownerUid)
             || (incoming().actorType == 'CHILD_DEVICE'
+              && isFamilyOpenForWrites(familyId)
               && hasActiveDeviceBinding(familyId)
               && exists(/databases/$(database)/documents/families/$(familyId)/devices/$(getBoundDeviceId(familyId)))
               && get(/databases/$(database)/documents/families/$(familyId)/devices/$(getBoundDeviceId(familyId))).data.status != 'REVOKED'

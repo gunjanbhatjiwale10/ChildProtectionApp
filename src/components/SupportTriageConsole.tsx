@@ -30,6 +30,7 @@ import {
 import {
   OperationType,
   PILOT_MAX_CUMULATIVE_SLOTS,
+  PlatformAdminRole,
   SanitizedDiagnosticPayload,
   db,
   handleFirestoreError,
@@ -105,6 +106,7 @@ interface PilotInvitationRecord {
 interface SupportTriageConsoleProps {
   user: User | null;
   isPlatformAdmin: boolean;
+  adminRole?: PlatformAdminRole | null;
 }
 
 const PILOT_MAX_SLOTS = PILOT_MAX_CUMULATIVE_SLOTS;
@@ -176,6 +178,7 @@ function csvEscape(value: unknown): string {
 export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
   user,
   isPlatformAdmin,
+  adminRole = null,
 }) => {
   const [subTab, setSubTab] = useState<'feedback' | 'invitations'>('feedback');
   const [feedbackItems, setFeedbackItems] = useState<FeedbackRecord[]>([]);
@@ -612,8 +615,11 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
           <span>Support Admin Access Required</span>
         </div>
         <p className="text-xs text-slate-300 leading-relaxed">
-          The Support Triage and 100-Family Pilot Invitations console is restricted by Firestore security rules to verified accounts listed in the Firebase Console-provisioned{' '}
-          <span className="font-mono text-slate-100">platformAdmin/&#123;uid&#125;</span> allowlist. Ordinary parent accounts and child devices have zero access to cross-family records.
+          The Support Triage and 100-Family Pilot Invitations console is restricted by Firestore security rules strictly to verified UIDs listed in the Firebase Console-provisioned{' '}
+          <span className="font-mono text-slate-100">platformAdmin/&#123;uid&#125;</span> allowlist with{' '}
+          <span className="font-mono text-slate-100">active: true</span> and role{' '}
+          <span className="font-mono text-slate-100">PLATFORM_OWNER</span> or{' '}
+          <span className="font-mono text-slate-100">SUPPORT_ADMIN</span> (zero hardcoded email bypasses). Ordinary parent accounts and child devices have zero access to cross-family records.
         </p>
       </section>
     );
@@ -634,7 +640,9 @@ export const SupportTriageConsole: React.FC<SupportTriageConsoleProps> = ({
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
             <span className="font-semibold text-white">Support Operations</span>
             <span aria-hidden="true">/</span>
-            <span className="text-emerald-400">Verified Platform Admin</span>
+            <span className="text-emerald-400">
+              {adminRole === 'PLATFORM_OWNER' ? 'Platform Owner (UID Allowlist)' : 'Support Admin (UID Allowlist)'}
+            </span>
             <span aria-hidden="true">·</span>
             <span className="font-mono text-slate-300">{user.email}</span>
           </div>

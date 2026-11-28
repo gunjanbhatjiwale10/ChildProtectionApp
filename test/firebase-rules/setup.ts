@@ -198,9 +198,11 @@ export function makeChildDoc(
   ownerUid: string,
   displayName: string,
   ageBand: string,
-  pinHash: string,
+  _pinHash: string,
   now: Timestamp
 ) {
+  // Phase 4: guardianPinHash is intentionally omitted from Child-readable documents
+  void _pinHash;
   return {
     familyId,
     ownerUid,
@@ -224,7 +226,6 @@ export function makeChildDoc(
     vpnFilterEnabled: true,
     activeBonusMinutes: 0,
     activeBonusExpiresAtMs: 0,
-    guardianPinHash: pinHash,
     policyChecksum: sha256Hex(`checksum-${familyId}-${displayName}`),
     policySignature: 'test-ecdsa-sig',
     policyAlgorithm: 'ECDSA_P256',
@@ -372,6 +373,16 @@ export async function seedBaselineFixtures(testEnv: RulesTestEnvironment): Promi
       role: 'PRIMARY_GUARDIAN',
       status: 'ACTIVE',
       invitedBy: ACTORS.parentA.uid,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await setDoc(doc(adminDb, 'families', IDS.famA, 'guardianSecurity', ACTORS.parentA.uid), {
+      familyId: IDS.famA,
+      ownerUid: ACTORS.parentA.uid,
+      guardianUid: ACTORS.parentA.uid,
+      guardianPinHash: SECRETS.pinHashA,
+      kdfAlgorithm: 'SHA256_LEGACY',
+      migrationVersion: 1,
       createdAt: now,
       updatedAt: now,
     });
@@ -582,6 +593,16 @@ export async function seedBaselineFixtures(testEnv: RulesTestEnvironment): Promi
       role: 'PRIMARY_GUARDIAN',
       status: 'ACTIVE',
       invitedBy: ACTORS.parentB.uid,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await setDoc(doc(adminDb, 'families', IDS.famB, 'guardianSecurity', ACTORS.parentB.uid), {
+      familyId: IDS.famB,
+      ownerUid: ACTORS.parentB.uid,
+      guardianUid: ACTORS.parentB.uid,
+      guardianPinHash: SECRETS.pinHashB,
+      kdfAlgorithm: 'SHA256_LEGACY',
+      migrationVersion: 1,
       createdAt: now,
       updatedAt: now,
     });

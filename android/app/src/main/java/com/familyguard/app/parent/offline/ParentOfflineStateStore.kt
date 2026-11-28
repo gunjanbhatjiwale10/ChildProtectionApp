@@ -4,7 +4,11 @@ import android.content.Context
 import com.familyguard.core.components.EnforcementStatus
 import com.familyguard.core.offline.AsymmetricPolicySigner
 import com.familyguard.core.offline.ChildAgeBand
+import com.familyguard.core.offline.ChildCloudSyncState
 import com.familyguard.core.offline.ChildPairingPayload
+import com.familyguard.core.offline.ChildRosterReconciler
+import com.familyguard.core.offline.ChildUnlockTokenCodec
+import com.familyguard.core.offline.CloudChildRecord
 import com.familyguard.core.offline.CloudDeviceStatus
 import com.familyguard.core.offline.CloudSyncSession
 import com.familyguard.core.offline.DiagnosticScrubber
@@ -12,11 +16,13 @@ import com.familyguard.core.offline.DomainRuleImportExportHelper
 import com.familyguard.core.offline.DomainRuleImportResult
 import com.familyguard.core.offline.DurableOutboxEntry
 import com.familyguard.core.offline.DurableOutboxQueue
+import com.familyguard.core.offline.FamilyGovernanceConstants
 import com.familyguard.core.offline.FeedbackRecord
 import com.familyguard.core.offline.GuardianNotificationPrefs
 import com.familyguard.core.offline.IpLegalNotice
 import com.familyguard.core.offline.KeystoreEncryptedStore
 import com.familyguard.core.offline.KeystoreOutboxPersistence
+import com.familyguard.core.offline.LocalChildRosterSnapshot
 import com.familyguard.core.offline.OfflineAppRule
 import com.familyguard.core.offline.OfflineAuditEntry
 import com.familyguard.core.offline.OfflineChildTelemetry
@@ -27,6 +33,7 @@ import com.familyguard.core.offline.OfflinePolicySnapshot
 import com.familyguard.core.offline.OfflineScheduleWindow
 import com.familyguard.core.offline.PairingInvitePayload
 import com.familyguard.core.offline.ParentCloudSession
+import com.familyguard.core.offline.ParentSignedUnlockToken
 import com.familyguard.core.offline.PolicyHistoryEntry
 import com.familyguard.core.offline.SanitizedDiagnosticPayload
 import com.familyguard.core.offline.SyncConnectionState
@@ -44,6 +51,8 @@ data class ManagedChildEntry(
     val childId: String,
     val displayName: String,
     val ageBand: String = "9_TO_12",
+    val avatarId: String = "avatar_default",
+    val status: String = FamilyGovernanceConstants.CHILD_ACTIVE,
     val policy: OfflinePolicySnapshot,
     val childHostIp: String = "",
     val childPort: Int = OfflineCryptoHelper.PEER_SYNC_PORT,
@@ -51,14 +60,36 @@ data class ManagedChildEntry(
     val receivedPolicyVersion: Int = 0,
     val enforcedPolicyVersion: Int = 0,
     val pendingCloudPublish: Boolean = false,
+    val cloudSyncState: ChildCloudSyncState = ChildCloudSyncState.SYNCED,
+    val localModifiedAtMillis: Long = 0L,
+    val lastCloudUpdatedAtMillis: Long = 0L,
+    val hasMetadataConflict: Boolean = false,
     val lastChangeSummary: String = "Policy initialized",
     val pendingRollbackFromVersion: Int = 0,
     val telemetry: OfflineChildTelemetry? = null
 ) {
+    val isArchived: Boolean get() = status == FamilyGovernanceConstants.CHILD_ARCHIVED
+
+    fun toRosterSnapshot(): LocalChildRosterSnapshot = LocalChildRosterSnapshot(
+        childId = childId,
+        displayName = displayName,
+        ageBand = ageBand,
+        avatarId = avatarId,
+        status = status,
+        policy = policy,
+        cloudSyncState = cloudSyncState,
+        pendingCloudPublish = pendingCloudPublish,
+        localModifiedAtMillis = localModifiedAtMillis,
+        lastCloudUpdatedAtMillis = lastCloudUpdatedAtMillis,
+        hasMetadataConflict = hasMetadataConflict
+    )
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("childId", childId)
         put("displayName", displayName)
         put("ageBand", ageBand)
+        put("avatarId", avatarId)
+        put("status", status)
         put("policy", policy.toJsonObject())
         put("childHostIp", childHostIp)
         put("childPort", childPort)
@@ -66,6 +97,10 @@ data class ManagedChildEntry(
         put("receivedPolicyVersion", receivedPolicyVersion)
         put("enforcedPolicyVersion", enforcedPolicyVersion)
         put("pendingCloudPublish", pendingCloudPublish)
+        put("cloudSyncState", cloudSyncState.wireValue)
+        put("localModifiedAtMillis", localModifiedAtMillis)
+        put("lastCloudUpdatedAtMillis", lastCloudUpdatedAtMillis)
+        put("hasMetadataConflict", hasMetadataConflict)
         put("lastChangeSummary", lastChangeSummary)
         put("pendingRollbackFromVersion", pendingRollbackFromVersion)
         if (telemetry != null) put("telemetry", telemetry.toJsonObject())
@@ -74,10 +109,18 @@ data class ManagedChildEntry(
     companion object {
         fun fromJson(obj: JSONObject): ManagedChildEntry {
             val applied = obj.optInt("lastAppliedChildVersion", 0)
+            val rawStatus = obj.optString("status", FamilyGovernanceConstants.CHILD_ACTIVE)
+            val safeStatus = if (rawStatus == FamilyGovernanceConstants.CHILD_ARCHIVED) {
+                FamilyGovernanceConstants.CHILD_ARCHIVED
+            } else {
+                FamilyGovernanceConstants.CHILD_ACTIVE
+            }
             return ManagedChildEntry(
                 childId = obj.getString("childId"),
                 displayName = obj.optString("displayName", "Child"),
                 ageBand = obj.optString("ageBand", "9_TO_12"),
+                avatarId = obj.optString("avatarId", "avatar_default"),
+                status = safeStatus,
                 policy = OfflinePolicySnapshot.fromJsonObject(obj.getJSONObject("policy")),
                 childHostIp = obj.optString("childHostIp", ""),
                 childPort = obj.optInt("childPort", OfflineCryptoHelper.PEER_SYNC_PORT),
@@ -85,6 +128,10 @@ data class ManagedChildEntry(
                 receivedPolicyVersion = obj.optInt("receivedPolicyVersion", applied),
                 enforcedPolicyVersion = obj.optInt("enforcedPolicyVersion", applied),
                 pendingCloudPublish = obj.optBoolean("pendingCloudPublish", false),
+                cloudSyncState = ChildCloudSyncState.fromWire(obj.optString("cloudSyncState", "SYNCED")),
+                localModifiedAtMillis = obj.optLong("localModifiedAtMillis", 0L),
+                lastCloudUpdatedAtMillis = obj.optLong("lastCloudUpdatedAtMillis", 0L),
+                hasMetadataConflict = obj.optBoolean("hasMetadataConflict", false),
                 lastChangeSummary = obj.optString("lastChangeSummary", "Policy updated"),
                 pendingRollbackFromVersion = obj.optInt("pendingRollbackFromVersion", 0),
                 telemetry = obj.optJSONObject("telemetry")?.let {
@@ -397,11 +444,11 @@ class ParentOfflineStateStore private constructor(context: Context) {
         val legacyHost = secureStore.getPlainString(LEGACY_CHILD_HOST, "") ?: ""
         val legacyPolicy = secureStore.getEncryptedString(LEGACY_POLICY_JSON)?.let { raw ->
             try {
-                OfflinePolicySnapshot.fromJsonObject(JSONObject(raw)).copy(guardianPinHash = pinHash)
+                OfflinePolicySnapshot.fromJsonObject(JSONObject(raw)).copy(guardianPinHash = "")
             } catch (_: Throwable) {
                 null
             }
-        } ?: OfflinePolicySnapshot(familyId = familyId, childId = legacyChildId, guardianPinHash = pinHash)
+        } ?: OfflinePolicySnapshot(familyId = familyId, childId = legacyChildId, guardianPinHash = "")
 
         val initial = listOf(
             ManagedChildEntry(
@@ -423,12 +470,13 @@ class ParentOfflineStateStore private constructor(context: Context) {
         childName: String,
         pairingCode: String,
         hmacSecretHex: String = OfflineCryptoHelper.sha256Hex("FG-OFFLINE-PIN-$pairingCode"),
-        guardianPinHash: String,
+        @Suppress("UNUSED_PARAMETER") guardianPinHash: String = "",
         hostHint: String? = _state.value.invite.parentHostHint
     ): PairingInvitePayload {
         val now = System.currentTimeMillis()
+        val pubKey = AsymmetricPolicySigner.getOrCreateGuardianPublicKeySpkiB64()
         return PairingInvitePayload(
-            version = 2,
+            version = 3,
             familyId = familyId,
             familyName = familyName,
             childId = childId,
@@ -436,9 +484,10 @@ class ParentOfflineStateStore private constructor(context: Context) {
             pairingCode = pairingCode,
             hmacSecretHex = hmacSecretHex,
             parentHostHint = hostHint,
-            guardianPinHash = guardianPinHash,
+            guardianPinHash = "",
             createdAtMillis = now,
-            expiresAtMillis = now + 24 * 60 * 60 * 1000L
+            expiresAtMillis = now + 24 * 60 * 60 * 1000L,
+            policyPublicKeySpkiB64 = pubKey
         )
     }
 
@@ -557,11 +606,11 @@ class ParentOfflineStateStore private constructor(context: Context) {
                     policy = child.policy.copy(
                         familyId = normalizedSession.familyId,
                         childId = normalizedSession.childId,
-                        guardianPinHash = pinHash
+                        guardianPinHash = ""
                     )
                 )
             } else {
-                child.copy(policy = child.policy.copy(familyId = normalizedSession.familyId, guardianPinHash = pinHash))
+                child.copy(policy = child.policy.copy(familyId = normalizedSession.familyId, guardianPinHash = ""))
             }
         }
         persistChildren(updatedChildren)
@@ -617,11 +666,11 @@ class ParentOfflineStateStore private constructor(context: Context) {
                     policy = child.policy.copy(
                         familyId = normalized.familyId,
                         childId = normalized.childId,
-                        guardianPinHash = pinHash
+                        guardianPinHash = ""
                     )
                 )
             } else {
-                child.copy(policy = child.policy.copy(familyId = normalized.familyId, guardianPinHash = pinHash))
+                child.copy(policy = child.policy.copy(familyId = normalized.familyId, guardianPinHash = ""))
             }
         }
         persistChildren(updatedChildren)
@@ -838,7 +887,7 @@ class ParentOfflineStateStore private constructor(context: Context) {
             customBlockedDomains = entry.blockedDomains,
             customAllowedDomains = entry.allowedDomains,
             vpnFilterEnabled = entry.vpnFilterEnabled,
-            guardianPinHash = cur.guardianPinHash,
+            guardianPinHash = "",
             issuedAtMillis = System.currentTimeMillis()
         ).signAsymmetric(cur.invite.hmacSecretHex, actor = "PARENT_ANDROID")
 
@@ -856,11 +905,47 @@ class ParentOfflineStateStore private constructor(context: Context) {
         appendAudit("POLICY_ROLLBACK", "WARNING", cur.childName, summary)
     }
 
+    /**
+     * Phase 5: Creates a child profile locally with a deterministic idempotent childId,
+     * signs its initial age-band policy v1 (zero guardianPinHash), and — when Cloud-linked —
+     * durably enqueues a CHILD_CREATE operation in the outbox BEFORE the first network attempt.
+     */
     @Synchronized
-    fun addChildProfile(name: String, ageBand: String) {
-        val clean = name.trim().ifBlank { return }
+    fun addChildProfile(name: String, ageBand: String): ManagedChildEntry? {
+        val clean = name.trim().take(60).ifBlank { return null }
+        val validBand = ChildAgeBand.fromWire(ageBand).wireValue
         val cur = _state.value
-        val newChild = createChildProfileObject(cur.familyId, clean, ageBand, cur.guardianPinHash)
+        val nowMs = System.currentTimeMillis()
+        val idempotentId = ChildRosterReconciler.buildIdempotentChildId(
+            "child_${nowMs.toString(36)}_${UUID.randomUUID().toString().take(6)}"
+        )
+        val baseEntry = createChildProfileObject(cur.familyId, clean, validBand, "", existingId = idempotentId)
+        val signedPolicy = baseEntry.policy.copy(
+            guardianPinHash = "",
+            issuedAtMillis = nowMs
+        ).signAsymmetric(cur.invite.hmacSecretHex, actor = "PARENT_ANDROID")
+        val hasCloud = cur.parentCloudSession != null
+        val newChild = baseEntry.copy(
+            status = FamilyGovernanceConstants.CHILD_ACTIVE,
+            policy = signedPolicy,
+            cloudSyncState = if (hasCloud) ChildCloudSyncState.PENDING_CREATE else ChildCloudSyncState.SYNCED,
+            localModifiedAtMillis = nowMs,
+            lastChangeSummary = "Created child profile ($validBand)"
+        )
+        if (hasCloud) {
+            outboxQueue.enqueue(
+                DurableOutboxEntry(
+                    eventId = "child_create_${newChild.childId}",
+                    type = ChildRosterReconciler.OUTBOX_TYPE_CHILD_CREATE,
+                    payloadJson = JSONObject()
+                        .put("childId", newChild.childId)
+                        .put("displayName", newChild.displayName)
+                        .put("ageBand", newChild.ageBand)
+                        .put("avatarId", newChild.avatarId)
+                        .toString()
+                )
+            )
+        }
         val nextList = cur.children + newChild
         persistChildren(nextList)
         secureStore.putPlainString(KEY_SELECTED_CHILD_ID, newChild.childId)
@@ -871,15 +956,295 @@ class ParentOfflineStateStore private constructor(context: Context) {
             newChild.displayName,
             cur.invite.pairingCode,
             cur.invite.hmacSecretHex,
-            cur.guardianPinHash
+            ""
         )
         _state.value = cur.copy(
             children = nextList,
             selectedChildId = newChild.childId,
             invite = updatedInvite,
-            syncStatusMessage = "Added child profile $clean ($ageBand)"
+            activeChildPairingPayload = null,
+            syncDiagnostics = cur.syncDiagnostics.copy(pendingOutboxCount = outboxQueue.size()),
+            syncStatusMessage = if (hasCloud) {
+                "Added $clean ($validBand) · Pending Cloud Sync..."
+            } else {
+                "Added child profile $clean ($validBand)"
+            }
         )
-        appendAudit("CHILD_ADDED", "INFO", clean, "Created child profile ($ageBand) with age-appropriate defaults.")
+        appendAudit("CHILD_ADDED", "INFO", clean, "Created child profile ($validBand) with age-appropriate defaults.")
+        return newChild
+    }
+
+    @Synchronized
+    fun markChildCreateSynced(childId: String, message: String) {
+        val cur = _state.value
+        val nowMs = System.currentTimeMillis()
+        outboxQueue.markAcknowledged("child_create_$childId")
+        val updated = cur.children.map {
+            if (it.childId == childId) {
+                it.copy(
+                    cloudSyncState = ChildCloudSyncState.SYNCED,
+                    lastCloudUpdatedAtMillis = maxOf(it.lastCloudUpdatedAtMillis, nowMs),
+                    hasMetadataConflict = false
+                )
+            } else it
+        }
+        persistChildren(updated)
+        _state.value = cur.copy(
+            children = updated,
+            syncDiagnostics = cur.syncDiagnostics.copy(
+                pendingOutboxCount = outboxQueue.size(),
+                lastSuccessfulSyncMs = nowMs
+            ),
+            syncStatusMessage = message,
+            lastSyncedAtMillis = nowMs
+        )
+    }
+
+    @Synchronized
+    fun markChildCreateFailed(childId: String, error: String) {
+        val cur = _state.value
+        val updatedEntry = outboxQueue.recordFailure("child_create_$childId", error)
+        val updated = cur.children.map {
+            if (it.childId == childId) it.copy(cloudSyncState = ChildCloudSyncState.PENDING_CREATE) else it
+        }
+        persistChildren(updated)
+        _state.value = cur.copy(
+            children = updated,
+            syncDiagnostics = cur.syncDiagnostics.copy(
+                pendingOutboxCount = outboxQueue.size(),
+                nextRetryAtMs = updatedEntry?.nextRetryAtMs ?: cur.syncDiagnostics.nextRetryAtMs,
+                lastErrorMessage = error.take(200)
+            ),
+            syncStatusMessage = "Pending Cloud Sync: $error"
+        )
+    }
+
+    /**
+     * Phase 5: Explicitly archives or restores a child profile (`ACTIVE` <-> `ARCHIVED`)
+     * without silently erasing bound devices or historical policy revisions.
+     * Prevents archiving the last remaining ACTIVE child.
+     */
+    @Synchronized
+    fun setChildArchived(childId: String, archive: Boolean): ManagedChildEntry? {
+        val cur = _state.value
+        val target = cur.children.find { it.childId == childId } ?: return null
+        if (archive) {
+            val snapshots = cur.children.map { it.toRosterSnapshot() }
+            if (!ChildRosterReconciler.canArchiveChild(snapshots, childId)) {
+                _state.value = cur.copy(
+                    syncStatusMessage = "At least one active child profile must remain in the family."
+                )
+                return null
+            }
+        }
+        val nowMs = System.currentTimeMillis()
+        val nextStatus = if (archive) FamilyGovernanceConstants.CHILD_ARCHIVED else FamilyGovernanceConstants.CHILD_ACTIVE
+        val hasCloud = cur.parentCloudSession != null
+        val nextSyncState = when {
+            !hasCloud -> ChildCloudSyncState.SYNCED
+            target.cloudSyncState == ChildCloudSyncState.PENDING_CREATE -> ChildCloudSyncState.PENDING_CREATE
+            archive -> ChildCloudSyncState.PENDING_ARCHIVE
+            else -> ChildCloudSyncState.PENDING_UPDATE
+        }
+        val updatedTarget = target.copy(
+            status = nextStatus,
+            cloudSyncState = nextSyncState,
+            localModifiedAtMillis = nowMs,
+            hasMetadataConflict = false
+        )
+        if (hasCloud && target.cloudSyncState != ChildCloudSyncState.PENDING_CREATE) {
+            outboxQueue.enqueue(
+                DurableOutboxEntry(
+                    eventId = "child_meta_$childId",
+                    type = ChildRosterReconciler.OUTBOX_TYPE_CHILD_METADATA,
+                    payloadJson = JSONObject()
+                        .put("childId", childId)
+                        .put("displayName", updatedTarget.displayName)
+                        .put("ageBand", updatedTarget.ageBand)
+                        .put("avatarId", updatedTarget.avatarId)
+                        .put("status", nextStatus)
+                        .toString()
+                )
+            )
+        }
+        val updatedList = cur.children.map { if (it.childId == childId) updatedTarget else it }
+        val nextSelected = if (archive && cur.selectedChildId == childId) {
+            updatedList.firstOrNull { !it.isArchived } ?: updatedTarget
+        } else {
+            updatedList.find { it.childId == cur.selectedChildId } ?: updatedList.first()
+        }
+        persistChildren(updatedList)
+        secureStore.putPlainString(KEY_SELECTED_CHILD_ID, nextSelected.childId)
+        val updatedInvite = buildInvite(
+            cur.familyId,
+            cur.familyName,
+            nextSelected.childId,
+            nextSelected.displayName,
+            cur.invite.pairingCode,
+            cur.invite.hmacSecretHex,
+            ""
+        )
+        _state.value = cur.copy(
+            children = updatedList,
+            selectedChildId = nextSelected.childId,
+            invite = updatedInvite,
+            activeChildPairingPayload = null,
+            syncDiagnostics = cur.syncDiagnostics.copy(pendingOutboxCount = outboxQueue.size()),
+            syncStatusMessage = if (archive) {
+                "Archived ${target.displayName} (devices & policy history preserved)"
+            } else {
+                "Restored ${target.displayName} to ACTIVE"
+            }
+        )
+        appendAudit(
+            action = if (archive) "CHILD_ARCHIVED" else "CHILD_RESTORED",
+            severity = if (archive) "WARNING" else "INFO",
+            target = target.displayName,
+            details = if (archive) {
+                "Archived child profile without erasing device bindings or policy history."
+            } else {
+                "Restored child profile to ACTIVE status."
+            }
+        )
+        return updatedTarget
+    }
+
+    @Synchronized
+    fun markChildMetadataSynced(childId: String, status: String, message: String) {
+        val cur = _state.value
+        val nowMs = System.currentTimeMillis()
+        outboxQueue.markAcknowledged("child_meta_$childId")
+        val updated = cur.children.map {
+            if (it.childId == childId) {
+                it.copy(
+                    status = status,
+                    cloudSyncState = ChildCloudSyncState.SYNCED,
+                    lastCloudUpdatedAtMillis = maxOf(it.lastCloudUpdatedAtMillis, nowMs),
+                    hasMetadataConflict = false
+                )
+            } else it
+        }
+        persistChildren(updated)
+        _state.value = cur.copy(
+            children = updated,
+            syncDiagnostics = cur.syncDiagnostics.copy(
+                pendingOutboxCount = outboxQueue.size(),
+                lastSuccessfulSyncMs = nowMs
+            ),
+            syncStatusMessage = message,
+            lastSyncedAtMillis = nowMs
+        )
+    }
+
+    @Synchronized
+    fun markChildMetadataFailed(childId: String, error: String) {
+        val cur = _state.value
+        val updatedEntry = outboxQueue.recordFailure("child_meta_$childId", error)
+        _state.value = cur.copy(
+            syncDiagnostics = cur.syncDiagnostics.copy(
+                pendingOutboxCount = outboxQueue.size(),
+                nextRetryAtMs = updatedEntry?.nextRetryAtMs ?: cur.syncDiagnostics.nextRetryAtMs,
+                lastErrorMessage = error.take(200)
+            ),
+            syncStatusMessage = "Pending Cloud Sync: $error"
+        )
+    }
+
+    @Synchronized
+    fun dueChildOutboxEntries(nowMs: Long = System.currentTimeMillis()): List<DurableOutboxEntry> {
+        return outboxQueue.dueEntries(nowMs).filter {
+            it.type == ChildRosterReconciler.OUTBOX_TYPE_CHILD_CREATE ||
+                it.type == ChildRosterReconciler.OUTBOX_TYPE_CHILD_METADATA
+        }
+    }
+
+    /**
+     * Phase 5: Non-destructively merges a paginated Cloud Firestore children roster into local state,
+     * preserving offline PENDING_CREATE children, adding children created from Web Console / other
+     * guardian phones, and surfacing conflicts without silently overwriting newer remote edits.
+     */
+    @Synchronized
+    fun reconcileCloudChildrenRoster(
+        remoteChildren: List<CloudChildRecord>,
+        truncated: Boolean = false,
+        message: String = ""
+    ) {
+        val cur = _state.value
+        val localById = cur.children.associateBy { it.childId }
+        val result = ChildRosterReconciler.reconcileRoster(
+            localChildren = cur.children.map { it.toRosterSnapshot() },
+            remoteChildren = remoteChildren,
+            remoteFetchTruncated = truncated
+        )
+        // Acknowledge any PENDING_CREATE entries that already landed in Cloud
+        result.promotedPendingCreates.forEach { promotedId ->
+            outboxQueue.markAcknowledged("child_create_$promotedId")
+        }
+
+        val mergedEntries = result.mergedChildren.map { snap ->
+            val existing = localById[snap.childId]
+            if (existing != null) {
+                existing.copy(
+                    displayName = snap.displayName,
+                    ageBand = snap.ageBand,
+                    avatarId = snap.avatarId,
+                    status = snap.status,
+                    policy = snap.policy.copy(guardianPinHash = ""),
+                    cloudSyncState = snap.cloudSyncState,
+                    pendingCloudPublish = snap.pendingCloudPublish,
+                    localModifiedAtMillis = snap.localModifiedAtMillis,
+                    lastCloudUpdatedAtMillis = snap.lastCloudUpdatedAtMillis,
+                    hasMetadataConflict = snap.hasMetadataConflict
+                )
+            } else {
+                ManagedChildEntry(
+                    childId = snap.childId,
+                    displayName = snap.displayName,
+                    ageBand = snap.ageBand,
+                    avatarId = snap.avatarId,
+                    status = snap.status,
+                    policy = snap.policy.copy(guardianPinHash = ""),
+                    cloudSyncState = snap.cloudSyncState,
+                    localModifiedAtMillis = snap.localModifiedAtMillis,
+                    lastCloudUpdatedAtMillis = snap.lastCloudUpdatedAtMillis,
+                    hasMetadataConflict = snap.hasMetadataConflict,
+                    lastChangeSummary = "Synced from Cloud Firestore"
+                )
+            }
+        }
+        if (mergedEntries.isEmpty()) return
+
+        val selected = mergedEntries.find { it.childId == cur.selectedChildId }
+            ?: mergedEntries.firstOrNull { !it.isArchived }
+            ?: mergedEntries.first()
+
+        persistChildren(mergedEntries)
+        secureStore.putPlainString(KEY_SELECTED_CHILD_ID, selected.childId)
+        val updatedInvite = buildInvite(
+            cur.familyId,
+            cur.familyName,
+            selected.childId,
+            selected.displayName,
+            cur.invite.pairingCode,
+            cur.invite.hmacSecretHex,
+            ""
+        )
+        val statusMsg = when {
+            result.conflictingChildIds.isNotEmpty() ->
+                "Roster conflict detected on ${result.conflictingChildIds.size} child profile(s) — local edits preserved."
+            result.addedFromCloud.isNotEmpty() ->
+                "Synced ${result.addedFromCloud.size} new child profile(s) from Cloud."
+            message.isNotBlank() -> message
+            else -> cur.syncStatusMessage
+        }
+        _state.value = cur.copy(
+            children = mergedEntries,
+            selectedChildId = selected.childId,
+            invite = updatedInvite,
+            syncDiagnostics = cur.syncDiagnostics.copy(pendingOutboxCount = outboxQueue.size()),
+            syncStatusMessage = statusMsg,
+            lastSyncedAtMillis = System.currentTimeMillis()
+        )
     }
 
     @Synchronized
@@ -894,7 +1259,7 @@ class ParentOfflineStateStore private constructor(context: Context) {
             target.displayName,
             cur.invite.pairingCode,
             cur.invite.hmacSecretHex,
-            cur.guardianPinHash
+            ""
         )
         _state.value = cur.copy(
             selectedChildId = target.childId,
@@ -904,88 +1269,119 @@ class ParentOfflineStateStore private constructor(context: Context) {
         )
     }
 
+    /**
+     * Backward-compatible alias that archives the child profile instead of silently erasing data.
+     */
     @Synchronized
     fun removeChild(childId: String) {
-        val cur = _state.value
-        if (cur.children.size <= 1) return
-        val removed = cur.children.find { it.childId == childId } ?: return
-        val remaining = cur.children.filterNot { it.childId == childId }
-        val nextSelected = remaining.first()
-        persistChildren(remaining)
-        secureStore.putPlainString(KEY_SELECTED_CHILD_ID, nextSelected.childId)
-        val updatedInvite = buildInvite(
-            cur.familyId,
-            cur.familyName,
-            nextSelected.childId,
-            nextSelected.displayName,
-            cur.invite.pairingCode,
-            cur.invite.hmacSecretHex,
-            cur.guardianPinHash
-        )
-        _state.value = cur.copy(
-            children = remaining,
-            selectedChildId = nextSelected.childId,
-            invite = updatedInvite,
-            syncStatusMessage = "Removed child profile ${removed.displayName}"
-        )
-        appendAudit("CHILD_REMOVED", "WARNING", removed.displayName, "Removed child profile from family.")
+        setChildArchived(childId, archive = true)
     }
 
+    /**
+     * Phase 4: Updates the Guardian PIN verifier strictly inside Parent's Keystore-encrypted vault.
+     * NEVER stamps guardianPinHash into child policy snapshots or Child-readable documents.
+     * Returns the salted PBKDF2 verifier so the caller can sync it to /families/{fid}/guardianSecurity/{uid}.
+     */
     @Synchronized
-    fun updateGuardianPin(newPin: String) {
+    fun updateGuardianPin(newPin: String): String? {
         val clean = newPin.filter { it.isDigit() }
-        if (clean.length !in 4..6) return
+        if (clean.length !in 4..6) return null
         val hash = OfflineCryptoHelper.hashGuardianPin(clean)
         secureStore.putEncryptedString(KEY_GUARDIAN_PIN_HASH, hash)
         val cur = _state.value
-        val updatedChildren = cur.children.map { child ->
-            val signed = child.policy.copy(
-                version = child.policy.version + 1,
-                guardianPinHash = hash,
-                issuedAtMillis = System.currentTimeMillis()
-            ).signWith(cur.invite.hmacSecretHex, actor = "PARENT_ANDROID")
-            child.copy(
-                policy = signed,
-                pendingCloudPublish = true,
-                lastChangeSummary = "Updated PBKDF2 Guardian PIN"
-            )
+        val updatedSession = cur.parentCloudSession?.copy(guardianPinHash = hash)
+        if (updatedSession != null) {
+            secureStore.putEncryptedString(KEY_PARENT_CLOUD_SESSION, updatedSession.toJson().toString())
         }
-        persistChildren(updatedChildren)
-        val active = updatedChildren.first { it.childId == cur.selectedChildId }
-        val updatedInvite = buildInvite(
-            cur.familyId,
-            cur.familyName,
-            active.childId,
-            active.displayName,
-            cur.invite.pairingCode,
-            cur.invite.hmacSecretHex,
-            hash
-        )
         _state.value = cur.copy(
             guardianPinHash = hash,
-            children = updatedChildren,
-            invite = updatedInvite,
-            syncStatusMessage = "PBKDF2 Guardian PIN updated (syncing to Cloud & Child devices)"
+            parentCloudSession = updatedSession,
+            syncStatusMessage = "Guardian PIN updated in guardian-only security vault."
         )
-        appendAudit("GUARDIAN_PIN_UPDATED", "WARNING", cur.familyName, "Updated salted PBKDF2-HMAC-SHA256 Guardian PIN across child devices.")
+        appendAudit(
+            "GUARDIAN_PIN_UPDATED",
+            "WARNING",
+            cur.familyName,
+            "Updated salted PBKDF2-HMAC-SHA256 Guardian PIN in isolated guardian-only vault."
+        )
+        return hash
+    }
+
+    /**
+     * Phase 4: Issues a short-lived (5-minute default), single-use, ECDSA P-256 Parent-signed
+     * Child unlock token for offline authorization of Child protected actions.
+     * Never logs raw token material, signatures, or nonces.
+     */
+    @Synchronized
+    fun issueOneTimeChildUnlockToken(
+        actionScope: String = ChildUnlockTokenCodec.ACTION_ANY,
+        targetDeviceId: String = ChildUnlockTokenCodec.DEVICE_ANY,
+        ttlMs: Long = ChildUnlockTokenCodec.DEFAULT_TTL_MS
+    ): Pair<ParentSignedUnlockToken, String>? {
+        val cur = _state.value
+        val token = ChildUnlockTokenCodec.issueWithGuardianKeyStore(
+            familyId = cur.familyId,
+            childId = cur.childId,
+            deviceId = targetDeviceId,
+            actionScope = actionScope,
+            ttlMs = ttlMs
+        ) ?: return null
+        val encoded = ChildUnlockTokenCodec.encode(token)
+        appendAudit(
+            action = "CHILD_UNLOCK_TOKEN_ISSUED",
+            severity = "WARNING",
+            target = cur.childName,
+            details = "Issued single-use ECDSA P-256 Child unlock authorization (scope=$actionScope, valid ${(ttlMs / 60_000L).coerceAtLeast(1)}m)."
+        )
+        return token to encoded
     }
 
     @Synchronized
     fun updateProfileNames(familyName: String, childName: String) {
-        val cleanFamily = familyName.trim().ifBlank { "FamilyGuard Home" }
-        val cleanChild = childName.trim().ifBlank { "Child Phone" }
+        val cleanFamily = familyName.trim().take(80).ifBlank { "FamilyGuard Home" }
+        val cleanChild = childName.trim().take(60).ifBlank { "Child Phone" }
         val cur = _state.value
+        val nowMs = System.currentTimeMillis()
+        val hasCloud = cur.parentCloudSession != null
         secureStore.putPlainString(KEY_FAMILY_NAME, cleanFamily)
+        val activeTarget = cur.activeChild
+        val nextSyncState = when {
+            !hasCloud -> ChildCloudSyncState.SYNCED
+            activeTarget.cloudSyncState == ChildCloudSyncState.PENDING_CREATE -> ChildCloudSyncState.PENDING_CREATE
+            else -> ChildCloudSyncState.PENDING_UPDATE
+        }
         val updatedChildren = cur.children.map {
-            if (it.childId == cur.selectedChildId) it.copy(displayName = cleanChild) else it
+            if (it.childId == cur.selectedChildId) {
+                it.copy(
+                    displayName = cleanChild,
+                    cloudSyncState = nextSyncState,
+                    localModifiedAtMillis = nowMs
+                )
+            } else it
+        }
+        if (hasCloud && activeTarget.cloudSyncState != ChildCloudSyncState.PENDING_CREATE) {
+            outboxQueue.enqueue(
+                DurableOutboxEntry(
+                    eventId = "child_meta_${activeTarget.childId}",
+                    type = ChildRosterReconciler.OUTBOX_TYPE_CHILD_METADATA,
+                    payloadJson = JSONObject()
+                        .put("childId", activeTarget.childId)
+                        .put("displayName", cleanChild)
+                        .put("ageBand", activeTarget.ageBand)
+                        .put("avatarId", activeTarget.avatarId)
+                        .put("status", activeTarget.status)
+                        .toString()
+                )
+            )
         }
         persistChildren(updatedChildren)
-        val updatedInvite = buildInvite(cur.familyId, cleanFamily, cur.childId, cleanChild, cur.invite.pairingCode, cur.invite.hmacSecretHex, cur.guardianPinHash)
+        val updatedInvite = buildInvite(cur.familyId, cleanFamily, cur.childId, cleanChild, cur.invite.pairingCode, cur.invite.hmacSecretHex, "")
         _state.value = cur.copy(
             familyName = cleanFamily,
             children = updatedChildren,
             invite = updatedInvite,
-            syncStatusMessage = "Updated family & child display labels"
+            syncDiagnostics = cur.syncDiagnostics.copy(pendingOutboxCount = outboxQueue.size()),
+            syncStatusMessage = if (hasCloud) "Updating child label in Cloud..." else "Updated family & child display labels"
         )
     }
 
@@ -1006,7 +1402,7 @@ class ParentOfflineStateStore private constructor(context: Context) {
                     policy = child.policy.copy(
                         version = child.policy.version + 1,
                         familyId = newFamilyId,
-                        guardianPinHash = cur.guardianPinHash,
+                        guardianPinHash = "",
                         issuedAtMillis = System.currentTimeMillis()
                     ).signWith(newSecret, actor = "PARENT_ANDROID")
                 )
@@ -1318,7 +1714,7 @@ class ParentOfflineStateStore private constructor(context: Context) {
             bedtimeWeekendStart = wkndStart,
             bedtimeWeekendEnd = wkndEnd,
             categoryLimits = cats,
-            guardianPinHash = pinHash
+            guardianPinHash = ""
         )
         return ManagedChildEntry(
             childId = childId,
@@ -1355,7 +1751,7 @@ class ParentOfflineStateStore private constructor(context: Context) {
         val cur = _state.value
         val updatedPolicy = transform(cur.policy).copy(
             version = cur.policy.version + 1,
-            guardianPinHash = cur.guardianPinHash,
+            guardianPinHash = "",
             issuedAtMillis = System.currentTimeMillis()
         ).signAsymmetric(cur.invite.hmacSecretHex, actor = "PARENT_ANDROID")
         outboxQueue.enqueue(

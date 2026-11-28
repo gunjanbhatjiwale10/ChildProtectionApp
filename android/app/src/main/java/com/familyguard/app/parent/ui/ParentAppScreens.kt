@@ -41,13 +41,18 @@ import com.familyguard.core.components.UsageProgressBar
 import com.familyguard.core.offline.AndroidPermissionState
 import com.familyguard.core.offline.AsymmetricPolicySigner
 import com.familyguard.core.offline.AuthTokenResult
+import com.familyguard.core.offline.ChildCloudSyncState
 import com.familyguard.core.offline.ChildPairingPayload
+import com.familyguard.core.offline.ChildRosterReconciler
+import com.familyguard.core.offline.ChildUnlockTokenCodec
 import com.familyguard.core.offline.CloudSyncClient
 import com.familyguard.core.offline.DomainRuleImportResult
+import com.familyguard.core.offline.FamilyGovernanceConstants
 import com.familyguard.core.offline.FeedbackCategory
 import com.familyguard.core.offline.FeedbackRecord
 import com.familyguard.core.offline.FeedbackStatus
 import com.familyguard.core.offline.GuardianNotificationPrefs
+import com.familyguard.core.offline.ParentSignedUnlockToken
 import com.familyguard.core.offline.IpLegalNotice
 import com.familyguard.core.offline.NetworkRecoveryEventType
 import com.familyguard.core.offline.NetworkRecoveryMonitor
@@ -75,6 +80,7 @@ import com.familyguard.app.parent.ui.navigation.ParentTopBar
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -121,6 +127,8 @@ fun ParentAppRoot(
     var inAppAuthMessage by remember { mutableStateOf<String?>(null) }
     var isAuthBusy by remember { mutableStateOf(false) }
     var isDeletingFamily by remember { mutableStateOf(false) }
+    var isDeletingAccount by remember { mutableStateOf(false) }
+    var accountDeletionFeedback by remember { mutableStateOf<String?>(null) }
     var isFeedbackBusy by remember { mutableStateOf(false) }
     var feedbackBanner by remember { mutableStateOf<String?>(null) }
 
@@ -201,17 +209,92 @@ fun ParentAppRoot(
         }
     }
 
+    suspend fun drainPendingChildOperations() {
+        val entries = stateStore.dueChildOutboxEntries()
+        if (entries.isEmpty()) return
+        for (entry in entries) {
+            val cloud = stateStore.state.value.parentCloudSession ?: return
+            val payload = runCatching { JSONObject(entry.payloadJson) }.getOrNull() ?: continue
+            val cid = payload.optString("childId", "").trim()
+            if (cid.isBlank()) continue
+            when (entry.type) {
+                ChildRosterReconciler.OUTBOX_TYPE_CHILD_CREATE -> {
+                    val child = stateStore.state.value.children.find { it.childId == cid } ?: continue
+                    val createRes = CloudSyncClient.createChildProfileInCloud(
+                        parentSession = cloud,
+                        childId = child.childId,
+                        displayName = child.displayName,
+                        ageBand = child.ageBand,
+                        policy = child.policy,
+                        avatarId = child.avatarId
+                    )
+                    createRes.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
+                    if (createRes.success) {
+                        stateStore.markChildCreateSynced(child.childId, createRes.message)
+                    } else {
+                        stateStore.markChildCreateFailed(child.childId, createRes.message)
+                    }
+                }
+                ChildRosterReconciler.OUTBOX_TYPE_CHILD_METADATA -> {
+                    val name = payload.optString("displayName", "").ifBlank {
+                        stateStore.state.value.children.find { it.childId == cid }?.displayName ?: "Child"
+                    }
+                    val band = payload.optString("ageBand", "9_TO_12")
+                    val avatar = payload.optString("avatarId", "avatar_default")
+                    val status = payload.optString("status", FamilyGovernanceConstants.CHILD_ACTIVE)
+                    val metaRes = CloudSyncClient.updateChildProfileMetadata(
+                        parentSession = cloud,
+                        childId = cid,
+                        displayName = name,
+                        ageBand = band,
+                        avatarId = avatar,
+                        status = status
+                    )
+                    if (!metaRes.refreshedToken.isNullOrBlank()) {
+                        stateStore.updateParentCloudSession(
+                            cloud.copy(
+                                idToken = metaRes.refreshedToken!!,
+                                refreshToken = metaRes.refreshedRefreshToken?.ifBlank { cloud.refreshToken } ?: cloud.refreshToken,
+                                idTokenExpiresAtMs = if (metaRes.refreshedExpiresAtMs > 0L) metaRes.refreshedExpiresAtMs else cloud.idTokenExpiresAtMs
+                            )
+                        )
+                    }
+                    if (metaRes.success) {
+                        stateStore.markChildMetadataSynced(cid, status, metaRes.message)
+                    } else {
+                        stateStore.markChildMetadataFailed(cid, metaRes.message)
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun syncCloudChildrenRoster() {
+        val cloud = stateStore.state.value.parentCloudSession ?: return
+        val rosterRes = CloudSyncClient.fetchFamilyChildren(cloud, pageSize = 25, maxPages = 20)
+        rosterRes.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
+        if (rosterRes.success) {
+            stateStore.reconcileCloudChildrenRoster(
+                remoteChildren = rosterRes.children,
+                truncated = rosterRes.truncated,
+                message = rosterRes.message
+            )
+        }
+    }
+
     // Automatic 25-second background hybrid sync loop (Renewable Cloud Firestore + AES-GCM LAN Wi-Fi)
     LaunchedEffect(uiState.onboardingCompleted, uiState.selectedChildId, uiState.childHostIp, uiState.parentCloudSession) {
         if (!uiState.onboardingCompleted) return@LaunchedEffect
         while (isActive) {
             delay(25_000L)
             try {
+                drainPendingChildOperations()
                 publishPendingPolicyIfNeeded()
+                syncCloudChildrenRoster()
                 val snapshot = stateStore.state.value
                 val cloud = snapshot.parentCloudSession
                 if (cloud != null) {
-                    val cloudFetch = CloudSyncClient.fetchChildPolicy(cloud)
+                    val cloudFetch = CloudSyncClient.fetchChildPolicy(cloud.copy(childId = snapshot.childId))
                     if (!cloudFetch.refreshedToken.isNullOrBlank()) {
                         stateStore.updateParentCloudSession(
                             cloud.copy(
@@ -280,13 +363,15 @@ fun ParentAppRoot(
             var hadError = false
             var lastErr = ""
             try {
+                drainPendingChildOperations()
                 if (pushPolicy) {
                     publishPendingPolicyIfNeeded()
                 }
+                syncCloudChildrenRoster()
                 val snapshot = stateStore.state.value
                 val cloud = snapshot.parentCloudSession
                 if (cloud != null) {
-                    val cloudRes = CloudSyncClient.fetchChildPolicy(cloud)
+                    val cloudRes = CloudSyncClient.fetchChildPolicy(cloud.copy(childId = snapshot.childId))
                     if (!cloudRes.refreshedToken.isNullOrBlank()) {
                         stateStore.updateParentCloudSession(
                             cloud.copy(
@@ -602,15 +687,50 @@ fun ParentAppRoot(
         scope.launch {
             isDeletingFamily = true
             try {
-                var msg = "Local family data deleted."
                 if (cloud != null) {
-                    val res = CloudSyncClient.deleteFamilyInCloud(cloud)
-                    msg = res.message
+                    val res = CloudSyncClient.deleteFamilyInCloudVerified(cloud)
+                    if (res.success && res.rootAndIndexDeleted) {
+                        stateStore.resetFamily()
+                        stateStore.setSyncStatus(res.message)
+                    } else {
+                        // Fail-closed: preserve local session so guardian can resume CLOSING deletion cleanly
+                        stateStore.setSyncStatus(res.message, isError = true)
+                    }
+                } else {
+                    stateStore.resetFamily()
+                    stateStore.setSyncStatus("Local family data deleted.")
                 }
-                stateStore.resetFamily()
-                stateStore.setSyncStatus(msg)
             } finally {
                 isDeletingFamily = false
+            }
+        }
+    }
+
+    fun deleteGuardianAuthAccountNow(password: String, deleteOwnedFamilyFirst: Boolean) {
+        val cloud = stateStore.state.value.parentCloudSession
+        if (cloud == null) {
+            accountDeletionFeedback = "No active Guardian Cloud account linked on this device."
+            return
+        }
+        scope.launch {
+            isDeletingAccount = true
+            accountDeletionFeedback = null
+            try {
+                val res = CloudSyncClient.reauthenticateAndDeleteParentAccount(
+                    parentSession = cloud,
+                    password = password,
+                    deleteOwnedFamilyFirst = deleteOwnedFamilyFirst
+                )
+                if (res.success && res.authAccountDeleted) {
+                    stateStore.resetFamily()
+                    stateStore.setSyncStatus(res.message)
+                    accountDeletionFeedback = res.message
+                } else {
+                    accountDeletionFeedback = res.message
+                    stateStore.setSyncStatus(res.message, isError = true)
+                }
+            } finally {
+                isDeletingAccount = false
             }
         }
     }
@@ -677,7 +797,12 @@ fun ParentAppRoot(
         }
     }
 
-    fun submitFeedbackNow(category: String, description: String, attachDiagnostics: Boolean) {
+    fun submitFeedbackNow(
+        category: String,
+        description: String,
+        attachDiagnostics: Boolean,
+        previewedDiagnostics: SanitizedDiagnosticPayload? = null
+    ) {
         val cleanDesc = description.trim()
         if (cleanDesc.length < 5) {
             feedbackBanner = "Please enter at least 5 characters describing your feedback."
@@ -689,8 +814,20 @@ fun ParentAppRoot(
                 val snap = stateStore.state.value
                 val now = System.currentTimeMillis()
                 val fbId = FeedbackRecord.deterministicFeedbackId(snap.familyId, now, cleanDesc)
-                val diagPayload = if (attachDiagnostics) stateStore.buildSanitizedDiagnosticsPreview() else null
-                val diagId = if (attachDiagnostics) FeedbackRecord.deterministicDiagnosticReportId(fbId) else ""
+                // Phase 9: Exact preview-to-payload parity — commit the exact scrubbed payload reviewed by the user;
+                // when attachDiagnostics is false, commit NULL (zero diagnosticReports document written).
+                val diagPayload = if (attachDiagnostics) {
+                    DiagnosticScrubber.sanitizePayload(
+                        previewedDiagnostics ?: stateStore.buildSanitizedDiagnosticsPreview()
+                    )
+                } else {
+                    null
+                }
+                val diagId = if (attachDiagnostics && diagPayload != null) {
+                    FeedbackRecord.deterministicDiagnosticReportId(fbId)
+                } else {
+                    ""
+                }
                 val record = FeedbackRecord(
                     feedbackId = fbId,
                     familyId = snap.familyId,
@@ -1023,30 +1160,61 @@ fun ParentAppRoot(
                         ParentDestination.Settings -> ParentSettingsScreen(
                             uiState = uiState,
                             isDeletingFamily = isDeletingFamily,
+                            isDeletingAccount = isDeletingAccount,
+                            accountDeletionFeedback = accountDeletionFeedback,
                             isFeedbackBusy = isFeedbackBusy,
                             feedbackBanner = feedbackBanner,
                             diagnosticPreview = stateStore.buildSanitizedDiagnosticsPreview(),
-                            onSubmitFeedback = { cat, desc, attachDiag ->
-                                submitFeedbackNow(cat, desc, attachDiag)
+                            onSubmitFeedback = { cat, desc, attachDiag, previewedDiag ->
+                                submitFeedbackNow(cat, desc, attachDiag, previewedDiag)
                             },
                             onRefreshFeedbackHistory = { refreshFeedbackHistoryNow() },
                             onUpdateNames = { fam, child ->
+                                val activeBefore = stateStore.state.value.activeChild
                                 stateStore.updateProfileNames(fam, child)
-                                val session = uiState.parentCloudSession
-                                if (session != null) {
+                                val session = stateStore.state.value.parentCloudSession
+                                if (session != null && activeBefore.cloudSyncState != ChildCloudSyncState.PENDING_CREATE) {
                                     scope.launch {
-                                        CloudSyncClient.updateChildProfileMetadata(
+                                        val res = CloudSyncClient.updateChildProfileMetadata(
                                             parentSession = session,
-                                            childId = uiState.childId,
+                                            childId = activeBefore.childId,
                                             displayName = child,
-                                            ageBand = uiState.activeChild.ageBand
+                                            ageBand = activeBefore.ageBand,
+                                            avatarId = activeBefore.avatarId,
+                                            status = activeBefore.status
                                         )
+                                        if (res.success) {
+                                            stateStore.markChildMetadataSynced(activeBefore.childId, activeBefore.status, res.message)
+                                        } else {
+                                            stateStore.markChildMetadataFailed(activeBefore.childId, res.message)
+                                        }
                                     }
                                 }
                             },
                             onUpdateGuardianPin = { pin ->
-                                stateStore.updateGuardianPin(pin)
-                                syncNow(pushPolicy = true, pullTelemetry = false)
+                                val newHash = stateStore.updateGuardianPin(pin)
+                                val session = uiState.parentCloudSession
+                                if (newHash != null && session != null) {
+                                    scope.launch {
+                                        val secRes = CloudSyncClient.updateGuardianSecurityPinHash(session, newHash)
+                                        if (secRes.success) {
+                                            CloudSyncClient.migrateLegacyGuardianPinVerifier(
+                                                parentSession = session.copy(
+                                                    idToken = secRes.refreshedToken ?: session.idToken,
+                                                    refreshToken = secRes.refreshedRefreshToken ?: session.refreshToken,
+                                                    idTokenExpiresAtMs = if (secRes.refreshedExpiresAtMs > 0L) secRes.refreshedExpiresAtMs else session.idTokenExpiresAtMs,
+                                                    guardianPinHash = newHash
+                                                ),
+                                                fallbackPinHash = newHash,
+                                                childIds = uiState.children.map { it.childId }
+                                            )
+                                        }
+                                        stateStore.setSyncStatus(secRes.message, isError = !secRes.success)
+                                    }
+                                }
+                            },
+                            onIssueChildUnlockToken = { actionScope ->
+                                stateStore.issueOneTimeChildUnlockToken(actionScope = actionScope)
                             },
                             onUpdateNotificationPrefs = { prefs ->
                                 stateStore.updateNotificationPrefs(prefs)
@@ -1058,9 +1226,34 @@ fun ParentAppRoot(
                                     }
                                 }
                             },
-                            onRemoveActiveChild = { stateStore.removeChild(uiState.selectedChildId) },
+                            onRemoveActiveChild = {
+                                val targetBefore = stateStore.state.value.activeChild
+                                val shouldArchive = !targetBefore.isArchived
+                                val updated = stateStore.setChildArchived(targetBefore.childId, archive = shouldArchive)
+                                val session = stateStore.state.value.parentCloudSession
+                                if (updated != null && session != null && updated.cloudSyncState != ChildCloudSyncState.PENDING_CREATE) {
+                                    scope.launch {
+                                        val res = CloudSyncClient.archiveOrRestoreChildInCloud(
+                                            parentSession = session,
+                                            childId = updated.childId,
+                                            displayName = updated.displayName,
+                                            ageBand = updated.ageBand,
+                                            avatarId = updated.avatarId,
+                                            archive = shouldArchive
+                                        )
+                                        if (res.success) {
+                                            stateStore.markChildMetadataSynced(updated.childId, updated.status, res.message)
+                                        } else {
+                                            stateStore.markChildMetadataFailed(updated.childId, res.message)
+                                        }
+                                    }
+                                }
+                            },
                             onExportPrivacyJson = { stateStore.exportPrivacyJson() },
                             onDeleteEntireFamily = { deleteEntireFamilyNow() },
+                            onDeleteGuardianAccount = { password, deleteFamilyFirst ->
+                                deleteGuardianAuthAccountNow(password, deleteFamilyFirst)
+                            },
                             onResetFamily = { stateStore.resetFamily() },
                             onShowAbout = { showAboutDialog = true },
                             onSwitchRole = onSwitchRole
@@ -1095,8 +1288,27 @@ fun ParentAppRoot(
             AddChildProfileDialog(
                 onDismiss = { showAddChildDialog = false },
                 onAdd = { name, band ->
-                    stateStore.addChildProfile(name, band)
+                    val created = stateStore.addChildProfile(name, band)
                     showAddChildDialog = false
+                    val session = stateStore.state.value.parentCloudSession
+                    if (created != null && session != null) {
+                        scope.launch {
+                            val res = CloudSyncClient.createChildProfileInCloud(
+                                parentSession = session,
+                                childId = created.childId,
+                                displayName = created.displayName,
+                                ageBand = created.ageBand,
+                                policy = created.policy,
+                                avatarId = created.avatarId
+                            )
+                            res.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
+                            if (res.success) {
+                                stateStore.markChildCreateSynced(created.childId, res.message)
+                            } else {
+                                stateStore.markChildCreateFailed(created.childId, res.message)
+                            }
+                        }
+                    }
                 }
             )
         }
@@ -1385,12 +1597,17 @@ private fun MultiChildSwitcherBar(
         ) {
             items(uiState.children) { child ->
                 val selected = child.childId == uiState.selectedChildId
+                val statusSuffix = buildString {
+                    if (child.isArchived) append(" · Archived")
+                    if (child.cloudSyncState != ChildCloudSyncState.SYNCED) append(" · Pending Sync")
+                    if (child.hasMetadataConflict) append(" · Conflict")
+                }
                 FilterChip(
                     selected = selected,
                     onClick = { onSelectChild(child.childId) },
                     label = {
                         Text(
-                            text = "${child.displayName} (${child.ageBand.replace("_", " ")})",
+                            text = "${child.displayName} (${child.ageBand.replace("_", " ")})$statusSuffix",
                             fontSize = 12.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
                         )
@@ -2067,7 +2284,7 @@ private fun ParentDevicesScreen(
                                     color = FamilyGuardColors.PrimaryNavy
                                 )
                                 Text(
-                                    text = "6-Digit Fallback Code: ${cloudChildPair.sixDigitCode} · Zero Guardian credentials included",
+                                    text = "256-bit high-entropy QR · Zero Guardian credentials · 6-digit cloud fallback disabled",
                                     fontSize = 11.sp,
                                     color = FamilyGuardColors.SecondaryText
                                 )
@@ -2304,7 +2521,7 @@ private fun ParentDevicesScreen(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Scan this QR code in the FamilyGuard Child app (includes Guardian Anti-Tamper PIN hash), OR enter the 6-digit code.",
+                        text = "Scan this offline LAN QR code in FamilyGuard Child Mode (AES-256-GCM local Wi-Fi only; zero Guardian PIN hash included), or enter the local LAN code.",
                         fontSize = 12.sp,
                         color = FamilyGuardColors.SecondaryText
                     )
@@ -3486,17 +3703,21 @@ private fun ParentRequestsScreen(
 private fun ParentSettingsScreen(
     uiState: ParentAppUiState,
     isDeletingFamily: Boolean,
+    isDeletingAccount: Boolean,
+    accountDeletionFeedback: String?,
     isFeedbackBusy: Boolean,
     feedbackBanner: String?,
     diagnosticPreview: SanitizedDiagnosticPayload,
-    onSubmitFeedback: (category: String, description: String, attachDiagnostics: Boolean) -> Unit,
+    onSubmitFeedback: (category: String, description: String, attachDiagnostics: Boolean, previewedDiagnostics: SanitizedDiagnosticPayload?) -> Unit,
     onRefreshFeedbackHistory: () -> Unit,
     onUpdateNames: (familyName: String, childName: String) -> Unit,
     onUpdateGuardianPin: (String) -> Unit,
+    onIssueChildUnlockToken: (actionScope: String) -> Pair<ParentSignedUnlockToken, String>?,
     onUpdateNotificationPrefs: (GuardianNotificationPrefs) -> Unit,
     onRemoveActiveChild: () -> Unit,
     onExportPrivacyJson: () -> String,
     onDeleteEntireFamily: () -> Unit,
+    onDeleteGuardianAccount: (password: String, deleteOwnedFamilyFirst: Boolean) -> Unit,
     onResetFamily: () -> Unit,
     onShowAbout: () -> Unit,
     onSwitchRole: () -> Unit
@@ -3506,9 +3727,16 @@ private fun ParentSettingsScreen(
     var childLabel by remember(uiState.childName) { mutableStateOf(uiState.childName) }
     var newPin by remember { mutableStateOf("") }
     var pinSavedNotice by remember { mutableStateOf(false) }
+    var unlockActionScope by remember { mutableStateOf(ChildUnlockTokenCodec.ACTION_ANY) }
+    var issuedUnlockToken by remember { mutableStateOf<Pair<ParentSignedUnlockToken, String>?>(null) }
+    var unlockTokenCopied by remember { mutableStateOf(false) }
+    var unlockTokenError by remember { mutableStateOf<String?>(null) }
     var severityFilter by remember { mutableStateOf("ALL") }
     var privacyExportNotice by remember { mutableStateOf<String?>(null) }
     var showDeleteFamilyConfirm by remember { mutableStateOf(false) }
+    var showDeleteAccountDialog by remember { mutableStateOf(false) }
+    var deleteAccountPassword by remember { mutableStateOf("") }
+    var deleteFamilyWithAccount by remember { mutableStateOf(true) }
     var feedbackCategory by remember { mutableStateOf(FeedbackCategory.BUG_REPORT) }
     var feedbackDesc by remember { mutableStateOf("") }
     var attachDiagnostics by remember { mutableStateOf(false) }
@@ -3605,6 +3833,11 @@ private fun ParentSettingsScreen(
                         )
                     }
 
+                    val frozenPreview = remember(attachDiagnostics, diagnosticPreview.policyVersionNumber, diagnosticPreview.errorCode, diagnosticPreview.syncState) {
+                        DiagnosticScrubber.sanitizePayload(diagnosticPreview)
+                    }
+                    var visibleFeedbackCount by remember { mutableStateOf(10) }
+
                     if (attachDiagnostics) {
                         Column(
                             modifier = Modifier
@@ -3614,12 +3847,12 @@ private fun ParentSettingsScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Text(
-                                text = "Sanitized Diagnostic Payload Preview",
+                                text = "Exact Sanitized Diagnostic Payload Preview (Committed Byte-for-Byte)",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = FamilyGuardColors.PrimaryNavy
                             )
-                            diagnosticPreview.toPreviewMap().forEach { (k, v) ->
+                            frozenPreview.toPreviewMap().forEach { (k, v) ->
                                 Text("$k: $v", fontSize = 10.sp, color = FamilyGuardColors.BodyText)
                             }
                             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
@@ -3641,7 +3874,7 @@ private fun ParentSettingsScreen(
                                     onCheckedChange = { diagnosticConsentConfirmed = it }
                                 )
                                 Text(
-                                    text = "I have reviewed this preview and consent to attach these sanitized technical diagnostics.",
+                                    text = "I have reviewed this exact preview and consent to attach these sanitized technical diagnostics (90-day retention; owner-deletable anytime).",
                                     fontSize = 10.sp,
                                     color = FamilyGuardColors.PrimaryNavy
                                 )
@@ -3651,7 +3884,13 @@ private fun ParentSettingsScreen(
 
                     Button(
                         onClick = {
-                            onSubmitFeedback(feedbackCategory, feedbackDesc, attachDiagnostics && diagnosticConsentConfirmed)
+                            val includeDiag = attachDiagnostics && diagnosticConsentConfirmed
+                            onSubmitFeedback(
+                                feedbackCategory,
+                                feedbackDesc,
+                                includeDiag,
+                                if (includeDiag) frozenPreview else null
+                            )
                             feedbackDesc = ""
                             attachDiagnostics = false
                             diagnosticConsentConfirmed = false
@@ -3675,13 +3914,14 @@ private fun ParentSettingsScreen(
 
                     if (uiState.feedbackHistory.isNotEmpty()) {
                         HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        val shownCount = minOf(visibleFeedbackCount, uiState.feedbackHistory.size)
                         Text(
-                            text = "My Feedback History (${uiState.feedbackHistory.size})",
+                            text = "My Feedback History (showing $shownCount of ${uiState.feedbackHistory.size})",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             color = FamilyGuardColors.PrimaryNavy
                         )
-                        uiState.feedbackHistory.take(8).forEach { fb ->
+                        uiState.feedbackHistory.take(visibleFeedbackCount).forEach { fb ->
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -3711,24 +3951,32 @@ private fun ParentSettingsScreen(
                                 }
                             }
                         }
+                        if (uiState.feedbackHistory.size > visibleFeedbackCount) {
+                            OutlinedButton(
+                                onClick = { visibleFeedbackCount += 10 },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Show More Feedback (${uiState.feedbackHistory.size - visibleFeedbackCount} remaining)")
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Guardian Anti-Tamper PIN Update Card
+        // Guardian Anti-Tamper PIN Update Card (Phase 4: Strictly Guardian-Only Vault)
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
                 colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Guardian Anti-Tamper PIN", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                    Text("Guardian Security PIN (Parent-Only Vault)", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
                     Text(
                         text = if (uiState.guardianPinHash.isNotBlank()) {
-                            "Active (SHA-256 hash: ${uiState.guardianPinHash.take(12)}...)"
+                            "Configured (salted PBKDF2 verifier isolated in guardian-only vault; never synced to Child devices)."
                         } else {
-                            "No PIN configured yet — set a 4–6 digit PIN to lock Child settings."
+                            "No PIN configured yet — set a 4–6 digit Guardian PIN in your parent-only security vault."
                         },
                         fontSize = 12.sp,
                         color = FamilyGuardColors.SecondaryText
@@ -3753,10 +4001,127 @@ private fun ParentSettingsScreen(
                         enabled = newPin.length in 4..6,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Update & Sync Guardian PIN")
+                        Text("Save to Guardian-Only Vault")
                     }
                     if (pinSavedNotice) {
-                        Text("PIN updated and queued for Child devices.", fontSize = 11.sp, color = FamilyGuardColors.StatusEnforcedText)
+                        Text(
+                            "Guardian PIN saved to guardian-only security vault (never copied to Child profiles).",
+                            fontSize = 11.sp,
+                            color = FamilyGuardColors.StatusEnforcedText
+                        )
+                    }
+                }
+            }
+        }
+
+        // Phase 4: Parent-Signed One-Time ECDSA P-256 Child Unlock Authorization Card
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "One-Time Child Unlock Authorization",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = FamilyGuardColors.PrimaryNavy
+                    )
+                    Text(
+                        "Child devices never store your Guardian PIN. Generate a short-lived (5 min), single-use ECDSA P-256 Parent-signed code to authorize pausing VPN, stopping monitor, unpairing, or switching mode on ${uiState.childName}'s device — works completely offline.",
+                        fontSize = 12.sp,
+                        color = FamilyGuardColors.SecondaryText
+                    )
+                    val scopeOptions = listOf(
+                        ChildUnlockTokenCodec.ACTION_ANY to "Any Protected Action",
+                        ChildUnlockTokenCodec.ACTION_PAUSE_VPN to "Pause VPN",
+                        ChildUnlockTokenCodec.ACTION_STOP_MONITOR to "Stop Monitor",
+                        ChildUnlockTokenCodec.ACTION_UNPAIR_DEVICE to "Unpair Child",
+                        ChildUnlockTokenCodec.ACTION_SWITCH_ROLE to "Switch Mode"
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(scopeOptions) { (code, label) ->
+                            FilterChip(
+                                selected = unlockActionScope == code,
+                                onClick = {
+                                    unlockActionScope = code
+                                    issuedUnlockToken = null
+                                    unlockTokenCopied = false
+                                    unlockTokenError = null
+                                },
+                                label = { Text(label, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            val generated = onIssueChildUnlockToken(unlockActionScope)
+                            if (generated != null) {
+                                issuedUnlockToken = generated
+                                unlockTokenCopied = false
+                                unlockTokenError = null
+                            } else {
+                                unlockTokenError = "Hardware/Keystore ECDSA signing key unavailable on this device."
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Generate 5-Min Single-Use Unlock Code")
+                    }
+                    if (unlockTokenError != null) {
+                        Text(unlockTokenError!!, fontSize = 11.sp, color = FamilyGuardColors.ErrorText)
+                    }
+                    val activeIssued = issuedUnlockToken
+                    if (activeIssued != null) {
+                        val (tokObj, encodedTok) = activeIssued
+                        val qrBitmap = remember(encodedTok) { QrCodeGenerator.generateQrBitmap(encodedTok, sizePx = 420) }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FamilyGuardColors.NeutralBackground, RoundedCornerShape(12.dp))
+                                .padding(12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Single-Use Unlock QR · Valid until ${timeFmt.format(Date(tokObj.expiresAtMs))}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = FamilyGuardColors.PrimaryNavy
+                            )
+                            if (qrBitmap != null) {
+                                Image(
+                                    bitmap = qrBitmap.asImageBitmap(),
+                                    contentDescription = "Parent-Signed One-Time Child Unlock QR",
+                                    modifier = Modifier
+                                        .size(180.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color.White)
+                                        .padding(6.dp)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(encodedTok))
+                                        unlockTokenCopied = true
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(if (unlockTokenCopied) "Copied!" else "Copy Code", fontSize = 12.sp)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        issuedUnlockToken = null
+                                        unlockTokenCopied = false
+                                    }
+                                ) {
+                                    Text("Clear", fontSize = 12.sp)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3845,13 +4210,27 @@ private fun ParentSettingsScreen(
                     ) {
                         Text("Save Profile Labels")
                     }
-                    if (uiState.children.size > 1) {
+                    val activeChildrenCount = uiState.children.count { !it.isArchived }
+                    val canToggleArchive = uiState.activeChild.isArchived || activeChildrenCount > 1
+                    if (canToggleArchive) {
                         OutlinedButton(
                             onClick = onRemoveActiveChild,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Remove Profile (${uiState.childName})", color = FamilyGuardColors.ErrorText)
+                            Text(
+                                text = if (uiState.activeChild.isArchived) {
+                                    "Restore Profile (${uiState.childName})"
+                                } else {
+                                    "Archive Profile (${uiState.childName})"
+                                },
+                                color = if (uiState.activeChild.isArchived) FamilyGuardColors.PrimaryNavy else FamilyGuardColors.ErrorText
+                            )
                         }
+                        Text(
+                            text = "Archiving preserves paired device bindings and historical policy revisions without deleting them.",
+                            fontSize = 11.sp,
+                            color = FamilyGuardColors.SecondaryText
+                        )
                     }
                 }
             }
@@ -3963,12 +4342,35 @@ private fun ParentSettingsScreen(
                     }
                     OutlinedButton(
                         onClick = { showDeleteFamilyConfirm = true },
-                        enabled = !isDeletingFamily,
+                        enabled = !isDeletingFamily && !isDeletingAccount,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(10.dp)
                     ) {
                         Text(
-                            text = if (isDeletingFamily) "Deleting Family..." else "Delete Entire Family (Cloud + Local)",
+                            text = if (isDeletingFamily) "Locking & Deleting Family..." else "Delete Entire Family Workspace (Cloud + Local)",
+                            color = FamilyGuardColors.ErrorText
+                        )
+                    }
+                    if (uiState.parentCloudSession != null) {
+                        OutlinedButton(
+                            onClick = {
+                                deleteAccountPassword = ""
+                                showDeleteAccountDialog = true
+                            },
+                            enabled = !isDeletingAccount && !isDeletingFamily,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                text = if (isDeletingAccount) "Re-Authenticating & Deleting Account..." else "Delete Firebase Auth Account (Re-Authenticate)",
+                                color = FamilyGuardColors.ErrorText
+                            )
+                        }
+                    }
+                    if (accountDeletionFeedback != null) {
+                        Text(
+                            text = accountDeletionFeedback,
+                            fontSize = 11.sp,
                             color = FamilyGuardColors.ErrorText
                         )
                     }
@@ -4145,9 +4547,9 @@ private fun ParentSettingsScreen(
     if (showDeleteFamilyConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteFamilyConfirm = false },
-            title = { Text("Delete Entire Family?", color = FamilyGuardColors.ErrorText, fontWeight = FontWeight.Bold) },
+            title = { Text("Delete Entire Family Workspace?", color = FamilyGuardColors.ErrorText, fontWeight = FontWeight.Bold) },
             text = {
-                Text("This permanently deletes your family, child profiles, policies, audit logs, and sync cursors from Cloud Firestore (if linked) and wipes this phone's local Parent store.")
+                Text("This locks your workspace (CLOSING), revokes all bound child devices, paginates and deletes all 14 cloud subcollections (including guardian PIN vault, feedback, and diagnostics), verifies empty, deletes the family root and ownership index, and wipes this phone's local store. Your Firebase Auth login account stays intact unless you separately choose Delete Firebase Auth Account.")
             },
             confirmButton = {
                 Button(
@@ -4157,11 +4559,68 @@ private fun ParentSettingsScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.ErrorText)
                 ) {
-                    Text("Delete Permanently", color = Color.White)
+                    Text("Delete Family Permanently", color = Color.White)
                 }
             },
             dismissButton = {
                 OutlinedButton(onClick = { showDeleteFamilyConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showDeleteAccountDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAccountDialog = false },
+            title = { Text("Delete Firebase Auth Account?", color = FamilyGuardColors.ErrorText, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Deleting your Firebase Auth account permanently removes your guardian sign-in credentials (${uiState.parentCloudSession?.email ?: ""}). Recent re-authentication with your current password is required.",
+                        fontSize = 12.sp
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Checkbox(
+                            checked = deleteFamilyWithAccount,
+                            onCheckedChange = { deleteFamilyWithAccount = it }
+                        )
+                        Text(
+                            text = "Also delete my owned family workspace & all 14 cloud subcollections first (recommended)",
+                            fontSize = 11.sp
+                        )
+                    }
+                    OutlinedTextField(
+                        value = deleteAccountPassword,
+                        onValueChange = { deleteAccountPassword = it },
+                        label = { Text("Current Account Password") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val pwd = deleteAccountPassword
+                        deleteAccountPassword = ""
+                        showDeleteAccountDialog = false
+                        onDeleteGuardianAccount(pwd, deleteFamilyWithAccount)
+                    },
+                    enabled = deleteAccountPassword.isNotBlank() && !isDeletingAccount,
+                    colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.ErrorText)
+                ) {
+                    Text("Re-Auth & Delete Account", color = Color.White)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = {
+                    deleteAccountPassword = ""
+                    showDeleteAccountDialog = false
+                }) {
                     Text("Cancel")
                 }
             }

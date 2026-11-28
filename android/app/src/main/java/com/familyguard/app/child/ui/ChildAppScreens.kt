@@ -115,7 +115,7 @@ fun ChildAppRoot(
                 action = GuardianMonitorService.ACTION_STOP_MONITOR
             }
             context.startService(svc)
-            statusBanner = "Guardian monitor stopped by verified Guardian PIN."
+            statusBanner = "Guardian monitor stopped via verified one-time Parent authorization."
         } catch (_: Throwable) {
         }
     }
@@ -168,7 +168,7 @@ fun ChildAppRoot(
             ProtectedChildAction.UNPAIR_DEVICE -> {
                 startOrToggleVpn(false)
                 stopMonitorNow()
-                stateStore.unpair("Unpaired by verified Guardian PIN")
+                stateStore.unpair("Unpaired via verified one-time Parent authorization")
             }
             ProtectedChildAction.SWITCH_ROLE -> {
                 startOrToggleVpn(false)
@@ -179,7 +179,7 @@ fun ChildAppRoot(
     }
 
     fun requestProtectedAction(action: ProtectedChildAction) {
-        if (stateStore.hasGuardianPin()) {
+        if (stateStore.requiresParentUnlockAuthorization()) {
             pendingPinAction = action
         } else {
             executeProtectedAction(action)
@@ -195,12 +195,18 @@ fun ChildAppRoot(
             return
         }
 
-        // 1. v3.0 / v2.1 Isolated Single-Use Child Pairing Session (FGCHILD30:... or FGCHILD21:...)
+        // 1. v3.1 / v3.0 Isolated Single-Use 256-Bit Child Pairing Session (FGCHILD31:... or FGCHILD30:...)
         val childPair = ChildPairingPayload.fromQrString(trimmed)
         if (childPair != null) {
+            val pilotValidationError = childPair.validateForPilotCloudClaim()
+            if (pilotValidationError != null) {
+                showScanner = false
+                statusBanner = pilotValidationError
+                return
+            }
             showScanner = false
             isClaimingSession = true
-            statusBanner = "Claiming single-use 15-min pairing session with isolated Child identity..."
+            statusBanner = "Claiming single-use 15-min 256-bit QR pairing session with isolated Child identity..."
             scope.launch {
                 val devId = runtimeState.pairedIdentity?.deviceId
                     ?: "child_${UUID.randomUUID().toString().take(8)}"
@@ -362,21 +368,24 @@ fun ChildAppRoot(
             }
         }
 
-        // Anti-Tamper PBKDF2 Guardian PIN Challenge Dialog with 5-Attempt Lockout
+        // Phase 4: Parent-Signed One-Time ECDSA P-256 Unlock Token Challenge with 5-Attempt Lockout
         val targetAction = pendingPinAction
         if (targetAction != null) {
-            GuardianPinChallengeDialog(
+            ParentUnlockTokenChallengeDialog(
                 actionLabel = targetAction.label,
                 onDismiss = { pendingPinAction = null },
-                onVerify = { pin ->
-                    val res = stateStore.verifyGuardianPinWithThrottle(pin)
+                onVerify = { rawToken ->
+                    val res = stateStore.verifyAndConsumeParentUnlockToken(
+                        rawToken = rawToken,
+                        requiredAction = targetAction.name
+                    )
                     if (res.verified) {
                         pendingPinAction = null
                         executeProtectedAction(targetAction)
                     } else if (!res.lockedOut) {
                         stateStore.recordTamperAlert(
-                            action = "CHILD_PIN_FAILED",
-                            details = "Failed Guardian PIN attempt trying to: ${targetAction.label} (${res.remainingAttempts} left)",
+                            action = "CHILD_UNLOCK_FAILED",
+                            details = "Rejected Parent unlock token (${res.reasonCode}) trying to: ${targetAction.label} (${res.remainingAttempts} left)",
                             severity = "CRITICAL"
                         )
                     }
@@ -392,12 +401,12 @@ fun ChildAppRoot(
 }
 
 @Composable
-private fun GuardianPinChallengeDialog(
+private fun ParentUnlockTokenChallengeDialog(
     actionLabel: String,
     onDismiss: () -> Unit,
     onVerify: (String) -> PinVerificationResult
 ) {
-    var pinInput by remember { mutableStateOf("") }
+    var tokenInput by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
@@ -406,23 +415,23 @@ private fun GuardianPinChallengeDialog(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Lock, contentDescription = null, tint = FamilyGuardColors.ErrorText)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Guardian PIN Required", fontWeight = FontWeight.Bold)
+                Text("Parent Unlock Code Required", fontWeight = FontWeight.Bold)
             }
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Enter the 4–6 digit Guardian PBKDF2 anti-tamper PIN to authorize: $actionLabel",
-                    fontSize = 13.sp,
+                    text = "Child devices never store your Guardian PIN. To authorize '$actionLabel', open Parent Mode → Settings → One-Time Child Unlock Authorization and paste the 5-minute single-use FGUNLOCK1 code below (verifies completely offline).",
+                    fontSize = 12.sp,
                     color = FamilyGuardColors.SecondaryText
                 )
                 OutlinedTextField(
-                    value = pinInput,
+                    value = tokenInput,
                     onValueChange = {
-                        pinInput = it.filter { ch -> ch.isDigit() }.take(6)
+                        tokenInput = it.trim()
                         errorMsg = null
                     },
-                    label = { Text("Guardian PIN") },
+                    label = { Text("One-Time Parent Unlock Code (FGUNLOCK1:...)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -440,19 +449,21 @@ private fun GuardianPinChallengeDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val res = onVerify(pinInput)
+                    val res = onVerify(tokenInput)
                     if (!res.verified) {
-                        errorMsg = if (res.lockedOut) {
-                            "PIN temporarily locked for ${res.lockoutRemainingSeconds}s after 5 failed attempts. Parent alerted."
-                        } else {
-                            "Incorrect Guardian PIN (${res.remainingAttempts} attempts remaining). Alert logged."
+                        errorMsg = res.message.ifBlank {
+                            if (res.lockedOut) {
+                                "Unlock temporarily locked for ${res.lockoutRemainingSeconds}s after 5 failed attempts. Parent alerted."
+                            } else {
+                                "Invalid or expired Parent unlock code (${res.remainingAttempts} attempts remaining). Alert logged."
+                            }
                         }
-                        pinInput = ""
+                        tokenInput = ""
                     }
                 },
-                enabled = pinInput.length >= 4
+                enabled = tokenInput.startsWith("FGUNLOCK1:") && tokenInput.length > 20
             ) {
-                Text("Verify PIN")
+                Text("Verify & Authorize")
             }
         },
         dismissButton = {
@@ -570,14 +581,14 @@ fun ChildPairingOnboardingScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Alternative: Paste Pairing Token or 6-Digit LAN Code",
+                        text = "Alternative: Paste 256-Bit Cloud Token or Offline LAN Pairing",
                         style = MaterialTheme.typography.titleMedium,
                         color = FamilyGuardColors.PrimaryNavy
                     )
                     OutlinedTextField(
                         value = manualText,
                         onValueChange = { manualText = it },
-                        label = { Text("Paste Single-Use Cloud Token (FGCHILD31:...) or LAN (FG1:...)") },
+                        label = { Text("Paste 256-Bit Cloud Token (FGCHILD31:...) or LAN (FG1:...)") },
                         modifier = Modifier.fillMaxWidth(),
                         maxLines = 3
                     )
@@ -591,6 +602,11 @@ fun ChildPairingOnboardingScreen(
 
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
+                    Text(
+                        text = "Offline Local Wi-Fi LAN Only (6-digit cloud fallback is disabled for pilot security)",
+                        fontSize = 11.sp,
+                        color = FamilyGuardColors.SecondaryText
+                    )
                     OutlinedTextField(
                         value = childNameInput,
                         onValueChange = { childNameInput = it },
@@ -601,7 +617,7 @@ fun ChildPairingOnboardingScreen(
                     OutlinedTextField(
                         value = pinInput,
                         onValueChange = { pinInput = it.filter { ch -> ch.isDigit() }.take(6) },
-                        label = { Text("6-Digit Offline LAN Code") },
+                        label = { Text("6-Digit Offline LAN Code (Local Wi-Fi Only)") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
                     )

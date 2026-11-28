@@ -26,11 +26,23 @@
 
 ---
 
-## 2. Managing Support Triage Administrators (`platformAdmin/{uid}`)
+## 2. Managing Support Triage Administrators (`platformAdmin/{uid}` — Phase 9 UID-Only Allowlist)
 
-Client code **cannot** create, edit, or delete `/platformAdmin/{uid}` documents (`allow create, update, delete: if false;`).
+Client code **cannot** list, create, edit, or delete `/platformAdmin/{uid}` documents (`allow list, create, update, delete: if false;`). **Zero hardcoded email bypasses** exist in `firestore.rules`, the Android app, or the Companion Web Console.
 
-- **Bootstrapped Owner:** `gunjan.bhatjiwale@gmail.com` (verified email) is recognized automatically by `isPlatformAdmin()`.
+- **Server-Enforced Roles (`isPlatformAdmin()`):**
+  - Requires a verified Firebase Auth email (`email_verified == true`) **and** a Console-provisioned document at `/platformAdmin/{uid}` with `"active": true` and `"role"` set to either `"PLATFORM_OWNER"` or `"SUPPORT_ADMIN"`.
+- **One-Time Project Owner Provisioning (Required Before Opening Support Triage):**
+  1. Sign in with the project owner account and verify the email address.
+  2. Copy the owner's Firebase Auth UID from Firebase Console → Authentication → Users.
+  3. In Firestore Database → Data (`ai-studio-parentalcontrolp-f972d27d-393b-4202-87ed-02bb6b8b2899`), create document `/platformAdmin/{ownerUid}`:
+     ```json
+     {
+       "active": true,
+       "role": "PLATFORM_OWNER",
+       "displayName": "Project Owner"
+     }
+     ```
 - **Adding a Secondary Support Admin:**
   1. Have the administrator sign in and verify their email address.
   2. Copy their Firebase Auth UID from Firebase Console → Authentication → Users.
@@ -42,7 +54,7 @@ Client code **cannot** create, edit, or delete `/platformAdmin/{uid}` documents 
        "displayName": "Support Operator Name"
      }
      ```
-  4. To revoke access immediately, set `"active": false` or delete the document.
+  4. To revoke access immediately, set `"active": false` or delete the `/platformAdmin/{theirUid}` document (takes effect on the next Firestore request).
 
 ---
 
@@ -100,12 +112,31 @@ Client code **cannot** create, edit, or delete `/platformAdmin/{uid}` documents 
 
 ---
 
-## 4. Privacy, 90-Day Diagnostic Retention & Deletion Policy (FR-12, FR-15)
+## 4. Privacy, Verifiable Family Closure, Account Deletion & 90-Day Manual Diagnostic Purge Runbook (FR-12, FR-15, Phase 8)
 
 - **Data Minimization:** Child devices never upload page content, messages, photos, keystrokes, or HTTPS decrypted traffic.
 - **Opt-In Diagnostics:** Disabled by default on every feedback submission. Parents inspect the exact redacted payload preview before consenting. Automated scrubbers strip emails, Bearer/JWT tokens, URLs, 32+ char hex secrets, and credential/PIN pairs.
-- **90-Day Retention:** Each `diagnosticReports/{reportId}` document stamps `retentionUntil = createdAt + 90 days`. On Starter Tier (zero Cloud Functions), Support Admins periodically prune expired diagnostic documents via Firestore TTL policy on field `retentionUntil` (supported natively in Firestore at zero function cost) or manual Support cleanup.
-- **Verifiable Family Deletion:** Guardians can export a secret-scrubbed JSON bundle and permanently delete their family workspace and all subcollections (`children`, `devices`, `deviceAuth`, `policies`, `pairingSessions`, `requests`, `telemetry`, `syncCursors`, `members`, `feedback`, `diagnosticReports`, `auditLogs`, and root `families/{familyId}`) from either Parent Mode or the Companion Web Console.
+- **Verifiable 5-Stage Family Closure (`Delete Entire Family`):**
+  1. **Irreversible `CLOSING` Lock:** Only the verified `PRIMARY_GUARDIAN` transitions `families/{familyId}` to `status: "CLOSING"` (`closingInitiatedAt = serverTimestamp()`, `deletionCheckpoint`). `firestore.rules` immediately blocks all operational writes across all subcollections from secondary guardians, bound child devices, and the owner while permitting Primary Owner device revocation and deletion.
+  2. **Paginated Device Revocation:** Active records in `devices` and `deviceAuth` are paginated and marked `status: "REVOKED"`.
+  3. **Paginated Subcollection Erasure (All 14 Subcollections):** Client paginates via `nextPageToken` (Android REST) or `limit(200)` cursor loops (Web Console) across all 13 listable subcollections (`syncCursors`, `pairingSessions`, `telemetry`, `requests`, `policies`, `devices`, `deviceAuth`, `children`, `diagnosticReports`, `feedback`, `guardianInvitations`, `auditLogs`, `members`) plus direct deterministic deletion of non-listable `guardianSecurity/{ownerUid}`.
+  4. **Fail-Closed Post-Delete Verification:** Client re-queries all 13 listable subcollections (`pageSize=1` / `limit(1)`) and checks `guardianSecurity/{ownerUid}` is absent (`404`). If any residual document remains, deletion halts without removing the root so the guardian can safely resume.
+  5. **Atomic Root & Index Removal:** Only after verification passes empty does the client commit an atomic batch deleting `families/{familyId}` and `guardianFamilyIndex/{ownerUid}`.
+- **Distinct Firebase Auth Account Deletion (`Delete Firebase Account`):**
+  - Deleting a family workspace does **not** automatically delete the guardian's Firebase Auth identity.
+  - Account deletion is a separate explicit workflow requiring immediate recent re-authentication (`accounts:signInWithPassword` on Android; `reauthenticateWithCredential` or `reauthenticateWithPopup` on Web) before invoking `accounts:delete` / `deleteUser(user)`. If the user owns an active family, they may opt to run verified 5-stage family closure first; if family closure is incomplete, account deletion aborts so the guardian retains credentials to finish cleanup.
+- **90-Day Diagnostic Retention & Manual Operator Purge Runbook (Zero Automated TTL Claim on Starter Tier):**
+  - **Honest Retention Posture:** Each `diagnosticReports/{reportId}` document stamps `retentionUntil = createdAt + 90 days`. On Firebase Starter Tier (zero Cloud Functions), **no automatic background deletion is claimed unless a live Firestore TTL policy on `retentionUntil` is separately enabled and verified in Firebase Console**. Until then, 90-day expiry is enforced through this manual operator purge procedure and server-side security rules.
+  - **Server-Side Purge Guard (`firestore.rules`):**
+    - The Primary Owner may delete/withdraw their own family's `diagnosticReports/{reportId}` at any time.
+    - Allowlisted Platform Admins (`isPlatformAdmin()`) may delete a `diagnosticReports/{reportId}` document **only** when `existing().retentionUntil <= request.time` (90-day retention window elapsed) or `existing().deletionStatus == 'PENDING_DELETION'`. Unexpired `ACTIVE` reports cannot be deleted early by Support.
+  - **Monthly Manual Operator Purge Procedure (Firebase Console / Support Admin):**
+    1. Open Firebase Console → Firestore Database (`ai-studio-parentalcontrolp-f972d27d-393b-4202-87ed-02bb6b8b2899`) → **Query Builder** on Collection Group `diagnosticReports`.
+    2. Filter `retentionUntil <= <current UTC timestamp>` (and separately `deletionStatus == "PENDING_DELETION"`).
+    3. Export count and document IDs (never payload contents) into the operator maintenance log.
+    4. Delete all returned expired documents (or delete via Support Admin tool once `retentionUntil <= now`).
+    5. Re-run the same collection-group query and confirm **0 expired `diagnosticReports`** remain; record date, operator UID, and count purged in the pilot compliance log.
+    6. *(Optional future hardening if enabled in GCP Console):* If the project owner enables native Firestore TTL on collection group `diagnosticReports`, field `retentionUntil`, verify TTL status shows `ACTIVE` in Firebase Console → Firestore → Time-to-live before updating this runbook.
 
 ---
 

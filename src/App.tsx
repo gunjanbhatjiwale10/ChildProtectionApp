@@ -6,7 +6,12 @@ import React, { useEffect, useState } from 'react';
 import { User, onAuthStateChanged } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
 import { Download, Shield, X } from 'lucide-react';
-import { auth, db } from './firebase';
+import {
+  PlatformAdminRole,
+  auth,
+  db,
+  resolveVerifiedPlatformAdminRole,
+} from './firebase';
 import { LiveCloudFamilyConsole } from './components/LiveCloudFamilyConsole';
 import { MobileApkDownloadsConsole } from './components/MobileApkDownloadsConsole';
 import { SupportTriageConsole } from './components/SupportTriageConsole';
@@ -14,32 +19,30 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 
 type ConsoleView = 'live_cloud' | 'mobile_apks' | 'support_triage';
 
-const BOOTSTRAP_OWNER_EMAIL = 'gunjan.bhatjiwale@gmail.com';
-
 export default function App() {
   const [activeView, setActiveView] = useState<ConsoleView>('live_cloud');
   const [authUser, setAuthUser] = useState<User | null>(null);
-  const [isPlatformAdmin, setIsPlatformAdmin] = useState(false);
+  const [platformAdminRole, setPlatformAdminRole] = useState<PlatformAdminRole | null>(null);
+  const isPlatformAdmin = platformAdminRole !== null;
   const [showLegalModal, setShowLegalModal] = useState(false);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setAuthUser(nextUser);
       if (!nextUser || !nextUser.emailVerified) {
-        setIsPlatformAdmin(false);
-        return;
-      }
-
-      if (nextUser.email?.toLowerCase() === BOOTSTRAP_OWNER_EMAIL) {
-        setIsPlatformAdmin(true);
+        setPlatformAdminRole(null);
         return;
       }
 
       try {
+        // Phase 9: Strict UID-only allowlist check (zero hardcoded email bypass)
         const snap = await getDoc(doc(db, 'platformAdmin', nextUser.uid));
-        setIsPlatformAdmin(snap.exists() && snap.data()?.active === true);
+        const role = snap.exists()
+          ? resolveVerifiedPlatformAdminRole(snap.data() as Record<string, unknown>)
+          : null;
+        setPlatformAdminRole(role);
       } catch {
-        setIsPlatformAdmin(false);
+        setPlatformAdminRole(null);
       }
     });
     return () => unsub();
@@ -121,7 +124,11 @@ export default function App() {
 
         {activeView === 'support_triage' && (
           <ErrorBoundary>
-            <SupportTriageConsole user={authUser} isPlatformAdmin={isPlatformAdmin} />
+            <SupportTriageConsole
+              user={authUser}
+              isPlatformAdmin={isPlatformAdmin}
+              adminRole={platformAdminRole}
+            />
           </ErrorBoundary>
         )}
       </main>

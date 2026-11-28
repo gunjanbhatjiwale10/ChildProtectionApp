@@ -32,15 +32,16 @@
     },
     "PlatformAdmin": {
       "title": "PlatformAdmin",
-      "description": "Console-provisioned Support/Admin allowlist entry (FR-13). Strictly non-writable by client SDKs.",
+      "description": "Console-provisioned UID-only Support/Admin allowlist entry (FR-13, Phase 9). Zero hardcoded email bypasses; strictly non-writable by client SDKs. Allowed roles: PLATFORM_OWNER, SUPPORT_ADMIN.",
       "type": "object",
       "properties": {
         "adminUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "role": { "type": "string", "enum": ["PLATFORM_ADMIN", "SUPPORT_TRIAGE"] },
+        "role": { "type": "string", "enum": ["PLATFORM_OWNER", "SUPPORT_ADMIN"] },
         "active": { "type": "boolean" },
+        "displayName": { "type": "string", "minLength": 0, "maxLength": 80 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["adminUid", "role", "active"]
+      "required": ["role", "active"]
     },
     "GuardianFamilyIndex": {
       "title": "GuardianFamilyIndex",
@@ -81,6 +82,8 @@
         "schemaVersion": { "type": "integer" },
         "planTier": { "type": "string", "enum": ["FREE_STARTER", "FAMILY_PLUS_PREVIEW"] },
         "notificationPrefs": { "type": "object" },
+        "closingInitiatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp when Primary Owner transitioned the workspace to CLOSING for verified paginated deletion (Phase 8)." },
+        "deletionCheckpoint": { "type": "string", "minLength": 0, "maxLength": 120, "description": "Resumable deletion progress checkpoint (e.g. REVOKING_DEVICES, DELETING:telemetry:p2, VERIFIED_EMPTY) updated only by Primary Owner while CLOSING." },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -90,15 +93,44 @@
         "guardianDisplayName",
         "dpdpConsentAccepted",
         "dpdpConsentVersion",
-        "guardianPinHash",
         "syncCode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GuardianSecurity": {
+      "title": "GuardianSecurity",
+      "description": "Strictly guardian-only PIN verifier vault (/families/{familyId}/guardianSecurity/{guardianUid}) isolated from all Child-readable documents and non-owner accounts (Phase 4).",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "guardianUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "guardianPinHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 160,
+          "pattern": "^([a-f0-9]{64}|pbkdf2_sha256\\$[0-9]{5,6}\\$[a-f0-9]{32}\\$[a-f0-9]{64})$"
+        },
+        "kdfAlgorithm": { "type": "string", "enum": ["PBKDF2_HMAC_SHA256", "SHA256_LEGACY"] },
+        "migrationVersion": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "familyId",
+        "ownerUid",
+        "guardianUid",
+        "guardianPinHash",
+        "kdfAlgorithm",
+        "migrationVersion",
         "createdAt",
         "updatedAt"
       ]
     },
     "FamilyMember": {
       "title": "FamilyMember",
-      "description": "Explicit guardian membership record within a family workspace (FR-04). Child device UIDs are never members.",
+      "description": "Explicit guardian membership record within a family workspace (FR-04, Phase 7). Child device UIDs are never members.",
       "type": "object",
       "properties": {
         "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -108,15 +140,50 @@
         "role": { "type": "string", "enum": ["PRIMARY_GUARDIAN", "GUARDIAN", "READ_ONLY_GUARDIAN"] },
         "status": { "type": "string", "enum": ["ACTIVE", "INVITED", "REVOKED"] },
         "invitedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invitationId": { "type": "string", "minLength": 0, "maxLength": 128, "pattern": "^([a-zA-Z0-9_\\-]+)?$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "revokedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["familyId", "ownerUid", "uid", "role", "status", "invitedBy", "createdAt", "updatedAt"]
     },
+    "GuardianInvitation": {
+      "title": "GuardianInvitation",
+      "description": "Single-use, time-limited (max 7d TTL) secondary guardian invitation issued exclusively by PRIMARY_GUARDIAN (Phase 7). Stores SHA-256 hash of 256-bit secret only; raw secret is carried out-of-band in FGGUARD1: token.",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invitedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["GUARDIAN", "READ_ONLY_GUARDIAN"] },
+        "inviteCodeHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "claimProof": { "type": "string", "minLength": 0, "maxLength": 64, "pattern": "^([a-f0-9]{64})?$" },
+        "status": { "type": "string", "enum": ["OPEN", "ACCEPTED", "REVOKED", "EXPIRED"] },
+        "targetEmailHint": { "type": "string", "minLength": 0, "maxLength": 120 },
+        "claimedByUid": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "claimedAt": { "type": "string", "format": "date-time" },
+        "revokedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "familyId",
+        "ownerUid",
+        "invitedBy",
+        "role",
+        "inviteCodeHash",
+        "claimProof",
+        "status",
+        "claimedByUid",
+        "expiresAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "PairingSession": {
       "title": "PairingSession",
-      "description": "Single-use, time-limited device pairing session generated by Parent Mode (256-bit secret hash or rate-limited 6-digit fallback hash; raw secret never stored).",
+      "description": "Single-use, time-limited (max 20m TTL) 256-bit QR device pairing session generated by Parent Mode (Phase 6: 6-digit numeric cloud fallback disabled for pilot; raw secret never stored).",
       "type": "object",
       "properties": {
         "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -124,7 +191,7 @@
         "childId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "childName": { "type": "string", "minLength": 1, "maxLength": 60 },
         "claimCodeHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
-        "numericCodeHash": { "type": "string", "minLength": 0, "maxLength": 64, "pattern": "^([a-f0-9]{64})?$" },
+        "numericCodeHash": { "type": "string", "minLength": 0, "maxLength": 64, "pattern": "^([a-f0-9]{64})?$", "description": "Deprecated legacy field — forbidden on new creates and NEVER accepted for cloud claim proof in Phase 6+." },
         "claimProof": { "type": "string", "minLength": 0, "maxLength": 64, "pattern": "^([a-f0-9]{64})?$" },
         "status": { "type": "string", "enum": ["PENDING", "OPEN", "CLAIMED", "EXPIRED", "CANCELLED"] },
         "pairingProtocol": { "type": "string", "enum": ["FGCHILD31", "FGCHILD30", "FGCHILD21"] },
@@ -181,7 +248,7 @@
     },
     "ChildProfile": {
       "title": "ChildProfile",
-      "description": "Managed child profile with active versioned asymmetrically signed parental policy, avatar, archive status, and PBKDF2 PIN verifier.",
+      "description": "Managed child profile with active versioned asymmetrically signed parental policy, avatar, and archive status. Never stores guardianPinHash (isolated in guardianSecurity/{guardianUid}).",
       "type": "object",
       "properties": {
         "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -207,7 +274,6 @@
         "vpnFilterEnabled": { "type": "boolean" },
         "activeBonusMinutes": { "type": "integer" },
         "activeBonusExpiresAtMs": { "type": "integer" },
-        "guardianPinHash": { "type": "string", "minLength": 0, "maxLength": 160 },
         "policyChecksum": { "type": "string", "minLength": 0, "maxLength": 64 },
         "policySignature": { "type": "string", "minLength": 0, "maxLength": 256 },
         "policyAlgorithm": { "type": "string", "enum": ["ECDSA_P256", "HMAC_SHA256"] },
@@ -563,9 +629,17 @@
       "schema": { "$ref": "#/entities/Family" },
       "description": "Root family tenant document accessible strictly to the authenticated guardian."
     },
+    "/families/{familyId}/guardianSecurity/{guardianUid}": {
+      "schema": { "$ref": "#/entities/GuardianSecurity" },
+      "description": "Guardian-only PIN verifier vault strictly inaccessible to Child devices and non-owner accounts."
+    },
     "/families/{familyId}/members/{memberUid}": {
       "schema": { "$ref": "#/entities/FamilyMember" },
       "description": "Guardian membership roles (PRIMARY_GUARDIAN, GUARDIAN, READ_ONLY_GUARDIAN) within a family workspace."
+    },
+    "/families/{familyId}/guardianInvitations/{inviteId}": {
+      "schema": { "$ref": "#/entities/GuardianInvitation" },
+      "description": "Single-use, time-limited secondary guardian invitations issued by PRIMARY_GUARDIAN and accepted atomically with members/{uid}."
     },
     "/families/{familyId}/pairingSessions/{sessionId}": {
       "schema": { "$ref": "#/entities/PairingSession" },

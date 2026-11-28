@@ -168,6 +168,17 @@ export async function computePairingClaimHash(
 }
 
 /**
+ * Phase 7: Proof-of-secret hash for single-use secondary guardian invitations (FGGUARD1).
+ * Byte-for-byte identical to Android GuardianInvitePayload.computeGuardianInviteClaimHash().
+ */
+export async function computeGuardianInviteClaimHash(
+  inviteId: string,
+  secretHex: string
+): Promise<string> {
+  return sha256Hex(`FG31_GINV:${inviteId.trim()}:${secretHex.trim().toLowerCase()}`);
+}
+
+/**
  * Salted PBKDF2-HMAC-SHA256 Guardian PIN verifier interoperable with Android OfflineCryptoHelper.
  * Format: pbkdf2_sha256$120000$<32-hex-salt>$<64-hex-derived-key>
  */
@@ -409,19 +420,46 @@ export interface SanitizedDiagnosticPayload {
   capturedAtIso: string;
 }
 
+export type PlatformAdminRole = 'PLATFORM_OWNER' | 'SUPPORT_ADMIN';
+
+export const ALLOWED_PLATFORM_ADMIN_ROLES: readonly PlatformAdminRole[] = [
+  'PLATFORM_OWNER',
+  'SUPPORT_ADMIN',
+];
+
 /**
- * Automated sensitive-value scrubber for opt-in diagnostic reports (FR-12).
- * Strips emails, Bearer/JWT tokens, URLs, hex secrets, and numeric PINs before upload.
+ * Phase 9: Server-authoritative UID allowlist check (mirrors firestore.rules isPlatformAdminDoc).
+ * Zero hardcoded email bypasses — strictly requires active === true and role in [PLATFORM_OWNER, SUPPORT_ADMIN].
+ */
+export function resolveVerifiedPlatformAdminRole(
+  data: Record<string, unknown> | undefined | null
+): PlatformAdminRole | null {
+  if (!data || data.active !== true) return null;
+  const role = data.role;
+  if (role === 'PLATFORM_OWNER' || role === 'SUPPORT_ADMIN') {
+    return role;
+  }
+  return null;
+}
+
+/**
+ * Automated sensitive-value scrubber for opt-in diagnostic reports (FR-12, Phase 9 parity with Android DiagnosticScrubber).
+ * Strips emails, Bearer/JWT tokens, URLs, hex secrets, phone numbers, and credential key-value pairs before preview/upload.
  */
 export function scrubSensitiveDiagnosticText(raw: string, maxLen = 1800): string {
   if (!raw) return '';
   return raw
     .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, 'Bearer [REDACTED_TOKEN]')
-    .replace(/eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+/g, '[REDACTED_JWT]')
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]')
     .replace(/https?:\/\/[^\s"'<>]+/gi, '[REDACTED_URL]')
-    .replace(/\b[a-f0-9]{32,}\b/gi, '[REDACTED_SECRET]')
-    .replace(/(pin|password|secret|token|apikey)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
+    .replace(
+      /\b(password|passwd|pin|secret|token|apikey|api_key|refreshToken|idToken|hmac|privateKey|pairingSecret)\s*[:=]\s*[^\s,;'"\}]+/gi,
+      '$1=[REDACTED]'
+    )
+    .replace(/\b[a-f0-9]{32,128}\b/gi, '[REDACTED_SECRET]')
+    .replace(/\b(?:\+?\d{1,3}[\s-]?)?(?:\d{10}|\d{3}[\s-]\d{3}[\s-]\d{4})\b/g, '[REDACTED_PHONE]')
+    .trim()
     .slice(0, maxLen);
 }
 
@@ -431,14 +469,15 @@ export function buildSanitizedDiagnosticPayload(
   return {
     appVersion: String(input.appVersion || '3.1.0').slice(0, 40),
     buildNumber: String(input.buildNumber || '7').slice(0, 20),
-    osVersion: String(input.osVersion || 'Web Browser').slice(0, 40),
-    deviceModelCoarse: String(input.deviceModelCoarse || 'Desktop Web').slice(0, 80),
-    syncState: String(input.syncState || 'IN_SYNC').slice(0, 40),
-    connectivityState: String(input.connectivityState || 'CLOUD_ONLINE').slice(0, 40),
+    osVersion: scrubSensitiveDiagnosticText(String(input.osVersion || 'Web Browser'), 40) || 'Web Browser',
+    deviceModelCoarse: scrubSensitiveDiagnosticText(String(input.deviceModelCoarse || 'Desktop Web'), 80),
+    syncState: scrubSensitiveDiagnosticText(String(input.syncState || 'IN_SYNC'), 40),
+    connectivityState: scrubSensitiveDiagnosticText(String(input.connectivityState || 'CLOUD_ONLINE'), 40),
     policyVersionNumber: Math.max(0, Math.min(1_000_000, Math.trunc(input.policyVersionNumber ?? 0))),
-    errorCode: scrubSensitiveDiagnosticText(String(input.errorCode || 'NONE'), 80),
+    errorCode: scrubSensitiveDiagnosticText(String(input.errorCode || 'NONE'), 80) || 'NONE',
     scrubbedStackTrace: scrubSensitiveDiagnosticText(String(input.scrubbedStackTrace || ''), 1800),
-    capturedAtIso: new Date().toISOString().slice(0, 30),
+    capturedAtIso: String(input.capturedAtIso || new Date().toISOString()).slice(0, 30),
   };
 }
+
 

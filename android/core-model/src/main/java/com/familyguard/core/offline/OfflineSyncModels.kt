@@ -231,6 +231,23 @@ data class ChildPairingPayload(
 ) {
     fun isV30(): Boolean = (protocol == PROTOCOL_V31 || protocol == PROTOCOL_V30) && pairingSecretHex.length >= 64
 
+    /**
+     * Phase 6: 6-digit numeric cloud pairing (FGCHILD21) is strictly disabled for the external pilot.
+     * Cloud pairing requires high-entropy 256-bit QR payloads (FGCHILD31 / FGCHILD30) within TTL.
+     */
+    fun validateForPilotCloudClaim(nowMillis: Long = System.currentTimeMillis()): String? {
+        if (!isV30()) {
+            return "6-digit numeric cloud pairing is disabled for the pilot. Scan a 256-bit FGCHILD31 QR code from Parent Mode."
+        }
+        if (expiresAtMillis > 0L && nowMillis > expiresAtMillis) {
+            return "This 15-minute pairing QR has expired. Generate a fresh FGCHILD31 QR code in Parent Mode."
+        }
+        return null
+    }
+
+    fun isPilotCloudPairingAllowed(nowMillis: Long = System.currentTimeMillis()): Boolean =
+        validateForPilotCloudClaim(nowMillis) == null
+
     fun computeClaimProof(): String = if (isV30()) {
         OfflineCryptoHelper.computeV30PairingClaimHash(sessionId, pairingSecretHex)
     } else {
@@ -257,7 +274,7 @@ data class ChildPairingPayload(
                 put("code", sixDigitCode)
             }
             put("sec", hmacSecretHex)
-            if (guardianPinHash.isNotBlank()) put("pin", guardianPinHash)
+            // Phase 4: guardianPinHash is strictly guardian-only and NEVER emitted in Child pairing payloads
             put("exp", expiresAtMillis)
         }
         return when {
@@ -313,7 +330,7 @@ data class ChildPairingPayload(
                     sessionId = sid,
                     sixDigitCode = code.ifBlank { psec.take(8).uppercase() },
                     hmacSecretHex = obj.optString("sec", ""),
-                    guardianPinHash = obj.optString("pin", ""),
+                    guardianPinHash = "",
                     expiresAtMillis = obj.optLong("exp", System.currentTimeMillis() + 900_000L),
                     pairingSecretHex = psec,
                     policyPublicKeySpkiB64 = obj.optString("pub", ""),
@@ -368,7 +385,7 @@ data class ChildDeviceCloudSession(
         put("tok", deviceIdToken)
         put("exp", idTokenExpiresAtMs)
         put("sec", hmacSecretHex)
-        put("pin", guardianPinHash)
+        // Phase 4: ChildDeviceCloudSession never stores guardianPinHash
         if (policyPublicKeySpkiB64.isNotBlank()) put("pub", policyPublicKeySpkiB64)
     }
 
@@ -401,7 +418,7 @@ data class ChildDeviceCloudSession(
                     deviceIdToken = tok,
                     idTokenExpiresAtMs = obj.optLong("exp", System.currentTimeMillis() + 3_300_000L),
                     hmacSecretHex = obj.optString("sec", ""),
-                    guardianPinHash = obj.optString("pin", ""),
+                    guardianPinHash = "",
                     policyPublicKeySpkiB64 = obj.optString("pub", "")
                 )
             } catch (_: Throwable) {
@@ -570,7 +587,7 @@ data class PairingInvitePayload(
             put("code", pairingCode)
             put("sec", hmacSecretHex)
             if (!parentHostHint.isNullOrBlank()) put("host", parentHostHint)
-            if (guardianPinHash.isNotBlank()) put("pinHash", guardianPinHash)
+            // Phase 4: LAN pairing invites never carry guardianPinHash
             if (policyPublicKeySpkiB64.isNotBlank()) put("pub", policyPublicKeySpkiB64)
             put("iat", createdAtMillis)
             put("exp", expiresAtMillis)
@@ -594,7 +611,7 @@ data class PairingInvitePayload(
                     pairingCode = obj.getString("code"),
                     hmacSecretHex = obj.getString("sec"),
                     parentHostHint = obj.optString("host").takeIf { it.isNotBlank() },
-                    guardianPinHash = obj.optString("pinHash", ""),
+                    guardianPinHash = "",
                     createdAtMillis = obj.optLong("iat", System.currentTimeMillis()),
                     expiresAtMillis = obj.optLong("exp", System.currentTimeMillis() + 900_000L),
                     policyPublicKeySpkiB64 = obj.optString("pub", "")
@@ -884,7 +901,7 @@ data class OfflinePolicySnapshot(
         put("customAllowedDomains", JSONArray(customAllowedDomains))
         put("blockDirectIpAccess", blockDirectIpAccess)
         put("vpnFilterEnabled", vpnFilterEnabled)
-        put("guardianPinHash", guardianPinHash)
+        // Phase 4: Policies never serialize guardianPinHash to Child devices
         put("remoteRevoked", remoteRevoked)
         put("extraTimeGrants", JSONArray().apply { extraTimeGrants.forEach { put(it.toJson()) } })
         put("issuedAtMillis", issuedAtMillis)
@@ -984,7 +1001,7 @@ data class OfflinePolicySnapshot(
                 customAllowedDomains = allow,
                 blockDirectIpAccess = obj.optBoolean("blockDirectIpAccess", true),
                 vpnFilterEnabled = obj.optBoolean("vpnFilterEnabled", true),
-                guardianPinHash = obj.optString("guardianPinHash", ""),
+                guardianPinHash = "",
                 remoteRevoked = obj.optBoolean("remoteRevoked", false),
                 extraTimeGrants = grants,
                 issuedAtMillis = obj.optLong("issuedAtMillis", System.currentTimeMillis()),

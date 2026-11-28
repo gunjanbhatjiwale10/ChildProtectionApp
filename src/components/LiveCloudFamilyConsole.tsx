@@ -1,14 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  EmailAuthProvider,
   User,
+  deleteUser,
   onAuthStateChanged,
+  reauthenticateWithCredential,
+  reauthenticateWithPopup,
   signInWithPopup,
   signOut,
 } from 'firebase/auth';
 import {
+  Query,
+  QueryDocumentSnapshot,
+  QuerySnapshot,
   Timestamp,
   collection,
+  collectionGroup,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -17,6 +26,7 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
@@ -72,6 +82,7 @@ import {
   SCHEMA_VERSION_V31,
   auth,
   buildSanitizedDiagnosticPayload,
+  computeGuardianInviteClaimHash,
   computePilotInviteHash,
   computeV30PairingClaimHash,
   createUserWithEmailAndPassword,
@@ -81,12 +92,12 @@ import {
   generateHmacSecretHex,
   generatePairingSecret256Hex,
   isValidAgeBand,
-  generateSixDigitCode,
   generateSyncCode,
   googleProvider,
   handleFirestoreError,
   hashGuardianPin,
   normalizePilotInviteCode,
+  resolveVerifiedPlatformAdminRole,
   sanitizeFirestoreId,
   sendEmailVerification,
   sendPasswordResetEmail,
@@ -183,7 +194,8 @@ interface FamilyDoc {
   dpdpConsentVersion: string;
   privacyNoticeVersion?: string;
   pilotInvitationId?: string;
-  guardianPinHash: string;
+  /** @deprecated Legacy pre-v3.1 verifier location; canonical verifier lives in guardianSecurity/{uid}. */
+  guardianPinHash?: string;
   syncCode: string;
   hmacSecretHex?: string;
   policyPublicKeySpkiB64?: string;
@@ -203,6 +215,26 @@ interface FamilyMemberDoc {
   role: 'PRIMARY_GUARDIAN' | 'GUARDIAN' | 'READ_ONLY_GUARDIAN';
   status: 'ACTIVE' | 'INVITED' | 'REVOKED';
   invitedBy: string;
+  invitationId?: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+  revokedAt?: Timestamp;
+}
+
+interface GuardianInvitationDoc {
+  id: string;
+  familyId: string;
+  ownerUid: string;
+  invitedBy: string;
+  role: 'GUARDIAN' | 'READ_ONLY_GUARDIAN';
+  inviteCodeHash: string;
+  claimProof: string;
+  status: 'OPEN' | 'ACCEPTED' | 'REVOKED' | 'EXPIRED';
+  targetEmailHint?: string;
+  claimedByUid: string;
+  expiresAt?: Timestamp;
+  claimedAt?: Timestamp;
+  revokedAt?: Timestamp;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -252,6 +284,7 @@ interface ChildProfileDoc {
   vpnFilterEnabled: boolean;
   activeBonusMinutes: number;
   activeBonusExpiresAtMs: number;
+  /** @deprecated Legacy pre-v3.1 field forbidden on new writes and scrubbed on migration. */
   guardianPinHash?: string;
   policyChecksum?: string;
   policySignature?: string;
@@ -734,13 +767,27 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   const [syncCursors, setSyncCursors] = useState<SyncCursorDoc[]>([]);
   const [telemetryEvents, setTelemetryEvents] = useState<TelemetryEventDoc[]>([]);
   const [members, setMembers] = useState<FamilyMemberDoc[]>([]);
+  const [guardianInvitations, setGuardianInvitations] = useState<GuardianInvitationDoc[]>([]);
   const [feedbackList, setFeedbackList] = useState<FeedbackEntryDoc[]>([]);
+
+  // Phase 7: Multi-guardian invitation & onboarding state
+  const [inviteRole, setInviteRole] = useState<'GUARDIAN' | 'READ_ONLY_GUARDIAN'>('GUARDIAN');
+  const [inviteEmailHint, setInviteEmailHint] = useState('');
+  const [latestGuardianInviteToken, setLatestGuardianInviteToken] = useState('');
+  const [copiedGuardianInvite, setCopiedGuardianInvite] = useState(false);
+  const [joinInviteTokenInput, setJoinInviteTokenInput] = useState('');
+  const [joinedFamilyOverrideId, setJoinedFamilyOverrideId] = useState<string | null>(null);
 
   // Email/Password Auth State (matches Parent Mode in-app sign-in)
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [emailAuthMode, setEmailAuthMode] = useState<'signin' | 'signup'>('signin');
   const [showDeleteFamilyConfirm, setShowDeleteFamilyConfirm] = useState(false);
+  const [deleteFamilyProgress, setDeleteFamilyProgress] = useState<string | null>(null);
+  const [showDeleteAccountConfirm, setShowDeleteAccountConfirm] = useState(false);
+  const [deleteAccountPassword, setDeleteAccountPassword] = useState('');
+  const [deleteOwnedFamilyWithAccount, setDeleteOwnedFamilyWithAccount] = useState(true);
+  const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
 
   const [selectedChildId, setSelectedChildId] = useState<string | null>(null);
   const [activeSection, setActiveSection] = useState<ConsoleSection>('overview');
@@ -769,19 +816,20 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   const [renamingDeviceId, setRenamingDeviceId] = useState<string | null>(null);
   const [renameDeviceDraft, setRenameDeviceDraft] = useState('');
 
-  // v3.1 Parent Feedback Centre state (FR-11 & FR-12)
+  // v3.1 Parent Feedback Centre state (FR-11, FR-12 & Phase 9 preview parity + pagination)
   const [fbCategory, setFbCategory] = useState<FeedbackCategory>('BUG_REPORT');
   const [fbDescription, setFbDescription] = useState('');
   const [fbDiagnosticsOptIn, setFbDiagnosticsOptIn] = useState(false);
   const [fbDiagnosticsConsent, setFbDiagnosticsConsent] = useState(false);
   const [fbErrorCode, setFbErrorCode] = useState('');
   const [fbDiagnosticNote, setFbDiagnosticNote] = useState('');
+  const [fbDiagCapturedAtIso, setFbDiagCapturedAtIso] = useState('');
+  const [fbVisibleLimit, setFbVisibleLimit] = useState(10);
 
   // Separated v3.1 Pairing Modals
   // 1) Isolated Single-Use 15-Min Child Pairing Session (FGCHILD31: - ZERO Guardian tokens)
   const [showChildPairModal, setShowChildPairModal] = useState(false);
   const [activeChildPairPayload, setActiveChildPairPayload] = useState<string>('');
-  const [activeChildPairCode, setActiveChildPairCode] = useState<string>('');
   const [activeChildPairSessionId, setActiveChildPairSessionId] = useState<string>('');
   const [activeChildPairExpiresAtMs, setActiveChildPairExpiresAtMs] = useState<number>(0);
 
@@ -949,6 +997,32 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           return;
         }
 
+        // Phase 7: Check if user is an ACTIVE secondary guardian member in a family
+        if (joinedFamilyOverrideId) {
+          subscribeToFamily(joinedFamilyOverrideId);
+          return;
+        }
+        try {
+          const memberSnap = await getDocs(
+            query(
+              collectionGroup(db, 'members'),
+              where('uid', '==', user.uid),
+              where('status', '==', 'ACTIVE'),
+              limit(1)
+            )
+          );
+          if (!active) return;
+          if (!memberSnap.empty) {
+            const memberFamilyId = String(memberSnap.docs[0].data()?.familyId || '').trim();
+            if (memberFamilyId) {
+              subscribeToFamily(memberFamilyId);
+              return;
+            }
+          }
+        } catch {
+          // Non-fatal if user has no secondary guardian memberships yet
+        }
+
         setFamily(null);
         setFamilyLoaded(true);
       } catch (err) {
@@ -961,18 +1035,20 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       active = false;
       if (unsubFamily) unsubFamily();
     };
-  }, [authReady, user]);
+  }, [authReady, user, joinedFamilyOverrideId]);
 
   // Listen to subcollections once family exists
   useEffect(() => {
     if (!authReady || !user || !family) return;
     const fid = family.id;
+    const ownerUid = family.ownerUid;
+    const isOwner = ownerUid === user.uid;
 
     const childrenPath = `families/${fid}/children`;
     const unsubChildren = onSnapshot(
       query(
         collection(db, childrenPath),
-        where('ownerUid', '==', user.uid),
+        where('ownerUid', '==', ownerUid),
         where('familyId', '==', fid)
       ),
       (snap) => {
@@ -994,7 +1070,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     const unsubDevices = onSnapshot(
       query(
         collection(db, devicesPath),
-        where('ownerUid', '==', user.uid),
+        where('ownerUid', '==', ownerUid),
         where('familyId', '==', fid)
       ),
       (snap) => {
@@ -1012,7 +1088,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     const unsubPolicies = onSnapshot(
       query(
         collection(db, policiesPath),
-        where('ownerUid', '==', user.uid),
+        where('ownerUid', '==', ownerUid),
         where('familyId', '==', fid)
       ),
       (snap) => {
@@ -1031,7 +1107,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     const unsubPairing = onSnapshot(
       query(
         collection(db, pairingPath),
-        where('ownerUid', '==', user.uid),
+        where('ownerUid', '==', ownerUid),
         where('familyId', '==', fid)
       ),
       (snap) => {
@@ -1052,7 +1128,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     const unsubRequests = onSnapshot(
       query(
         collection(db, requestsPath),
-        where('ownerUid', '==', user.uid),
+        where('ownerUid', '==', ownerUid),
         where('familyId', '==', fid)
       ),
       (snap) => {
@@ -1073,7 +1149,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     const unsubAudit = onSnapshot(
       query(
         collection(db, auditPath),
-        where('ownerUid', '==', user.uid),
+        where('ownerUid', '==', ownerUid),
         where('familyId', '==', fid)
       ),
       (snap) => {
@@ -1094,7 +1170,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     const unsubCursors = onSnapshot(
       query(
         collection(db, cursorsPath),
-        where('ownerUid', '==', user.uid),
+        where('ownerUid', '==', ownerUid),
         where('familyId', '==', fid)
       ),
       (snap) => {
@@ -1114,7 +1190,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     const unsubTelemetry = onSnapshot(
       query(
         collection(db, telemetryPath),
-        where('ownerUid', '==', user.uid),
+        where('ownerUid', '==', ownerUid),
         where('familyId', '==', fid)
       ),
       (snap) => {
@@ -1137,7 +1213,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     const unsubMembers = onSnapshot(
       query(
         collection(db, membersPath),
-        where('ownerUid', '==', user.uid),
+        where('ownerUid', '==', ownerUid),
         where('familyId', '==', fid)
       ),
       (snap) => {
@@ -1153,11 +1229,35 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       }
     );
 
+    const unsubInvites = isOwner
+      ? onSnapshot(
+          query(
+            collection(db, `families/${fid}/guardianInvitations`),
+            where('ownerUid', '==', ownerUid),
+            where('familyId', '==', fid)
+          ),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => ({
+                id: d.id,
+                ...(d.data() as Omit<GuardianInvitationDoc, 'id'>),
+              }))
+              .sort(
+                (a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0)
+              );
+            setGuardianInvitations(list);
+          },
+          () => {
+            setGuardianInvitations([]);
+          }
+        )
+      : () => {};
+
     const feedbackPath = `families/${fid}/feedback`;
     const unsubFeedback = onSnapshot(
       query(
         collection(db, feedbackPath),
-        where('ownerUid', '==', user.uid),
+        where('ownerUid', '==', ownerUid),
         where('familyId', '==', fid)
       ),
       (snap) => {
@@ -1186,9 +1286,24 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       unsubCursors();
       unsubTelemetry();
       unsubMembers();
+      unsubInvites();
       unsubFeedback();
     };
   }, [authReady, user, family]);
+
+  const currentMemberRecord = useMemo(
+    () => (user ? members.find((m) => m.uid === user.uid) || null : null),
+    [members, user]
+  );
+
+  const isPrimaryGuardian = Boolean(
+    user && family && family.ownerUid === user.uid
+  );
+
+  const currentGuardianRole: 'PRIMARY_GUARDIAN' | 'GUARDIAN' | 'READ_ONLY_GUARDIAN' =
+    isPrimaryGuardian
+      ? 'PRIMARY_GUARDIAN'
+      : currentMemberRecord?.role || 'READ_ONLY_GUARDIAN';
 
   const selectedChild = useMemo(
     () => children.find((c) => c.id === selectedChildId) || children[0] || null,
@@ -1447,50 +1562,268 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   };
 
   /**
-   * FG30-FR-030: Verifiable Family Deletion across all Firestore subcollections + family root doc.
+   * Phase 8 (FR-15 / FG30-FR-030): Complete, Resumable, Verified 5-Stage Family Closure.
+   * 1. Apply irreversible CLOSING lock on families/{fid}.
+   * 2. Paginate & revoke all active bound devices + deviceAuth bindings.
+   * 3. Paginate (limit 200 + startAfter) and batch-delete all 13 listable subcollections + deterministic guardianSecurity/{ownerUid}.
+   * 4. Post-delete paginated verification across all 14 subcollections (fail-closed if anything remains).
+   * 5. Atomic commit deleting families/{fid} + guardianFamilyIndex/{ownerUid}.
    */
-  const handleDeleteEntireFamily = async () => {
-    if (!user || !family) return;
-    setBusyAction('delete_family');
-    const fid = family.id;
-    try {
-      const subcollections = [
-        'syncCursors',
-        'pairingSessions',
-        'telemetry',
-        'diagnosticReports',
-        'feedback',
-        'members',
-        'auditLogs',
-        'requests',
-        'policies',
-        'devices',
-        'deviceAuth',
-        'children',
-      ];
-      for (const sub of subcollections) {
+  const executeVerifiedFamilyDeletion = async (
+    fid: string,
+    ownerUid: string,
+    currentStatus?: string
+  ): Promise<{ ok: boolean; deletedCount: number; devicesRevoked: number; message: string }> => {
+    const famRef = doc(db, 'families', fid);
+
+    // Stage 1: Irreversible CLOSING lock (resumable if already CLOSING)
+    setDeleteFamilyProgress('Stage 1/5: Locking workspace (CLOSING)...');
+    if (currentStatus !== 'CLOSING') {
+      await updateDoc(famRef, {
+        status: 'CLOSING',
+        closingInitiatedAt: serverTimestamp(),
+        deletionCheckpoint: 'REVOKING_DEVICES',
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(famRef, {
+        deletionCheckpoint: 'RESUMING_REVOCATION',
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    // Stage 2: Paginated device & deviceAuth revocation
+    setDeleteFamilyProgress('Stage 2/5: Revoking bound child devices...');
+    let devicesRevoked = 0;
+    for (const revSub of ['devices', 'deviceAuth'] as const) {
+      let lastDoc: QueryDocumentSnapshot | null = null;
+      let hasMore = true;
+      let guardPages = 0;
+      while (hasMore && guardPages < 100) {
+        guardPages += 1;
+        const q: Query = lastDoc
+          ? query(
+              collection(db, 'families', fid, revSub),
+              where('ownerUid', '==', ownerUid),
+              where('familyId', '==', fid),
+              startAfter(lastDoc),
+              limit(200)
+            )
+          : query(
+              collection(db, 'families', fid, revSub),
+              where('ownerUid', '==', ownerUid),
+              where('familyId', '==', fid),
+              limit(200)
+            );
+        const snap: QuerySnapshot = await getDocs(q);
+        if (snap.empty) {
+          hasMore = false;
+          break;
+        }
+        const revBatch = writeBatch(db);
+        let batchOps = 0;
+        for (const d of snap.docs) {
+          if (d.data().status !== 'REVOKED') {
+            revBatch.update(
+              d.ref,
+              revSub === 'devices'
+                ? { status: 'REVOKED', revokedAt: serverTimestamp(), updatedAt: serverTimestamp() }
+                : { status: 'REVOKED', updatedAt: serverTimestamp() }
+            );
+            batchOps += 1;
+            if (revSub === 'devices') devicesRevoked += 1;
+          }
+        }
+        if (batchOps > 0) {
+          await revBatch.commit();
+        }
+        lastDoc = snap.docs[snap.docs.length - 1];
+        hasMore = snap.docs.length === 200;
+      }
+    }
+
+    // Stage 3: Paginated deletion across all 13 listable subcollections
+    const listableSubcollections = [
+      'syncCursors',
+      'pairingSessions',
+      'telemetry',
+      'requests',
+      'policies',
+      'devices',
+      'deviceAuth',
+      'children',
+      'diagnosticReports',
+      'feedback',
+      'guardianInvitations',
+      'auditLogs',
+      'members',
+    ] as const;
+
+    let deletedCount = 0;
+    for (const sub of listableSubcollections) {
+      let page = 0;
+      while (page < 200) {
+        page += 1;
+        setDeleteFamilyProgress(`Stage 3/5: Deleting ${sub} (page ${page})...`);
         const snap = await getDocs(
           query(
             collection(db, 'families', fid, sub),
-            where('ownerUid', '==', user.uid),
-            where('familyId', '==', fid)
+            where('ownerUid', '==', ownerUid),
+            where('familyId', '==', fid),
+            limit(200)
           )
         );
-        if (!snap.empty) {
-          const batch = writeBatch(db);
-          snap.docs.forEach((d) => batch.delete(d.ref));
-          await batch.commit();
-        }
+        if (snap.empty) break;
+        const batch = writeBatch(db);
+        snap.docs.forEach((d) => batch.delete(d.ref));
+        await batch.commit();
+        deletedCount += snap.docs.length;
+        if (snap.docs.length < 200) break;
       }
-      const rootDeleteBatch = writeBatch(db);
-      rootDeleteBatch.delete(doc(db, 'families', fid));
-      rootDeleteBatch.delete(doc(db, 'guardianFamilyIndex', user.uid));
-      await rootDeleteBatch.commit();
-      setFamily(null);
-      setShowDeleteFamilyConfirm(false);
-      showToast('All Cloud Firestore family records permanently deleted.');
+      await updateDoc(famRef, {
+        deletionCheckpoint: `CLEARED:${sub}`.slice(0, 120),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    // Stage 3b: Deterministic direct deletion of non-listable guardianSecurity/{ownerUid} vault
+    setDeleteFamilyProgress('Stage 3/5: Deleting guardian PIN vault...');
+    const secRef = doc(db, 'families', fid, 'guardianSecurity', ownerUid);
+    const secSnap = await getDoc(secRef);
+    if (secSnap.exists()) {
+      await deleteDoc(secRef);
+      deletedCount += 1;
+    }
+
+    // Stage 4: Post-delete paginated verification across all 14 subcollections (fail-closed)
+    setDeleteFamilyProgress('Stage 4/5: Verifying all 14 subcollections are empty...');
+    await updateDoc(famRef, {
+      deletionCheckpoint: 'VERIFYING_EMPTY',
+      updatedAt: serverTimestamp(),
+    });
+    const residual: string[] = [];
+    for (const sub of listableSubcollections) {
+      const checkSnap = await getDocs(
+        query(
+          collection(db, 'families', fid, sub),
+          where('ownerUid', '==', ownerUid),
+          where('familyId', '==', fid),
+          limit(1)
+        )
+      );
+      if (!checkSnap.empty) {
+        residual.push(sub);
+      }
+    }
+    const secVerifySnap = await getDoc(secRef);
+    if (secVerifySnap.exists()) {
+      residual.push('guardianSecurity');
+    }
+
+    if (residual.length > 0) {
+      return {
+        ok: false,
+        deletedCount,
+        devicesRevoked,
+        message: `Post-delete verification found residual records in: ${residual.join(', ')}. Family remains locked in CLOSING; click Delete again to resume.`,
+      };
+    }
+
+    // Stage 5: Atomic deletion of family root + deterministic guardianFamilyIndex/{ownerUid}
+    setDeleteFamilyProgress('Stage 5/5: Removing family root and ownership index...');
+    const rootDeleteBatch = writeBatch(db);
+    rootDeleteBatch.delete(famRef);
+    rootDeleteBatch.delete(doc(db, 'guardianFamilyIndex', ownerUid));
+    await rootDeleteBatch.commit();
+
+    return {
+      ok: true,
+      deletedCount,
+      devicesRevoked,
+      message: `Family locked (CLOSING), ${devicesRevoked} devices revoked, ${deletedCount} records deleted across 14 verified subcollections, and root/index permanently erased.`,
+    };
+  };
+
+  const handleDeleteEntireFamily = async () => {
+    if (!user || !family) return;
+    if (family.ownerUid !== user.uid) {
+      showToast('Only the Primary Guardian owner may permanently delete the family workspace.');
+      return;
+    }
+    setBusyAction('delete_family');
+    const fid = family.id;
+    try {
+      const result = await executeVerifiedFamilyDeletion(fid, user.uid, family.status);
+      if (result.ok) {
+        setFamily(null);
+        setShowDeleteFamilyConfirm(false);
+        setDeleteFamilyProgress(null);
+        showToast(result.message);
+      } else {
+        setDeleteFamilyProgress(result.message);
+        showToast(result.message);
+      }
     } catch (err) {
+      setDeleteFamilyProgress(null);
       handleFirestoreError(err, OperationType.DELETE, `families/${fid}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  /**
+   * Phase 8: Distinct Firebase Auth Account Deletion Flow.
+   * Requires recent re-authentication (Email/Password or Google popup) before calling deleteUser(user),
+   * optionally running verified 5-stage family deletion first so no orphaned workspace remains.
+   */
+  const handleDeleteAuthAccount = async () => {
+    if (!user) return;
+    setBusyAction('delete_account');
+    setDeleteAccountError(null);
+    try {
+      const usesPassword = user.providerData.some((p) => p.providerId === 'password');
+      const usesGoogle = user.providerData.some((p) => p.providerId === 'google.com');
+
+      if (usesPassword) {
+        if (!user.email || !deleteAccountPassword.trim()) {
+          setDeleteAccountError('Enter your current account password to complete recent re-authentication.');
+          return;
+        }
+        const credential = EmailAuthProvider.credential(user.email, deleteAccountPassword);
+        await reauthenticateWithCredential(user, credential);
+      } else if (usesGoogle) {
+        await reauthenticateWithPopup(user, googleProvider);
+      }
+
+      if (deleteOwnedFamilyWithAccount && family && family.ownerUid === user.uid) {
+        const famRes = await executeVerifiedFamilyDeletion(family.id, user.uid, family.status);
+        if (!famRes.ok) {
+          setDeleteAccountError(
+            `Account was NOT deleted because family deletion did not finish: ${famRes.message}`
+          );
+          return;
+        }
+        setFamily(null);
+      }
+
+      await deleteUser(user);
+      setDeleteAccountPassword('');
+      setShowDeleteAccountConfirm(false);
+      setDeleteFamilyProgress(null);
+      showToast('Firebase Auth account permanently deleted.');
+    } catch (err: unknown) {
+      const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: string }).code) : '';
+      if (code === 'auth/requires-recent-login') {
+        setDeleteAccountError(
+          'Firebase requires a more recent sign-in before deleting this account. Re-enter your password or sign in again and retry.'
+        );
+      } else if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+        setDeleteAccountError('Current password is incorrect. Re-authentication failed.');
+      } else if (code === 'auth/popup-closed-by-user') {
+        setDeleteAccountError('Google re-authentication popup was closed before completing.');
+      } else {
+        setDeleteAccountError(err instanceof Error ? err.message : 'Account deletion failed. Please retry.');
+      }
     } finally {
       setBusyAction(null);
     }
@@ -1512,16 +1845,15 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     setBusyAction('onboard');
 
     try {
-      // Check if user is a platform admin (can bootstrap without invite code) or validate single-use Pilot Invite Code
-      let isAdminBootstrap =
-        user.email?.toLowerCase() === 'gunjan.bhatjiwale@gmail.com' && user.emailVerified;
-      if (!isAdminBootstrap) {
-        try {
-          const adminSnap = await getDoc(doc(db, 'platformAdmin', user.uid));
-          isAdminBootstrap = adminSnap.exists() && adminSnap.data()?.active === true;
-        } catch {
-          isAdminBootstrap = false;
-        }
+      // Phase 9: Check strictly UID-only platformAdmin/{uid} allowlist (zero hardcoded email bypass)
+      let isAdminBootstrap = false;
+      try {
+        const adminSnap = await getDoc(doc(db, 'platformAdmin', user.uid));
+        isAdminBootstrap =
+          adminSnap.exists() &&
+          resolveVerifiedPlatformAdminRole(adminSnap.data() as Record<string, unknown>) !== null;
+      } catch {
+        isAdminBootstrap = false;
       }
 
       const normalizedInvite = normalizePilotInviteCode(onboardPilotCode);
@@ -1626,7 +1958,6 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           dpdpConsentVersion: 'DPDP-IN-2023-v3.1',
           privacyNoticeVersion: PRIVACY_NOTICE_VERSION_V31,
           consentTimestamp: serverTimestamp(),
-          guardianPinHash: pinHash,
           syncCode,
           hmacSecretHex,
           schemaVersion: SCHEMA_VERSION_V31,
@@ -1638,6 +1969,18 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           familyDocPayload.pilotInvitationId = invDocId;
         }
         atomicBatch.set(doc(db, 'families', fid), familyDocPayload);
+
+        // Phase 4: Store Guardian PIN verifier strictly in guardian-only vault (never on Child docs)
+        atomicBatch.set(doc(db, 'families', fid, 'guardianSecurity', user.uid), {
+          familyId: fid,
+          ownerUid: user.uid,
+          guardianUid: user.uid,
+          guardianPinHash: pinHash,
+          kdfAlgorithm: 'PBKDF2_HMAC_SHA256',
+          migrationVersion: 1,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
 
         atomicBatch.set(doc(db, 'families', fid, 'members', user.uid), {
           familyId: fid,
@@ -1673,7 +2016,6 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           vpnFilterEnabled: true,
           activeBonusMinutes: 0,
           activeBonusExpiresAtMs: 0,
-          guardianPinHash: pinHash,
           policyChecksum,
           policySignature,
           publishedByActor: 'WEB_CONSOLE',
@@ -1771,6 +2113,8 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         ownerUid: user.uid,
         displayName: newChildName.trim().slice(0, 60),
         ageBand: newChildAgeBand,
+        avatarId: 'avatar_default',
+        status: 'ACTIVE',
         policyVersion: 1,
         dailyTotalLimitMinutes: preset.dailyLimit,
         instantLockActive: false,
@@ -1787,10 +2131,10 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         vpnFilterEnabled: true,
         activeBonusMinutes: 0,
         activeBonusExpiresAtMs: 0,
-        guardianPinHash: family.guardianPinHash || '',
         policyChecksum,
         policySignature,
         publishedByActor: 'WEB_CONSOLE',
+        schemaVersion: SCHEMA_VERSION_V31,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1804,6 +2148,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         rollbackFromVersion: 0,
         policyChecksum,
         policySignature,
+        schemaVersion: SCHEMA_VERSION_V31,
         dailyTotalLimitMinutes: preset.dailyLimit,
         instantLockActive: false,
         bedtimeEnabled: true,
@@ -1839,23 +2184,43 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     }
   };
 
-  const handleDeleteChild = async (child: ChildProfileDoc) => {
-    if (!user || !family || children.length <= 1) return;
+  const handleToggleArchiveChild = async (child: ChildProfileDoc) => {
+    if (!user || !family) return;
+    const isCurrentlyArchived = child.status === 'ARCHIVED';
+    const nextStatus = isCurrentlyArchived ? 'ACTIVE' : 'ARCHIVED';
+    if (!isCurrentlyArchived) {
+      const remainingActive = children.filter(
+        (c) => c.id !== child.id && c.status !== 'ARCHIVED'
+      ).length;
+      if (remainingActive < 1) {
+        showToast('At least one active child profile must remain in the family.');
+        return;
+      }
+    }
     const path = `families/${family.id}/children/${child.id}`;
-    setBusyAction(`del_${child.id}`);
+    setBusyAction(`archive_${child.id}`);
     try {
-      await deleteDoc(doc(db, 'families', family.id, 'children', child.id));
+      await updateDoc(doc(db, 'families', family.id, 'children', child.id), {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
       await appendAudit(
         family.id,
         user.uid,
-        'CHILD_PROFILE_REMOVED',
-        'WARNING',
+        isCurrentlyArchived ? 'CHILD_PROFILE_RESTORED' : 'CHILD_PROFILE_ARCHIVED',
+        isCurrentlyArchived ? 'INFO' : 'WARNING',
         child.displayName,
-        `Removed child profile ${child.displayName} (${child.id}).`
+        isCurrentlyArchived
+          ? `Restored child profile ${child.displayName} (${child.id}) to ACTIVE status.`
+          : `Archived child profile ${child.displayName} (${child.id}) while preserving paired devices and policy history.`
       );
-      showToast(`Removed child profile ${child.displayName}.`);
+      showToast(
+        isCurrentlyArchived
+          ? `Restored ${child.displayName} to ACTIVE.`
+          : `Archived ${child.displayName} (devices & policy history preserved).`
+      );
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, path);
+      handleFirestoreError(err, OperationType.UPDATE, path);
     } finally {
       setBusyAction(null);
     }
@@ -1923,7 +2288,6 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     batch.update(doc(db, 'families', family.id, 'children', targetChild.id), {
       ...patch,
       policyVersion: nextVersion,
-      guardianPinHash: family.guardianPinHash || targetChild.guardianPinHash || '',
       policyChecksum,
       policySignature,
       publishedByActor: 'WEB_CONSOLE',
@@ -2467,6 +2831,26 @@ export const LiveCloudFamilyConsole: React.FC = () => {
     }
   };
 
+  const previewedDiagnosticPayload = useMemo(
+    () =>
+      buildSanitizedDiagnosticPayload({
+        appVersion: '3.1.0',
+        buildNumber: '7',
+        osVersion:
+          typeof navigator !== 'undefined'
+            ? String(navigator.platform || 'Web Browser').slice(0, 40)
+            : 'Web Browser',
+        deviceModelCoarse: 'Companion Web Console',
+        syncState: 'IN_SYNC',
+        connectivityState: 'CLOUD_ONLINE',
+        policyVersionNumber: selectedChild?.policyVersion ?? 0,
+        errorCode: fbErrorCode || 'NONE',
+        scrubbedStackTrace: fbDiagnosticNote || '',
+        capturedAtIso: fbDiagCapturedAtIso || new Date().toISOString().slice(0, 30),
+      }),
+    [selectedChild?.policyVersion, fbErrorCode, fbDiagnosticNote, fbDiagCapturedAtIso]
+  );
+
   const handleSubmitFeedback = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !family) return;
@@ -2490,7 +2874,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       const batch = writeBatch(db);
       const feedbackPayload: Record<string, unknown> = {
         familyId: family.id,
-        ownerUid: user.uid,
+        ownerUid: family.ownerUid,
         submittedByUid: user.uid,
         category: fbCategory,
         description: cleanDesc.slice(0, 2000),
@@ -2514,30 +2898,18 @@ export const LiveCloudFamilyConsole: React.FC = () => {
 
       batch.set(doc(db, 'families', family.id, 'feedback', feedbackId), feedbackPayload);
 
+      // Phase 9: Exact preview-to-payload parity — commit the exact previewedDiagnosticPayload object shown to the parent;
+      // when diagnosticsOptIn is false, ZERO diagnosticReports document is written.
       if (fbDiagnosticsOptIn) {
-        const sanitizedPayload = buildSanitizedDiagnosticPayload({
-          appVersion: '3.1.0',
-          buildNumber: '7',
-          osVersion:
-            typeof navigator !== 'undefined'
-              ? String(navigator.platform || 'Web Browser').slice(0, 40)
-              : 'Web Browser',
-          deviceModelCoarse: 'Companion Web Console',
-          syncState: 'IN_SYNC',
-          connectivityState: 'CLOUD_ONLINE',
-          policyVersionNumber: selectedChild?.policyVersion ?? 0,
-          errorCode: fbErrorCode || 'NONE',
-          scrubbedStackTrace: fbDiagnosticNote || '',
-        });
         const retentionUntilMs = Date.now() + 90 * 24 * 60 * 60_000;
         batch.set(doc(db, 'families', family.id, 'diagnosticReports', reportId), {
           familyId: family.id,
-          ownerUid: user.uid,
+          ownerUid: family.ownerUid,
           submittedByUid: user.uid,
           feedbackId,
           consentVersion: DIAGNOSTIC_CONSENT_VERSION_V31,
           dataCategories: ['app_metadata', 'sync_state', 'policy_version', 'scrubbed_error'],
-          sanitizedPayload,
+          sanitizedPayload: previewedDiagnosticPayload,
           retentionUntil: Timestamp.fromMillis(retentionUntilMs),
           deletionStatus: 'ACTIVE',
           createdAt: serverTimestamp(),
@@ -2547,7 +2919,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       await batch.commit();
       await appendAudit(
         family.id,
-        user.uid,
+        family.ownerUid,
         'FEEDBACK_SUBMITTED',
         'INFO',
         fbCategory,
@@ -2560,6 +2932,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       setFbDiagnosticNote('');
       setFbDiagnosticsOptIn(false);
       setFbDiagnosticsConsent(false);
+      setFbDiagCapturedAtIso('');
       showToast('Feedback submitted to Support Triage.');
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, fbPath);
@@ -2608,36 +2981,289 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       return;
     }
     setBusyAction('pin_update');
-    const path = `families/${family.id}`;
+    const secPath = `families/${family.id}/guardianSecurity/${user.uid}`;
     try {
       const hash = await hashGuardianPin(clean);
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'families', family.id), {
-        guardianPinHash: hash,
-        updatedAt: serverTimestamp(),
-      });
-      // Sync PBKDF2 PIN verifier onto each child doc so isolated Child devices receive it
-      for (const child of children) {
-        batch.update(doc(db, 'families', family.id, 'children', child.id), {
+      const secRef = doc(db, 'families', family.id, 'guardianSecurity', user.uid);
+      const existingSec = await getDoc(secRef);
+      if (existingSec.exists()) {
+        await updateDoc(secRef, {
           guardianPinHash: hash,
-          policyVersion: child.policyVersion + 1,
-          publishedByActor: 'WEB_CONSOLE',
+          kdfAlgorithm: 'PBKDF2_HMAC_SHA256',
+          migrationVersion: 1,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(secRef, {
+          familyId: family.id,
+          ownerUid: user.uid,
+          guardianUid: user.uid,
+          guardianPinHash: hash,
+          kdfAlgorithm: 'PBKDF2_HMAC_SHA256',
+          migrationVersion: 1,
+          createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       }
-      await batch.commit();
+
+      // Safe two-step legacy migration: only after guardianSecurity/{uid} is confirmed,
+      // scrub any legacy pre-v3.1 guardianPinHash from child profile documents.
+      const legacyChildren = children.filter((child) => Boolean(child.guardianPinHash));
+      if (legacyChildren.length > 0) {
+        const cleanupBatch = writeBatch(db);
+        for (const child of legacyChildren) {
+          cleanupBatch.update(doc(db, 'families', family.id, 'children', child.id), {
+            guardianPinHash: deleteField(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await cleanupBatch.commit();
+      }
+
       await appendAudit(
         family.id,
         user.uid,
         'GUARDIAN_PIN_UPDATED',
         'WARNING',
         family.familyName,
-        'Updated salted PBKDF2-HMAC-SHA256 (120k iterations) Guardian anti-tamper PIN across all child profiles.'
+        'Updated salted PBKDF2-HMAC-SHA256 Guardian PIN in guardian-only security vault (isolated from Child profiles).'
       );
       setNewGuardianPin('');
-      showToast('PBKDF2 Guardian PIN updated and synced to Child profiles.');
+      showToast(
+        'Guardian PIN saved to guardian-only vault. Child protected actions now use one-time Parent-signed unlock tokens.'
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, secPath);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  // Phase 7: Primary Guardian issues a single-use 72h secondary guardian invitation (FGGUARD1:)
+  const handleCreateGuardianInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !family || !isPrimaryGuardian) return;
+    setBusyAction('guardian_invite_create');
+    const inviteId = sanitizeFirestoreId(`ginv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+    const secretHex = generatePairingSecret256Hex();
+    const expiresAtMs = Date.now() + 72 * 60 * 60 * 1000;
+    const invPath = `families/${family.id}/guardianInvitations/${inviteId}`;
+    try {
+      const inviteCodeHash = await computeGuardianInviteClaimHash(inviteId, secretHex);
+      const payload: Record<string, unknown> = {
+        familyId: family.id,
+        ownerUid: family.ownerUid,
+        invitedBy: user.uid,
+        role: inviteRole,
+        inviteCodeHash,
+        claimProof: '',
+        status: 'OPEN',
+        claimedByUid: '',
+        expiresAt: Timestamp.fromMillis(expiresAtMs),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      const cleanHint = inviteEmailHint.trim().slice(0, 120);
+      if (cleanHint) {
+        payload.targetEmailHint = cleanHint;
+      }
+      await setDoc(doc(db, 'families', family.id, 'guardianInvitations', inviteId), payload);
+      await appendAudit(
+        family.id,
+        family.ownerUid,
+        'GUARDIAN_INVITE_CREATED',
+        'INFO',
+        inviteId,
+        `Issued single-use 72h ${inviteRole} invitation (${inviteId}).`
+      );
+      const tokenObj = {
+        v: 1,
+        f: family.id,
+        o: family.ownerUid,
+        i: inviteId,
+        s: secretHex,
+        r: inviteRole,
+        n: family.familyName.slice(0, 80),
+        e: expiresAtMs,
+        p: FIREBASE_PROJECT_ID,
+        d: FIREBASE_DATABASE_ID,
+      };
+      setLatestGuardianInviteToken(`FGGUARD1:${JSON.stringify(tokenObj)}`);
+      setInviteEmailHint('');
+      setCopiedGuardianInvite(false);
+      showToast(`Single-use ${inviteRole} invitation created.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, invPath);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRevokeGuardianInvite = async (inviteId: string) => {
+    if (!user || !family || !isPrimaryGuardian) return;
+    setBusyAction(`revoke_inv_${inviteId}`);
+    const invPath = `families/${family.id}/guardianInvitations/${inviteId}`;
+    try {
+      await updateDoc(doc(db, 'families', family.id, 'guardianInvitations', inviteId), {
+        status: 'REVOKED',
+        revokedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await appendAudit(
+        family.id,
+        family.ownerUid,
+        'GUARDIAN_INVITE_REVOKED',
+        'WARNING',
+        inviteId,
+        `Revoked open guardian invitation ${inviteId}.`
+      );
+      showToast('Guardian invitation revoked.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, invPath);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleUpdateMemberRole = async (
+    member: FamilyMemberDoc,
+    nextRole: 'GUARDIAN' | 'READ_ONLY_GUARDIAN'
+  ) => {
+    if (!user || !family || !isPrimaryGuardian) return;
+    if (member.role === 'PRIMARY_GUARDIAN' || member.status === 'REVOKED') return;
+    setBusyAction(`role_${member.uid}`);
+    const path = `families/${family.id}/members/${member.uid}`;
+    try {
+      await updateDoc(doc(db, 'families', family.id, 'members', member.uid), {
+        role: nextRole,
+        updatedAt: serverTimestamp(),
+      });
+      await appendAudit(
+        family.id,
+        family.ownerUid,
+        'GUARDIAN_ROLE_UPDATED',
+        'WARNING',
+        member.displayName || member.uid,
+        `Updated secondary guardian ${member.uid} role to ${nextRole}.`
+      );
+      showToast(`Updated ${member.displayName || member.uid} to ${nextRole}.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRevokeMember = async (member: FamilyMemberDoc) => {
+    if (!user || !family || !isPrimaryGuardian) return;
+    if (member.role === 'PRIMARY_GUARDIAN' || member.status === 'REVOKED') return;
+    setBusyAction(`revoke_member_${member.uid}`);
+    const path = `families/${family.id}/members/${member.uid}`;
+    try {
+      await updateDoc(doc(db, 'families', family.id, 'members', member.uid), {
+        status: 'REVOKED',
+        revokedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await appendAudit(
+        family.id,
+        family.ownerUid,
+        'GUARDIAN_MEMBER_REVOKED',
+        'CRITICAL',
+        member.displayName || member.uid,
+        `Revoked secondary guardian ${member.uid}. Server rules cut off access immediately.`
+      );
+      showToast(`Revoked access for ${member.displayName || member.uid}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  // Phase 7: Verified secondary guardian atomically accepts an FGGUARD1: invitation on onboarding
+  const handleAcceptGuardianInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    setAuthError(null);
+    const raw = joinInviteTokenInput.trim();
+    if (!raw.startsWith('FGGUARD1:')) {
+      setAuthError('Invalid guardian invitation format. Paste the complete FGGUARD1: token.');
+      return;
+    }
+    let parsed: {
+      f?: string;
+      o?: string;
+      i?: string;
+      s?: string;
+      r?: string;
+      n?: string;
+      e?: number;
+    };
+    try {
+      parsed = JSON.parse(raw.slice('FGGUARD1:'.length));
+    } catch {
+      setAuthError('Guardian invitation JSON could not be parsed.');
+      return;
+    }
+    const targetFid = String(parsed.f || '').trim();
+    const targetOwnerUid = String(parsed.o || '').trim();
+    const inviteId = String(parsed.i || '').trim();
+    const secretHex = String(parsed.s || '').trim().toLowerCase();
+    const role = String(parsed.r || '').trim();
+    const expiresAtMs = Number(parsed.e || 0);
+
+    if (
+      !targetFid ||
+      !targetOwnerUid ||
+      !inviteId ||
+      !/^[a-f0-9]{64}$/.test(secretHex) ||
+      (role !== 'GUARDIAN' && role !== 'READ_ONLY_GUARDIAN')
+    ) {
+      setAuthError('Malformed or unauthorized guardian invitation payload.');
+      return;
+    }
+    if (expiresAtMs <= Date.now()) {
+      setAuthError('This guardian invitation has expired. Ask the Primary Guardian for a new invite.');
+      return;
+    }
+    if (targetOwnerUid === user.uid) {
+      setAuthError('Primary Guardian cannot accept their own secondary guardian invitation.');
+      return;
+    }
+
+    setBusyAction('accept_guardian_invite');
+    try {
+      const claimProof = await computeGuardianInviteClaimHash(inviteId, secretHex);
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'families', targetFid, 'guardianInvitations', inviteId), {
+        status: 'ACCEPTED',
+        claimProof,
+        claimedByUid: user.uid,
+        claimedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'families', targetFid, 'members', user.uid), {
+        familyId: targetFid,
+        ownerUid: targetOwnerUid,
+        uid: user.uid,
+        displayName: (user.displayName || user.email?.split('@')[0] || 'Co-Guardian').slice(0, 80),
+        role,
+        status: 'ACTIVE',
+        invitedBy: targetOwnerUid,
+        invitationId: inviteId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      setJoinInviteTokenInput('');
+      setJoinedFamilyOverrideId(targetFid);
+      showToast(`Joined ${parsed.n || 'family workspace'} as ${role}.`);
+    } catch (err: any) {
+      setAuthError(
+        err?.message ||
+          'Guardian invitation was rejected (expired, revoked, already used, or wrong secret).'
+      );
     } finally {
       setBusyAction(null);
     }
@@ -2660,18 +3286,16 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       }
       const sessionId = sanitizeFirestoreId(`pair_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
       const pairingSecret256Hex = generatePairingSecret256Hex();
-      const displaySixDigitCode = generateSixDigitCode();
       const claimCodeHash = await computeV30PairingClaimHash(sessionId, pairingSecret256Hex);
-      const numericCodeHash = await sha256Hex(`FG31_NUM:${sessionId}:${displaySixDigitCode}`);
       const expiresAtMs = Date.now() + 15 * 60_000;
 
+      // Phase 6: 6-digit numeric cloud pairing fallback (numericCodeHash) is strictly disabled for the pilot.
       await setDoc(doc(db, 'families', family.id, 'pairingSessions', sessionId), {
         familyId: family.id,
         ownerUid: user.uid,
         childId: selectedChild.id,
         childName: selectedChild.displayName.slice(0, 60),
         claimCodeHash,
-        numericCodeHash,
         claimProof: '',
         pairingProtocol: 'FGCHILD31',
         createdByUid: user.uid,
@@ -2693,7 +3317,6 @@ export const LiveCloudFamilyConsole: React.FC = () => {
         cid: selectedChild.id,
         cn: selectedChild.displayName,
         sid: sessionId,
-        code: displaySixDigitCode,
         psec: pairingSecret256Hex,
         sec: secretHex,
         exp: expiresAtMs,
@@ -2701,12 +3324,9 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       if (family.policyPublicKeySpkiB64) {
         qrObj.pub = family.policyPublicKeySpkiB64;
       }
-      if (family.guardianPinHash) {
-        qrObj.pin = family.guardianPinHash;
-      }
+      // Phase 4: Never include guardianPinHash in Child QR pairing payloads.
 
       setActiveChildPairSessionId(sessionId);
-      setActiveChildPairCode(displaySixDigitCode);
       setActiveChildPairExpiresAtMs(expiresAtMs);
       setActiveChildPairPayload(`FGCHILD31:${JSON.stringify(qrObj)}`);
       setShowChildPairModal(true);
@@ -2727,7 +3347,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
   };
 
   const handleCancelActivePairingSession = async () => {
-    if (!family || !activeChildPairSessionId) return;
+    if (!user || !family || !activeChildPairSessionId) return;
     try {
       await updateDoc(
         doc(db, 'families', family.id, 'pairingSessions', activeChildPairSessionId),
@@ -2736,6 +3356,14 @@ export const LiveCloudFamilyConsole: React.FC = () => {
           cancelledAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         }
+      );
+      await appendAudit(
+        family.id,
+        user.uid,
+        'PAIRING_SESSION_CANCELLED',
+        'INFO',
+        selectedChild?.displayName || activeChildPairSessionId,
+        `Cancelled active Child pairing session (${activeChildPairSessionId}).`
       );
       showToast('Pairing session cancelled immediately.');
       setShowChildPairModal(false);
@@ -3137,6 +3765,41 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             </span>
           </button>
         </form>
+
+        {/* Phase 7: Secondary Guardian Invitation Acceptance */}
+        <form
+          onSubmit={handleAcceptGuardianInvite}
+          className="mt-6 rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4"
+        >
+          <div className="space-y-1">
+            <h3 className="text-sm font-bold text-white flex items-center gap-2">
+              <Users className="w-4 h-4 text-emerald-400" />
+              <span>Join an Existing Family as Co-Guardian (Phase 7)</span>
+            </h3>
+            <p className="text-xs text-slate-400">
+              Invited by a Primary Guardian? Paste the single-use <span className="font-mono text-slate-200">FGGUARD1:</span> invitation token to join with your assigned <span className="font-mono text-slate-200">GUARDIAN</span> or <span className="font-mono text-slate-200">READ_ONLY_GUARDIAN</span> role.
+            </p>
+          </div>
+          <textarea
+            rows={2}
+            value={joinInviteTokenInput}
+            onChange={(e) => setJoinInviteTokenInput(e.target.value)}
+            placeholder='FGGUARD1:{"v":1,"f":"fam_...","i":"ginv_...","s":"..."}'
+            className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
+          />
+          <button
+            type="submit"
+            disabled={busyAction === 'accept_guardian_invite' || !joinInviteTokenInput.trim()}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+          >
+            <Check className="w-3.5 h-3.5" />
+            <span>
+              {busyAction === 'accept_guardian_invite'
+                ? 'Verifying & Joining...'
+                : 'Accept Guardian Invitation'}
+            </span>
+          </button>
+        </form>
       </div>
     );
   }
@@ -3183,6 +3846,9 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                   <span className="font-mono text-[10px] opacity-80">
                     {AGE_BAND_PRESETS[child.ageBand]?.label || child.ageBand}
                   </span>
+                  {child.status === 'ARCHIVED' && (
+                    <span className="text-[10px] font-mono text-amber-300">· Archived</span>
+                  )}
                   {child.instantLockActive && (
                     <Lock className="w-3 h-3 text-red-300" />
                   )}
@@ -3453,14 +4119,23 @@ export const LiveCloudFamilyConsole: React.FC = () => {
               <h3 className="text-sm font-bold text-white">
                 {selectedChild.displayName}&apos;s Paired Android Devices
               </h3>
-              {children.length > 1 && (
+              {(selectedChild.status === 'ARCHIVED' ||
+                children.filter((c) => c.status !== 'ARCHIVED').length > 1) && (
                 <button
                   type="button"
-                  onClick={() => handleDeleteChild(selectedChild)}
-                  className="inline-flex items-center gap-1 text-xs text-red-400 hover:text-red-300 cursor-pointer"
+                  disabled={busyAction === `archive_${selectedChild.id}`}
+                  onClick={() => handleToggleArchiveChild(selectedChild)}
+                  className={`inline-flex items-center gap-1 text-xs cursor-pointer ${
+                    selectedChild.status === 'ARCHIVED'
+                      ? 'text-emerald-400 hover:text-emerald-300'
+                      : 'text-amber-400 hover:text-amber-300'
+                  }`}
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Remove Profile</span>
+                  <span>
+                    {selectedChild.status === 'ARCHIVED'
+                      ? 'Restore Profile'
+                      : 'Archive Profile'}
+                  </span>
                 </button>
               )}
             </div>
@@ -4946,8 +5621,14 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                   type="checkbox"
                   checked={fbDiagnosticsOptIn}
                   onChange={(e) => {
-                    setFbDiagnosticsOptIn(e.target.checked);
-                    if (!e.target.checked) setFbDiagnosticsConsent(false);
+                    const checked = e.target.checked;
+                    setFbDiagnosticsOptIn(checked);
+                    if (checked) {
+                      setFbDiagCapturedAtIso(new Date().toISOString().slice(0, 30));
+                    } else {
+                      setFbDiagnosticsConsent(false);
+                      setFbDiagCapturedAtIso('');
+                    }
                   }}
                   className="rounded border-slate-700 bg-slate-900 text-indigo-600"
                 />
@@ -4976,30 +5657,13 @@ export const LiveCloudFamilyConsole: React.FC = () => {
 
                   <div className="space-y-1">
                     <div className="text-[11px] font-semibold text-indigo-300">
-                      Exact Redacted Payload Preview (90-Day Retention, Zero Storage Cost)
+                      Exact Redacted Payload Preview (Committed Byte-for-Byte · 90-Day Retention)
                     </div>
                     <pre className="p-2.5 rounded bg-slate-900 border border-slate-800 font-mono text-[11px] text-slate-300 overflow-x-auto">
-                      {JSON.stringify(
-                        buildSanitizedDiagnosticPayload({
-                          appVersion: '3.1.0',
-                          buildNumber: '7',
-                          osVersion:
-                            typeof navigator !== 'undefined'
-                              ? String(navigator.platform || 'Web Browser').slice(0, 40)
-                              : 'Web Browser',
-                          deviceModelCoarse: 'Companion Web Console',
-                          syncState: 'IN_SYNC',
-                          connectivityState: 'CLOUD_ONLINE',
-                          policyVersionNumber: selectedChild?.policyVersion ?? 0,
-                          errorCode: fbErrorCode || 'NONE',
-                          scrubbedStackTrace: fbDiagnosticNote || '',
-                        }),
-                        null,
-                        2
-                      )}
+                      {JSON.stringify(previewedDiagnosticPayload, null, 2)}
                     </pre>
                     <p className="text-[11px] text-slate-400">
-                      Excluded automatically: emails, Bearer/JWT tokens, URLs, hex secrets, Guardian PINs, child names, messages, and browsing history.
+                      Excluded automatically: emails, Bearer/JWT tokens, phone numbers, URLs, hex secrets, Guardian PINs, child names, messages, and browsing history.
                     </p>
                   </div>
 
@@ -5011,7 +5675,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                       className="mt-0.5 rounded border-slate-700 bg-slate-900 text-indigo-600"
                     />
                     <span className="text-[11px] text-slate-200">
-                      I have reviewed the redacted diagnostic preview above and explicitly consent to attach it to this submission (auto-expires after 90 days).
+                      I have reviewed the exact redacted diagnostic preview above and explicitly consent to attach it to this submission (90-day retention window; owner-deletable anytime, manual operator purge after expiry).
                     </span>
                   </label>
                 </div>
@@ -5028,15 +5692,17 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             </button>
           </form>
 
-          {/* My Family Feedback History */}
+          {/* My Family Feedback History (Paginated) */}
           <section className="lg:col-span-6 rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
-            <div>
-              <h3 className="text-sm font-bold text-white">
-                My Feedback History ({feedbackList.length})
-              </h3>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Live status updates and support notes for submissions from Android Parent Mode and this companion console.
-              </p>
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  My Feedback History ({feedbackList.length})
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Showing {Math.min(fbVisibleLimit, feedbackList.length)} of {feedbackList.length} family submission(s) from Android Parent Mode and this companion console.
+                </p>
+              </div>
             </div>
 
             {feedbackList.length === 0 ? (
@@ -5044,47 +5710,58 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                 No feedback submissions yet for this family workspace.
               </div>
             ) : (
-              <div className="divide-y divide-slate-800 border-t border-slate-800">
-                {feedbackList.map((item) => (
-                  <div key={item.id} className="py-3.5 space-y-1.5 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
-                        <span className="text-white font-semibold">{item.category}</span>
-                        <span>·</span>
-                        <span>{item.platform}</span>
-                        <span>·</span>
-                        <span>v{item.appVersion}</span>
-                        {item.diagnosticsOptIn && (
-                          <>
-                            <span>·</span>
-                            <span className="text-indigo-300">Diagnostics attached</span>
-                          </>
-                        )}
+              <>
+                <div className="divide-y divide-slate-800 border-t border-slate-800">
+                  {feedbackList.slice(0, fbVisibleLimit).map((item) => (
+                    <div key={item.id} className="py-3.5 space-y-1.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
+                          <span className="text-white font-semibold">{item.category}</span>
+                          <span>·</span>
+                          <span>{item.platform}</span>
+                          <span>·</span>
+                          <span>v{item.appVersion}</span>
+                          {item.diagnosticsOptIn && (
+                            <>
+                              <span>·</span>
+                              <span className="text-indigo-300">Diagnostics attached</span>
+                            </>
+                          )}
+                        </div>
+                        <span
+                          className={`font-mono text-[11px] font-semibold ${
+                            item.status === 'RESOLVED' || item.status === 'CLOSED'
+                              ? 'text-emerald-400'
+                              : item.status === 'IN_PROGRESS' || item.status === 'PLANNED'
+                              ? 'text-indigo-300'
+                              : 'text-amber-300'
+                          }`}
+                        >
+                          {item.status}
+                        </span>
                       </div>
-                      <span
-                        className={`font-mono text-[11px] font-semibold ${
-                          item.status === 'RESOLVED' || item.status === 'CLOSED'
-                            ? 'text-emerald-400'
-                            : item.status === 'IN_PROGRESS' || item.status === 'PLANNED'
-                            ? 'text-indigo-300'
-                            : 'text-amber-300'
-                        }`}
-                      >
-                        {item.status}
-                      </span>
-                    </div>
-                    <p className="text-slate-300 leading-relaxed">{item.description}</p>
-                    {item.triageNote && (
-                      <div className="rounded bg-slate-950 border border-slate-800 px-3 py-2 text-[11px] text-emerald-300">
-                        Support Note: {item.triageNote}
+                      <p className="text-slate-300 leading-relaxed">{item.description}</p>
+                      {item.triageNote && (
+                        <div className="rounded bg-slate-950 border border-slate-800 px-3 py-2 text-[11px] text-emerald-300">
+                          Support Note: {item.triageNote}
+                        </div>
+                      )}
+                      <div className="text-[11px] font-mono tabular-nums text-slate-500">
+                        Submitted {formatTimestamp(item.createdAt)}
                       </div>
-                    )}
-                    <div className="text-[11px] font-mono tabular-nums text-slate-500">
-                      Submitted {formatTimestamp(item.createdAt)}
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+                {feedbackList.length > fbVisibleLimit && (
+                  <button
+                    type="button"
+                    onClick={() => setFbVisibleLimit((prev) => prev + 10)}
+                    className="w-full py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+                  >
+                    Load More Feedback ({feedbackList.length - fbVisibleLimit} remaining)
+                  </button>
+                )}
+              </>
             )}
           </section>
         </div>
@@ -5093,20 +5770,24 @@ export const LiveCloudFamilyConsole: React.FC = () => {
       {/* SECTION: IMMUTABLE AUDIT LOG & GUARDIAN PIN */}
       {activeSection === 'audit' && (
         <div className="space-y-6">
-          {/* Guardian Memberships Viewer (FR-04) */}
-          <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-3">
+          {/* Multi-Guardian Membership Lifecycle (FR-04, Phase 7) */}
+          <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
                   <Users className="w-4 h-4 text-indigo-400" />
-                  <span>Guardian Memberships &amp; Family Schema (FR-04)</span>
+                  <span>Multi-Guardian Memberships &amp; Role Governance (FR-04)</span>
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Multi-guardian role records bound to this tenant boundary. Schema v{family.schemaVersion || 30}
+                  Server-enforced RBAC across this tenant boundary. Schema v{family.schemaVersion || 31}
                   {family.pilotInvitationId ? ` · Pilot Invite ${family.pilotInvitationId}` : ' · Grandfathered v3.0 / Owner Workspace'}.
                 </p>
               </div>
+              <span className="font-mono text-[11px] px-2.5 py-1 rounded-md bg-slate-950 border border-slate-700 text-indigo-300">
+                Your Role: {currentGuardianRole}
+              </span>
             </div>
+
             {members.length === 0 ? (
               <div className="rounded-lg bg-slate-950 border border-slate-800 px-4 py-3 text-xs text-slate-300 flex items-center justify-between">
                 <span>{family.guardianDisplayName} ({user.email})</span>
@@ -5117,7 +5798,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                 {members.map((m) => (
                   <div
                     key={m.id}
-                    className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
                   >
                     <div>
                       <span className="font-semibold text-white">
@@ -5125,19 +5806,183 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                       </span>
                       <span className="text-slate-500 font-mono ml-2">({m.uid.slice(0, 12)}…)</span>
                     </div>
-                    <div className="font-mono text-[11px] flex items-center gap-2">
-                      <span className="text-indigo-300">{m.role}</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-[11px] text-indigo-300">{m.role}</span>
                       <span className="text-slate-600">·</span>
                       <span
-                        className={
-                          m.status === 'ACTIVE' ? 'text-emerald-400' : 'text-amber-300'
-                        }
+                        className={`font-mono text-[11px] ${
+                          m.status === 'ACTIVE'
+                            ? 'text-emerald-400'
+                            : m.status === 'REVOKED'
+                            ? 'text-red-400'
+                            : 'text-amber-300'
+                        }`}
                       >
                         {m.status}
                       </span>
+                      {isPrimaryGuardian &&
+                        m.role !== 'PRIMARY_GUARDIAN' &&
+                        m.status !== 'REVOKED' && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busyAction === `role_${m.uid}`}
+                              onClick={() =>
+                                handleUpdateMemberRole(
+                                  m,
+                                  m.role === 'GUARDIAN' ? 'READ_ONLY_GUARDIAN' : 'GUARDIAN'
+                                )
+                              }
+                              className="ml-2 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium cursor-pointer"
+                            >
+                              {m.role === 'GUARDIAN' ? 'Set Read-Only' : 'Promote to Guardian'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyAction === `revoke_member_${m.uid}`}
+                              onClick={() => handleRevokeMember(m)}
+                              className="px-2.5 py-1 rounded bg-red-950/60 hover:bg-red-900/70 border border-red-500/30 text-red-300 text-[11px] font-semibold cursor-pointer"
+                            >
+                              Revoke Access
+                            </button>
+                          </>
+                        )}
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {/* Primary Guardian Only: Single-Use Secondary Guardian Invitations */}
+            {isPrimaryGuardian && (
+              <div className="border-t border-slate-800 pt-4 space-y-4">
+                <form
+                  onSubmit={handleCreateGuardianInvite}
+                  className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+                >
+                  <label className="md:col-span-4 space-y-1 block">
+                    <span className="text-[11px] font-semibold text-slate-300">
+                      Invited Role (72h single-use)
+                    </span>
+                    <select
+                      value={inviteRole}
+                      onChange={(e) =>
+                        setInviteRole(e.target.value as 'GUARDIAN' | 'READ_ONLY_GUARDIAN')
+                      }
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white"
+                    >
+                      <option value="GUARDIAN">GUARDIAN (Manage children, policies &amp; requests)</option>
+                      <option value="READ_ONLY_GUARDIAN">READ_ONLY_GUARDIAN (View-only oversight)</option>
+                    </select>
+                  </label>
+                  <label className="md:col-span-5 space-y-1 block">
+                    <span className="text-[11px] font-semibold text-slate-300">
+                      Recipient Label / Email Hint (Optional)
+                    </span>
+                    <input
+                      type="text"
+                      maxLength={120}
+                      value={inviteEmailHint}
+                      onChange={(e) => setInviteEmailHint(e.target.value)}
+                      placeholder="e.g. co-parent@example.com"
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white"
+                    />
+                  </label>
+                  <div className="md:col-span-3">
+                    <button
+                      type="submit"
+                      disabled={busyAction === 'guardian_invite_create'}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Issue Invite Token</span>
+                    </button>
+                  </div>
+                </form>
+
+                {latestGuardianInviteToken && (
+                  <div className="rounded-lg bg-emerald-950/30 border border-emerald-500/30 p-3.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-emerald-300">
+                        Single-Use Guardian Invite Token (Share securely out-of-band)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(latestGuardianInviteToken);
+                          setCopiedGuardianInvite(true);
+                          showToast('Guardian invite token copied.');
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer"
+                      >
+                        {copiedGuardianInvite ? (
+                          <Check className="w-3 h-3" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        <span>{copiedGuardianInvite ? 'Copied' : 'Copy Token'}</span>
+                      </button>
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-200 break-all bg-slate-950 rounded p-2 border border-slate-800">
+                      {latestGuardianInviteToken}
+                    </div>
+                  </div>
+                )}
+
+                {guardianInvitations.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Issued Guardian Invitations ({guardianInvitations.length})
+                    </div>
+                    <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg bg-slate-950">
+                      {guardianInvitations.slice(0, 8).map((inv) => (
+                        <div
+                          key={inv.id}
+                          className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="space-y-0.5">
+                            <div className="font-mono text-slate-200">
+                              {inv.id}{' '}
+                              <span className="text-indigo-300">· {inv.role}</span>
+                              {inv.targetEmailHint ? (
+                                <span className="text-slate-400 font-sans ml-2">
+                                  ({inv.targetEmailHint})
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="text-[11px] text-slate-500 font-mono">
+                              Expires {formatTimestamp(inv.expiresAt)}
+                              {inv.claimedByUid ? ` · Accepted by ${inv.claimedByUid.slice(0, 12)}…` : ''}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`font-mono text-[11px] ${
+                                inv.status === 'OPEN'
+                                  ? 'text-emerald-400'
+                                  : inv.status === 'ACCEPTED'
+                                  ? 'text-indigo-300'
+                                  : 'text-slate-500'
+                              }`}
+                            >
+                              {inv.status}
+                            </span>
+                            {inv.status === 'OPEN' && (
+                              <button
+                                type="button"
+                                disabled={busyAction === `revoke_inv_${inv.id}`}
+                                onClick={() => handleRevokeGuardianInvite(inv.id)}
+                                className="px-2 py-1 rounded bg-slate-800 hover:bg-red-900/60 text-red-300 text-[11px] font-medium cursor-pointer"
+                              >
+                                Revoke
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </section>
@@ -5149,10 +5994,10 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             <div className="space-y-1 max-w-xl">
               <div className="flex items-center gap-2 text-sm font-bold text-white">
                 <KeyRound className="w-4 h-4 text-indigo-400" />
-                <span>Child Anti-Tamper Guardian PIN</span>
+                <span>Guardian Security Vault PIN</span>
               </div>
               <p className="text-xs text-slate-400">
-                Synced as a salted PBKDF2-HMAC-SHA256 (120,000 iterations) verifier to Child profiles. Protected by a 5-attempt / 5-minute monotonic lockout on the child&apos;s phone before unpairing, stopping the monitor service, or pausing VPN DNS filtering.
+                Stored strictly as a salted PBKDF2-HMAC-SHA256 verifier inside your guardian-only security vault and never synced to Child profiles or pairing QR codes. Protected Child actions (unpairing, stopping the monitor, or pausing DNS filtering) require a short-lived, single-use Parent-signed unlock code issued in Parent Mode.
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -5337,7 +6182,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                 DPDP / GDPR Privacy Controls (FG30-FR-030)
               </h3>
               <p className="text-xs text-slate-400">
-                Export all family settings, children, devices, and audit logs as secret-scrubbed portable JSON (zero tokens or PIN hashes), or permanently delete all Cloud Firestore records.
+                Export all family settings, children, devices, and audit logs as secret-scrubbed portable JSON (zero tokens or PIN hashes), lock &amp; verifiably delete your family workspace (all 14 subcollections), or separately delete your Firebase Auth login account.
               </p>
               <div className="flex flex-wrap gap-2.5 pt-1">
                 <button
@@ -5348,19 +6193,43 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                   <Download className="w-3.5 h-3.5" />
                   <span>Export Privacy JSON</span>
                 </button>
+                {isPrimaryGuardian && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowDeleteAccountConfirm(false);
+                      setShowDeleteFamilyConfirm(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-300 text-xs font-semibold cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{family.status === 'CLOSING' ? 'Resume Family Deletion' : 'Delete Entire Family'}</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => setShowDeleteFamilyConfirm(true)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-300 text-xs font-semibold cursor-pointer"
+                  onClick={() => {
+                    setShowDeleteFamilyConfirm(false);
+                    setDeleteAccountError(null);
+                    setDeleteAccountPassword('');
+                    setShowDeleteAccountConfirm(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-red-500/30 text-red-200 text-xs font-semibold cursor-pointer"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete Entire Family</span>
+                  <ShieldAlert className="w-3.5 h-3.5" />
+                  <span>Delete Firebase Account</span>
                 </button>
               </div>
-              {showDeleteFamilyConfirm && (
+              {deleteFamilyProgress && (
+                <p className="text-xs font-mono text-amber-300">{deleteFamilyProgress}</p>
+              )}
+              {showDeleteFamilyConfirm && isPrimaryGuardian && (
                 <div className="rounded-lg bg-red-950/40 border border-red-500/40 p-3 space-y-2 text-xs">
                   <p className="text-red-200 font-semibold">
-                    Confirm permanent erasure of all family documents, children, policies, devices, telemetry, and audit logs in Cloud Firestore?
+                    Confirm permanent erasure of your family workspace?
+                  </p>
+                  <p className="text-red-200/80">
+                    This transitions the workspace to irreversible <span className="font-mono">CLOSING</span> lock, revokes all bound child devices, paginates &amp; deletes all 14 subcollections (including guardian PIN vault, invitations, feedback, and diagnostics), verifies empty, and erases the family root and ownership index. Your Firebase Auth login account stays intact unless you separately choose Delete Firebase Account.
                   </p>
                   <div className="flex gap-2">
                     <button
@@ -5369,11 +6238,69 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                       disabled={busyAction === 'delete_family'}
                       className="px-3 py-1.5 rounded bg-red-600 hover:bg-red-500 text-white font-semibold cursor-pointer"
                     >
-                      {busyAction === 'delete_family' ? 'Deleting...' : 'Yes, Delete Permanently'}
+                      {busyAction === 'delete_family' ? 'Locking & Deleting...' : 'Yes, Lock & Delete Permanently'}
                     </button>
                     <button
                       type="button"
                       onClick={() => setShowDeleteFamilyConfirm(false)}
+                      className="px-3 py-1.5 rounded bg-slate-800 text-slate-300 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+              {showDeleteAccountConfirm && user && (
+                <div className="rounded-lg bg-red-950/40 border border-red-500/40 p-3 space-y-2.5 text-xs">
+                  <p className="text-red-200 font-semibold">
+                    Delete Firebase Auth Account ({user.email || user.uid})
+                  </p>
+                  <p className="text-red-200/80">
+                    This permanently deletes your Firebase Authentication login identity. Recent re-authentication is required immediately before deletion.
+                  </p>
+                  {isPrimaryGuardian && (
+                    <label className="flex items-start gap-2 text-red-100 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={deleteOwnedFamilyWithAccount}
+                        onChange={(e) => setDeleteOwnedFamilyWithAccount(e.target.checked)}
+                        className="mt-0.5"
+                      />
+                      <span>
+                        Also lock &amp; verifiably delete my owned family workspace and all 14 cloud subcollections first (recommended — aborts account removal if family erasure is incomplete).
+                      </span>
+                    </label>
+                  )}
+                  {user.providerData.some((p) => p.providerId === 'password') && (
+                    <input
+                      type="password"
+                      value={deleteAccountPassword}
+                      onChange={(e) => setDeleteAccountPassword(e.target.value)}
+                      placeholder="Confirm current account password..."
+                      className="w-full max-w-sm bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white"
+                    />
+                  )}
+                  {deleteAccountError && (
+                    <p className="text-red-300 font-medium">{deleteAccountError}</p>
+                  )}
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteAuthAccount()}
+                      disabled={busyAction === 'delete_account'}
+                      className="px-3 py-1.5 rounded bg-red-600 hover:bg-red-500 text-white font-semibold cursor-pointer"
+                    >
+                      {busyAction === 'delete_account'
+                        ? 'Re-Authenticating & Deleting...'
+                        : 'Re-Authenticate & Delete Account'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowDeleteAccountConfirm(false);
+                        setDeleteAccountPassword('');
+                        setDeleteAccountError(null);
+                      }}
                       className="px-3 py-1.5 rounded bg-slate-800 text-slate-300 cursor-pointer"
                     >
                       Cancel
@@ -5652,11 +6579,11 @@ export const LiveCloudFamilyConsole: React.FC = () => {
                 <div className="flex flex-col items-center gap-3 bg-white p-5 rounded-xl">
                   <QRCodeSVG value={activeChildPairPayload} size={220} level="L" />
                   <div className="text-center space-y-0.5">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                      6-Digit Proof-of-Secret Code
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                      256-Bit Single-Use QR · Numeric Cloud Fallback Disabled
                     </div>
-                    <div className="text-2xl font-mono font-bold tracking-[0.25em] text-slate-900 tabular-nums">
-                      {activeChildPairCode}
+                    <div className="text-xs font-mono text-slate-500">
+                      Zero Guardian credentials or PIN hashes embedded
                     </div>
                   </div>
                 </div>
