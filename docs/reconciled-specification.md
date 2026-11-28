@@ -1,8 +1,16 @@
-# FAMILYGUARD — RECONCILED IMPLEMENTATION SPECIFICATION & ARCHITECTURAL BASELINE
-**Platform:** Android-First Parental Control Platform (Parent App + Child App + Spring Boot Cloud Plane)  
-**Document Version:** 2.7 (Milestone 7 Release Hardening & Google Play Readiness Complete)  
+> **HISTORICAL BASELINE NOTICE (SUPERSEDED BY v3.0 / v3.1 ARCHITECTURE — ADR-001 THROUGH ADR-022):**  
+> This document preserves the historical **v2.7 Milestone 0–7** Spring Boot / PostgreSQL / standalone `app-parent` & `app-child` prototype record for traceability only. It is **NOT** the active runtime architecture.  
+> For the authoritative **FamilyGuard™ v3.1** zero-cost Firebase Starter Tier (Firebase Auth + Cloud Firestore + Unified Android APK `com.familyguard.app` + Optional Companion Web Console) architecture, security rules, and operational procedures, consult:
+> - `/docs/ADR_v3.0.md` (Historical v3.0 & initial v3.1 ADRs: ADR-001 – ADR-012)
+> - `/docs/ADR_v3.1.md` (Authoritative v3.1 Correction Release ADRs: ADR-013 – ADR-022)
+> - `/firebase-blueprint.json` and `/security_spec.md` (Canonical Firestore schema & security invariants)
+> - `/docs/PILOT_OPERATIONS_v3.1.md` (100-slot Console runbook, UID-only admin allowlist, manual 90-day diagnostic purge, and cross-client parity matrix)
+
+# FAMILYGUARD — RECONCILED IMPLEMENTATION SPECIFICATION & ARCHITECTURAL BASELINE (HISTORICAL v2.7)
+**Platform:** Android-First Parental Control Platform (Historical Milestone 0–7 Reference: Parent App + Child App + Spring Boot Cloud Plane)  
+**Document Version:** 2.7 (Historical Milestone 7 Record — Superseded by v3.0/v3.1 Firebase Starter Tier Architecture)  
 **Date:** November 2026  
-**Status:** All Milestones Complete: M0 Approved • M1 Verified • M2 Verified • M3 Verified • M4 Verified • M5 Verified • M6 Verified • M7 Verified (100/100 Tests Passed)  
+**Status:** Historical Milestone 0–7 Archive (Non-Authoritative for v3.1 Runtime; See `/docs/ADR_v3.1.md`)  
 
 ---
 

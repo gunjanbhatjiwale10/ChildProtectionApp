@@ -129,16 +129,8 @@ export function generateHmacSecretHex(): string {
 }
 
 /**
- * Generates a cryptographically random 6-digit pairing code (100000..999999).
- */
-export function generateSixDigitCode(): string {
-  const arr = new Uint32Array(1);
-  crypto.getRandomValues(arr);
-  return String(100000 + (arr[0] % 900000));
-}
-
-/**
- * Generates a 256-bit (64 lowercase hex char) single-use pairing secret (Rev 1.2 FGCHILD30).
+ * Generates a 256-bit (64 lowercase hex char) single-use pairing secret (FGCHILD31 / FGCHILD30).
+ * 6-digit numeric cloud pairing is disabled in v3.1 Phase 6+.
  */
 export function generatePairingSecret256Hex(): string {
   const bytes = new Uint8Array(32);
@@ -147,7 +139,7 @@ export function generatePairingSecret256Hex(): string {
 }
 
 /**
- * Rev 1.2 proof-of-secret hash for FGCHILD30 single-use pairing sessions.
+ * Proof-of-secret hash for FGCHILD31 / FGCHILD30 single-use 256-bit QR pairing sessions.
  * Byte-for-byte identical to Android OfflineCryptoHelper.computeV30PairingClaimHash().
  */
 export async function computeV30PairingClaimHash(
@@ -155,16 +147,6 @@ export async function computeV30PairingClaimHash(
   secret256Hex: string
 ): Promise<string> {
   return sha256Hex(`FG30_PAIR:${sessionId.trim()}:${secret256Hex.trim().toLowerCase()}`);
-}
-
-/**
- * Legacy v2.1 proof-of-secret hash for FGCHILD21 pairing sessions.
- */
-export async function computePairingClaimHash(
-  sessionId: string,
-  sixDigitCode: string
-): Promise<string> {
-  return sha256Hex(`FG21_PAIR:${sessionId.trim()}:${sixDigitCode.trim()}`);
 }
 
 /**

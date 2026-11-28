@@ -149,9 +149,16 @@ Before inviting external families, execute all 5 physical checks:
 4. **Three-Family Isolation:** Enroll Family A and Family B with distinct invite codes; confirm Family A cannot read/mutate Family B's children, devices, policies, or feedback, and a revoked Child phone loses Cloud access immediately.
 5. **Feedback & Support Triage:** Submit feedback with opt-in diagnostics from Parent Mode, inspect the scrubbed payload in **Support Triage**, update status to `UNDER_REVIEW`, verify the parent sees the status update and `SUPPORT_ADMIN` audit entry, and export CSV/JSON.
 
+### 5.1 Independent Mobile Parent Mode & Cross-Client Single-Schema Parity (Phase 10)
+- **Zero Web Console Dependency:** The unified Android app (`android/app`, `android/core-model`) communicates directly with Firebase Auth + Cloud Firestore REST endpoints. Every Parent workflow (sign-up, email verification, atomic pilot onboarding, multi-child add/edit/archive, policy publish/rollback, `FGCHILD31` QR pairing, `FGUNLOCK1` one-time Child unlock issuance, `FGGUARD1` multi-guardian management, opt-in feedback, verified 5-stage family closure, and re-authenticated Auth account deletion) functions **100% independently while the Optional Companion Web Console is offline**.
+- **Single Canonical 18-Path Firestore Schema (Zero Duplicate Collections):** Both Android (`CloudSyncClient.kt`) and the Optional Companion Web Console (`src/components/LiveCloudFamilyConsole.tsx`, `src/components/SupportTriageConsole.tsx`) read and write the exact same 18 paths defined in `/firebase-blueprint.json`:
+  - **Top-Level (3):** `/pilotInvitations/{id}`, `/platformAdmin/{uid}`, `/guardianFamilyIndex/{uid}`
+  - **Family Root + Subcollections (15):** `/families/{fid}` plus `guardianSecurity`, `members`, `guardianInvitations`, `pairingSessions`, `deviceAuth`, `children`, `policies`, `devices`, `syncCursors`, `telemetry`, `requests`, `feedback`, `diagnosticReports`, and `auditLogs`.
+- Any undeclared shadow or duplicate path (e.g. web-only or android-only collections) is rejected by the default-deny rule (`match /{document=**} { allow read, write: if false; }`), verified by `test/firebase-rules/phase10-cross-client-parity.rules.test.ts`.
+
 ---
 
 ## 6. Rollback Runbook
 
-- **Rules Rollback:** Revert `/firestore.rules` from git history and deploy via Firebase Console / `DeployRules`. Because all v3.1 schema fields (`schemaVersion`, `permissions`, `deviceLabel`, `model`, `connectivity`, `feedback`, `diagnosticReports`, `members`) are strictly additive, v3.0 clients continue functioning without data loss.
+- **Rules Rollback:** Revert `/firestore.rules` from git history and deploy via Firebase Console / `DeployRules`. Because all v3.1 schema fields and subcollections (`schemaVersion`, `permissions`, `deviceLabel`, `model`, `connectivity`, `guardianFamilyIndex`, `guardianSecurity`, `guardianInvitations`, `feedback`, `diagnosticReports`, `members`, `closingInitiatedAt`, `deletionCheckpoint`) are strictly additive, v3.0 clients continue functioning without data loss.
 - **APK Rollback:** Never downgrade `versionCode` on installed devices (Android rejects downgrades); instead ship a hotfix `versionCode = 8` signed with the same continuity keystore.
