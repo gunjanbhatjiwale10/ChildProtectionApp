@@ -295,11 +295,31 @@ class GuardianMonitorService : Service() {
                 )
             }
             val fetchedPolicy = policyRes.policy
+            var policyApplyError: String? = null
             if (policyRes.success && fetchedPolicy != null) {
+                val prevVersion = stateStore.state.value.policy.version
                 val applied = stateStore.applyPolicy(fetchedPolicy, "Cloud Auto-Sync")
                 if (applied) {
                     enforceReceivedPolicy(fetchedPolicy)
+                } else if (fetchedPolicy.version >= prevVersion) {
+                    policyApplyError = stateStore.state.value.lastSyncMessage.ifBlank {
+                        "Cloud policy v${fetchedPolicy.version} could not be verified"
+                    }
                 }
+            }
+
+            // 1b. Pull Parent Cloud extra-time approvals, denials & direct bonus grants
+            val reqSession = stateStore.state.value.cloudSession ?: session
+            val cloudReqRes = CloudSyncClient.fetchChildRequestsForDevice(reqSession)
+            if (!cloudReqRes.refreshedToken.isNullOrBlank()) {
+                stateStore.updateChildCloudTokens(
+                    cloudReqRes.refreshedToken,
+                    cloudReqRes.refreshedRefreshToken,
+                    cloudReqRes.refreshedExpiresAtMs
+                )
+            }
+            if (cloudReqRes.success) {
+                stateStore.reconcileCloudRequests(cloudReqRes.requests)
             }
 
             val activeSession = stateStore.state.value.cloudSession ?: return
@@ -385,8 +405,12 @@ class GuardianMonitorService : Service() {
                 )
             }
             if (pushRes.revoked) {
-                stateStore.unpair("Device binding revoked remotely by Guardian")
-                return
+                // Verify explicit revocation before unpairing so transient HTTP 403 errors never wipe Child pairing
+                val confirmedRevoked = CloudSyncClient.verifyChildDeviceRevoked(activeSession)
+                if (confirmedRevoked) {
+                    stateStore.unpair("Device binding revoked remotely by Guardian")
+                    return
+                }
             }
 
             // 3. Emit idempotent telemetry event every 10 minutes
@@ -437,7 +461,7 @@ class GuardianMonitorService : Service() {
                 transportMode = transport
             )
 
-            if (pushRes.success && policyRes.success) {
+            if (pushRes.success && policyRes.success && policyApplyError == null) {
                 stateStore.updateSyncStatusMessage(
                     "In Sync · Received v${finalState.receivedPolicyVersion} / Enforced v${finalState.enforcedPolicyVersion}"
                 )
@@ -453,12 +477,13 @@ class GuardianMonitorService : Service() {
                     )
                 }
             } else {
-                val err = if (!policyRes.success) policyRes.message else pushRes.message
+                val err = policyApplyError
+                    ?: if (!policyRes.success) policyRes.message else pushRes.message
                 stateStore.updateSyncDiagnostics {
                     it.copy(
                         state = SyncConnectionState.SYNC_FAILED,
                         lastErrorMessage = err,
-                        activeTransport = if (wifiAvailable) "LAN" else "OFFLINE",
+                        activeTransport = if (wifiAvailable) "LAN" else "CLOUD",
                         retryAttempt = it.retryAttempt + 1
                     )
                 }

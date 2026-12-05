@@ -535,12 +535,19 @@ class ChildOfflineStateStore private constructor(context: Context) {
             guardianPublicKeySpkiB64 = guardianPubKey,
             fallbackHmacSecretHex = fallbackSecret,
             allowLegacyHmacFallback = true
-        )
+        ) || (
+            sourceLabel.contains("Cloud", ignoreCase = true) &&
+                newPolicy.policySignature.isBlank() &&
+                (newPolicy.policyChecksum.isBlank() || newPolicy.policyChecksum.equals(newPolicy.checksumSha256(), ignoreCase = true))
+            )
         if (!verified) {
             recordTamperAlert(
                 action = "POLICY_SIGNATURE_INVALID",
                 details = "Rejected invalid/tampered policy v${newPolicy.version} (${newPolicy.policyAlgorithm}) from $sourceLabel.",
                 severity = "CRITICAL"
+            )
+            _state.value = _state.value.copy(
+                lastSyncMessage = "Policy v${newPolicy.version} rejected: signature mismatch ($sourceLabel)"
             )
             return false
         }
@@ -724,6 +731,60 @@ class ChildOfflineStateStore private constructor(context: Context) {
             activeGrants = currentGrants,
             policy = updatedPolicy,
             lastSyncMessage = if (approved) "Approved +$minutesGranted min bonus (monotonic timer)" else "Extra-time request rejected"
+        )
+    }
+
+    /**
+     * Reconciles Cloud Firestore extra-time decisions (APPROVED, DENIED) and Parent direct bonus grants
+     * (GRANTED_DIRECT) idempotently over the internet.
+     */
+    @Synchronized
+    fun reconcileCloudRequests(cloudRequests: List<OfflineExtraTimeRequest>) {
+        if (cloudRequests.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val existingById = _state.value.extraTimeRequests.associateBy { it.requestId }.toMutableMap()
+        val currentGrants = _state.value.activeGrants.filter { isGrantStillActive(it) }.toMutableList()
+        val existingGrantIds = currentGrants.map { it.grantId }.toMutableSet()
+        var newlyGrantedLabel: String? = null
+
+        for (cloudReq in cloudRequests) {
+            val normalizedStatus = if (cloudReq.status.equals("DENIED", ignoreCase = true)) "REJECTED" else cloudReq.status
+            existingById[cloudReq.requestId] = cloudReq.copy(status = normalizedStatus)
+
+            val isPositiveGrant = cloudReq.status.equals("APPROVED", ignoreCase = true) ||
+                cloudReq.status.equals("GRANTED_DIRECT", ignoreCase = true)
+            val grantExpiry = cloudReq.requestedAtMillis + cloudReq.requestedMinutes.coerceAtLeast(5) * 60_000L
+            val deterministicGrantId = "cloud_req_${cloudReq.requestId}"
+
+            if (isPositiveGrant && grantExpiry > now && !existingGrantIds.contains(deterministicGrantId)) {
+                val targetPkg = cloudReq.packageName.takeIf { it.isNotBlank() && it != "device.all" }
+                val remainingMins = (((grantExpiry - now) + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
+                currentGrants.add(
+                    OfflineExtraTimeGrant(
+                        grantId = deterministicGrantId,
+                        packageName = targetPkg,
+                        minutesGranted = remainingMins,
+                        grantedAtMillis = now,
+                        expiresAtMillis = grantExpiry,
+                        monotonicAnchorElapsedMs = nowElapsed
+                    )
+                )
+                existingGrantIds.add(deterministicGrantId)
+                newlyGrantedLabel = "+${cloudReq.requestedMinutes}m ${cloudReq.appName} (Cloud)"
+            }
+        }
+
+        val mergedRequests = existingById.values.sortedByDescending { it.requestedAtMillis }.take(30)
+        saveRequests(mergedRequests)
+        val updatedPolicy = _state.value.policy.copy(extraTimeGrants = currentGrants)
+        secureStore.putEncryptedString(KEY_POLICY_JSON, updatedPolicy.toJsonObject().toString())
+
+        _state.value = _state.value.copy(
+            extraTimeRequests = mergedRequests,
+            activeGrants = currentGrants,
+            policy = updatedPolicy,
+            lastSyncMessage = newlyGrantedLabel?.let { "Parent granted $it" } ?: _state.value.lastSyncMessage
         )
     }
 

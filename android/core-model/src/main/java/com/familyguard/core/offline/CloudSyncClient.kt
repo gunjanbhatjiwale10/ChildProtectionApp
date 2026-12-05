@@ -123,6 +123,30 @@ data class GuardianPinMigrationResult(
     val message: String = ""
 )
 
+data class FamilyRequestsFetchResult(
+    val success: Boolean,
+    val requests: List<OfflineExtraTimeRequest> = emptyList(),
+    val refreshedSession: ParentCloudSession? = null,
+    val message: String = ""
+)
+
+data class ChildRequestsFetchResult(
+    val success: Boolean,
+    val requests: List<OfflineExtraTimeRequest> = emptyList(),
+    val refreshedToken: String? = null,
+    val refreshedRefreshToken: String? = null,
+    val refreshedExpiresAtMs: Long = 0L,
+    val message: String = ""
+)
+
+data class CloudDiagnosticCheckItem(
+    val id: String,
+    val label: String,
+    val status: String, // PASS, WARN, FAIL
+    val detail: String,
+    val fixHint: String = ""
+)
+
 /**
  * Renewable HTTPS Firebase Auth REST + Firestore REST v1 client for FamilyGuard v3.0 P0.
  * - Strictly Firebase Starter Tier zero-cost (no Cloud Functions, no paid services).
@@ -1133,10 +1157,19 @@ object CloudSyncClient {
                 body = retry.second
             }
 
-            // Auto-heal HTTP 403 (stale email_verified token, missing child doc in Firestore, or ownerUid mismatch)
+            // Auto-heal HTTP 403 (unverified email, stale token, missing child doc in Firestore, or ownerUid mismatch)
             if (code == 403) {
                 if (active.refreshToken.isNotBlank()) {
                     active = ensureFreshParentSession(active, forceRefresh = true)
+                }
+                // Check email verification explicitly so we never return a vague 403 if email isn't verified yet
+                val acctCheck = lookupGuardianAccount(active.idToken, active.apiKey)
+                if (acctCheck.success && !acctCheck.emailVerified) {
+                    return@withContext PairingSessionIssueResult(
+                        success = false,
+                        refreshedSession = active.copy(emailVerified = false),
+                        message = "Guardian email (${active.email.ifBlank { acctCheck.email }}) is not verified yet. Click the verification link in your inbox, then tap Generate QR again."
+                    )
                 }
                 // Sync ownerUid from family doc if present
                 try {
@@ -1155,13 +1188,18 @@ object CloudSyncClient {
                 try {
                     val childUrl = URL("${baseUrl(active.projectId, active.databaseId)}/families/${active.familyId}/children/$safeChildId")
                     val (cCode, _) = executeRequest(childUrl, "GET", active.idToken, null)
-                    if (cCode == 404 && policySnapshot != null) {
+                    if (cCode == 404) {
+                        val fallbackPolicy = policySnapshot ?: OfflinePolicySnapshot(
+                            familyId = active.familyId,
+                            childId = safeChildId,
+                            version = 1
+                        )
                         val created = createChildProfileInCloud(
                             parentSession = active,
                             childId = safeChildId,
                             displayName = safeChildName,
                             ageBand = ageBand,
-                            policy = policySnapshot,
+                            policy = fallbackPolicy,
                             avatarId = avatarId
                         )
                         created.refreshedSession?.let { active = it }
@@ -1384,6 +1422,141 @@ object CloudSyncClient {
                 code = retry.first
                 body = retry.second
             }
+
+            // Auto-heal HTTP 403 (unverified email, missing child doc, legacy v3.0 guardianPinHash, or lower policyVersion)
+            if (code == 403) {
+                if (active.refreshToken.isNotBlank()) {
+                    active = ensureFreshParentSession(active, forceRefresh = true)
+                }
+                val acctCheck = lookupGuardianAccount(active.idToken, active.apiKey)
+                if (acctCheck.success && !acctCheck.emailVerified) {
+                    return@withContext PolicyPublishResult(
+                        success = false,
+                        refreshedSession = active.copy(emailVerified = false),
+                        message = "Guardian email (${active.email.ifBlank { acctCheck.email }}) is not verified yet. Open the verification email, then tap Sync Now."
+                    )
+                }
+
+                // Sync ownerUid from family doc
+                try {
+                    val famUrl = URL("${baseUrl(active.projectId, active.databaseId)}/families/${active.familyId}")
+                    val (fCode, fBody) = executeRequest(famUrl, "GET", active.idToken, null)
+                    if (fCode == 200) {
+                        val famOwner = fsString(runCatching { JSONObject(fBody).optJSONObject("fields") }.getOrNull(), "ownerUid")
+                        if (!famOwner.isNullOrBlank() && famOwner != active.ownerUid) {
+                            active = active.copy(ownerUid = famOwner)
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+
+                // Inspect remote child doc: create if 404, strip legacy v3.0 guardianPinHash, or bump version if behind
+                var bumpedVersion = signed.version.coerceAtLeast(1)
+                var childCreatedNow = false
+                try {
+                    val childUrl = URL("${baseUrl(active.projectId, active.databaseId)}/families/${active.familyId}/children/$childId")
+                    val (cCode, cBody) = executeRequest(childUrl, "GET", active.idToken, null)
+                    if (cCode == 404) {
+                        val created = createChildProfileInCloud(
+                            parentSession = active,
+                            childId = childId,
+                            displayName = displayName,
+                            ageBand = safeAgeBand,
+                            policy = signed
+                        )
+                        created.refreshedSession?.let { active = it }
+                        if (created.success) {
+                            childCreatedNow = true
+                        }
+                    } else if (cCode == 200) {
+                        val cFields = runCatching { JSONObject(cBody).optJSONObject("fields") }.getOrNull()
+                        val remoteVer = fsInt(cFields, "policyVersion") ?: 0
+                        if (remoteVer > bumpedVersion) {
+                            bumpedVersion = remoteVer + 1
+                        }
+                        if (cFields != null && cFields.has("guardianPinHash")) {
+                            // Strip legacy v3.0 guardianPinHash from child doc & ensure guardianSecurity/{ownerUid} exists
+                            val legacyPin = fsString(cFields, "guardianPinHash") ?: active.guardianPinHash
+                            val secUrl = URL("${baseUrl(active.projectId, active.databaseId)}/families/${active.familyId}/guardianSecurity/${active.ownerUid}")
+                            val (secCode, _) = executeRequest(secUrl, "GET", active.idToken, null)
+                            val secPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}/guardianSecurity/${active.ownerUid}")
+                            val migWrites = JSONArray()
+                            if (secCode == 404 && legacyPin.length >= 64) {
+                                val kdfAlgo = if (legacyPin.startsWith("pbkdf2_sha256$")) "PBKDF2_HMAC_SHA256" else "SHA256_LEGACY"
+                                val secFields = JSONObject()
+                                    .put("familyId", strVal(active.familyId))
+                                    .put("ownerUid", strVal(active.ownerUid))
+                                    .put("guardianUid", strVal(active.ownerUid))
+                                    .put("guardianPinHash", strVal(legacyPin))
+                                    .put("kdfAlgorithm", strVal(kdfAlgo))
+                                    .put("migrationVersion", intVal(1))
+                                migWrites.put(
+                                    JSONObject()
+                                        .put("update", JSONObject().put("name", secPath).put("fields", secFields))
+                                        .put("currentDocument", JSONObject().put("exists", false))
+                                        .put(
+                                            "updateTransforms",
+                                            JSONArray()
+                                                .put(serverTimeTransform("createdAt"))
+                                                .put(serverTimeTransform("updatedAt"))
+                                        )
+                                )
+                            }
+                            migWrites.put(
+                                JSONObject()
+                                    .put("update", JSONObject().put("name", childPath).put("fields", JSONObject()))
+                                    .put("updateMask", JSONObject().put("fieldPaths", JSONArray().put("guardianPinHash")))
+                                    .put("updateTransforms", JSONArray().put(serverTimeTransform("updatedAt")))
+                            )
+                            executeRequest(commitUrl, "POST", active.idToken, JSONObject().put("writes", migWrites).toString())
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+
+                if (childCreatedNow) {
+                    return@withContext PolicyPublishResult(
+                        success = true,
+                        refreshedSession = active,
+                        message = "Created child profile & published policy v${signed.version} to Cloud"
+                    )
+                }
+
+                val retrySigned = if (bumpedVersion != signed.version) {
+                    policy.copy(version = bumpedVersion).signAsymmetric(active.hmacSecretHex, actor = "PARENT_ANDROID")
+                } else {
+                    signed
+                }
+                childUpdateFields
+                    .put("policyVersion", intVal(retrySigned.version.coerceAtLeast(1)))
+                    .put("policyChecksum", strVal(retrySigned.policyChecksum.take(64)))
+                    .put("policySignature", strVal(retrySigned.policySignature.take(256)))
+                revisionFields
+                    .put("ownerUid", strVal(active.ownerUid))
+                    .put("version", intVal(retrySigned.version.coerceAtLeast(1)))
+                    .put("policyChecksum", strVal(retrySigned.policyChecksum.take(64)))
+                    .put("policySignature", strVal(retrySigned.policySignature.take(256)))
+
+                val retryPolicyDocId = "${childId}_v${retrySigned.version}_${System.currentTimeMillis().toString(36)}".take(96)
+                val retryPolicyPath = docPath(active.projectId, active.databaseId, "families/${active.familyId}/policies/$retryPolicyDocId")
+                val retryWrites = JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("update", JSONObject().put("name", childPath).put("fields", childUpdateFields))
+                            .put("updateMask", JSONObject().put("fieldPaths", childMaskPaths))
+                            .put("updateTransforms", JSONArray().put(serverTimeTransform("updatedAt")))
+                    )
+                    .put(
+                        JSONObject()
+                            .put("update", JSONObject().put("name", retryPolicyPath).put("fields", revisionFields))
+                            .put("currentDocument", JSONObject().put("exists", false))
+                            .put("updateTransforms", JSONArray().put(serverTimeTransform("createdAt")))
+                    )
+                val retry = executeRequest(commitUrl, "POST", active.idToken, JSONObject().put("writes", retryWrites).toString())
+                code = retry.first
+                body = retry.second
+            }
+
             if (code in 200..299) {
                 PolicyPublishResult(
                     success = true,
@@ -2766,6 +2939,554 @@ object CloudSyncClient {
     }
 
     /**
+     * Verifies whether a Child device has truly been revoked by checking deviceAuth/{uid} and devices/{deviceId}.
+     * Prevents false-positive unpairing on transient HTTP 403 token/schema errors.
+     */
+    suspend fun verifyChildDeviceRevoked(session: ChildDeviceCloudSession): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val active = ensureFreshChildSession(session, forceRefresh = true)
+            val authUrl = URL("${baseUrl(active.projectId, active.databaseId)}/families/${active.familyId}/deviceAuth/${active.deviceAuthUid}")
+            val (aCode, aBody) = executeRequest(authUrl, "GET", active.deviceIdToken, null)
+            if (aCode == 404) return@withContext true
+            if (aCode == 200) {
+                val status = fsString(runCatching { JSONObject(aBody).optJSONObject("fields") }.getOrNull(), "status")
+                if (status.equals("REVOKED", ignoreCase = true)) return@withContext true
+            }
+            val safeDev = active.deviceId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
+            val devUrl = URL("${baseUrl(active.projectId, active.databaseId)}/families/${active.familyId}/devices/$safeDev")
+            val (dCode, dBody) = executeRequest(devUrl, "GET", active.deviceIdToken, null)
+            if (dCode == 404) return@withContext true
+            if (dCode == 200) {
+                val status = fsString(runCatching { JSONObject(dBody).optJSONObject("fields") }.getOrNull(), "status")
+                if (status.equals("REVOKED", ignoreCase = true)) return@withContext true
+            }
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Parent pulls extra-time requests & direct bonus grants from /families/{fid}/requests over Cloud Firestore.
+     */
+    suspend fun fetchFamilyRequests(
+        parentSession: ParentCloudSession,
+        childId: String = ""
+    ): FamilyRequestsFetchResult = withContext(Dispatchers.IO) {
+        try {
+            var active = ensureFreshParentSession(parentSession)
+            val url = URL("${baseUrl(active.projectId, active.databaseId)}/families/${active.familyId}/requests?pageSize=35")
+            var (code, body) = executeRequest(url, "GET", active.idToken, null)
+            if (code == 401 && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = executeRequest(url, "GET", active.idToken, null)
+                code = retry.first
+                body = retry.second
+            }
+            if (code != 200) {
+                return@withContext FamilyRequestsFetchResult(
+                    success = false,
+                    refreshedSession = active,
+                    message = friendlyFirestoreError(code, body)
+                )
+            }
+            val docs = JSONObject(body).optJSONArray("documents") ?: JSONArray()
+            val list = mutableListOf<OfflineExtraTimeRequest>()
+            for (i in 0 until docs.length()) {
+                val doc = docs.optJSONObject(i) ?: continue
+                val fields = doc.optJSONObject("fields") ?: continue
+                val docChildId = fsString(fields, "childId") ?: continue
+                if (childId.isNotBlank() && docChildId != childId) continue
+                val reqId = doc.optString("name", "").substringAfterLast('/')
+                if (reqId.isBlank()) continue
+                val createdMs = fsTimestampMs(fields, "createdAt").takeIf { it > 0L } ?: System.currentTimeMillis()
+                list.add(
+                    OfflineExtraTimeRequest(
+                        requestId = reqId,
+                        packageName = fsString(fields, "packageName") ?: "device.all",
+                        appName = fsString(fields, "appName") ?: "Screen Time",
+                        requestedMinutes = fsInt(fields, "requestedMinutes") ?: 15,
+                        reason = fsString(fields, "reason")?.takeIf { it.isNotBlank() },
+                        status = fsString(fields, "status") ?: "PENDING",
+                        requestedAtMillis = createdMs,
+                        expiresAtMillis = createdMs + 15 * 60_000L
+                    )
+                )
+            }
+            val sorted = list.sortedByDescending { it.requestedAtMillis }
+            FamilyRequestsFetchResult(
+                success = true,
+                requests = sorted,
+                refreshedSession = active,
+                message = "Loaded ${sorted.size} cloud extra-time requests"
+            )
+        } catch (t: Throwable) {
+            FamilyRequestsFetchResult(false, message = "Cloud requests offline (${t.message ?: "network"})")
+        }
+    }
+
+    /**
+     * Parent approves or denies a pending extra-time request directly in Cloud Firestore.
+     * Enforces firestore.rules affectedKeys().hasOnly(['status', 'updatedAt']).
+     */
+    suspend fun resolveExtraTimeRequest(
+        parentSession: ParentCloudSession,
+        requestId: String,
+        approved: Boolean
+    ): CloudSyncResult = withContext(Dispatchers.IO) {
+        try {
+            var active = ensureFreshParentSession(parentSession)
+            val safeId = requestId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
+            val fullName = docPath(active.projectId, active.databaseId, "families/${active.familyId}/requests/$safeId")
+            val nextStatus = if (approved) "APPROVED" else "DENIED"
+            val fields = JSONObject().put("status", strVal(nextStatus))
+            val commitBody = JSONObject().put(
+                "writes",
+                JSONArray().put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", fullName).put("fields", fields))
+                        .put("updateMask", JSONObject().put("fieldPaths", JSONArray().put("status")))
+                        .put("updateTransforms", JSONArray().put(serverTimeTransform("updatedAt")))
+                )
+            ).toString()
+            val commitUrl = URL("${baseUrl(active.projectId, active.databaseId)}:commit")
+            var (code, body) = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+            if (code == 401 && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+                code = retry.first
+                body = retry.second
+            }
+            CloudSyncResult(
+                success = code in 200..299,
+                statusCode = code,
+                refreshedToken = active.idToken,
+                refreshedRefreshToken = active.refreshToken,
+                refreshedExpiresAtMs = active.idTokenExpiresAtMs,
+                message = when {
+                    code in 200..299 -> if (approved) "Approved request over Cloud Firestore" else "Denied request over Cloud Firestore"
+                    code == 403 && approved -> "Request approval denied (HTTP 403): 15-min approval window may have expired. Use Direct Bonus Time instead."
+                    else -> friendlyFirestoreError(code, body)
+                }
+            )
+        } catch (t: Throwable) {
+            CloudSyncResult(false, message = "Cloud decision offline (${t.message ?: "network"})")
+        }
+    }
+
+    /**
+     * Parent sends a direct bonus time grant (GRANTED_DIRECT) over Cloud Firestore without waiting for a Child request.
+     */
+    suspend fun createDirectBonusGrantInCloud(
+        parentSession: ParentCloudSession,
+        childId: String,
+        childName: String,
+        packageName: String,
+        appName: String,
+        minutes: Int,
+        reason: String
+    ): CloudSyncResult = withContext(Dispatchers.IO) {
+        try {
+            var active = ensureFreshParentSession(parentSession)
+            val safeChildId = ChildRosterReconciler.buildIdempotentChildId(childId)
+            val reqId = "direct_${System.currentTimeMillis().toString(36)}_${OfflineCryptoHelper.generateSecretHex(4)}"
+            val fullName = docPath(active.projectId, active.databaseId, "families/${active.familyId}/requests/$reqId")
+            val safePkg = packageName.trim().ifBlank { "device.all" }.take(120)
+            val safeApp = appName.trim().ifBlank { "All Apps Bonus" }.take(80)
+            val safeMins = minutes.coerceIn(5, 120)
+            val fields = JSONObject()
+                .put("familyId", strVal(active.familyId))
+                .put("ownerUid", strVal(active.ownerUid))
+                .put("childId", strVal(safeChildId))
+                .put("childName", strVal(childName.trim().ifBlank { "Child" }.take(60)))
+                .put("packageName", strVal(safePkg))
+                .put("appName", strVal(safeApp))
+                .put("requestedMinutes", intVal(safeMins))
+                .put("reason", strVal(reason.trim().ifBlank { "Direct bonus time granted by parent" }.take(200)))
+                .put("status", strVal("GRANTED_DIRECT"))
+            val commitBody = JSONObject().put(
+                "writes",
+                JSONArray().put(
+                    JSONObject()
+                        .put("update", JSONObject().put("name", fullName).put("fields", fields))
+                        .put("currentDocument", JSONObject().put("exists", false))
+                        .put(
+                            "updateTransforms",
+                            JSONArray()
+                                .put(serverTimeTransform("createdAt"))
+                                .put(serverTimeTransform("updatedAt"))
+                        )
+                )
+            ).toString()
+            val commitUrl = URL("${baseUrl(active.projectId, active.databaseId)}:commit")
+            var (code, body) = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+            if (code == 401 && active.refreshToken.isNotBlank()) {
+                active = ensureFreshParentSession(active, forceRefresh = true)
+                val retry = executeRequest(commitUrl, "POST", active.idToken, commitBody)
+                code = retry.first
+                body = retry.second
+            }
+            CloudSyncResult(
+                success = code in 200..299,
+                statusCode = code,
+                refreshedToken = active.idToken,
+                refreshedRefreshToken = active.refreshToken,
+                refreshedExpiresAtMs = active.idTokenExpiresAtMs,
+                message = if (code in 200..299) {
+                    "Sent +${safeMins}m direct bonus time ($safeApp) over Cloud"
+                } else {
+                    friendlyFirestoreError(code, body)
+                }
+            )
+        } catch (t: Throwable) {
+            CloudSyncResult(false, message = "Direct bonus offline (${t.message ?: "network"})")
+        }
+    }
+
+    /**
+     * Bound Child queries its own scoped requests (APPROVED, DENIED, GRANTED_DIRECT) over Cloud Firestore
+     * using structuredQuery filtering familyId == active.familyId && childId == active.childId.
+     */
+    suspend fun fetchChildRequestsForDevice(
+        session: ChildDeviceCloudSession
+    ): ChildRequestsFetchResult = withContext(Dispatchers.IO) {
+        try {
+            var active = ensureFreshChildSession(session)
+            val queryUrl = URL("${baseUrl(active.projectId, active.databaseId)}/families/${active.familyId}:runQuery")
+            val structuredQuery = JSONObject().put(
+                "structuredQuery",
+                JSONObject()
+                    .put("from", JSONArray().put(JSONObject().put("collectionId", "requests")))
+                    .put(
+                        "where",
+                        JSONObject().put(
+                            "compositeFilter",
+                            JSONObject()
+                                .put("op", "AND")
+                                .put(
+                                    "filters",
+                                    JSONArray()
+                                        .put(
+                                            JSONObject().put(
+                                                "fieldFilter",
+                                                JSONObject()
+                                                    .put("field", JSONObject().put("fieldPath", "familyId"))
+                                                    .put("op", "EQUAL")
+                                                    .put("value", strVal(active.familyId))
+                                            )
+                                        )
+                                        .put(
+                                            JSONObject().put(
+                                                "fieldFilter",
+                                                JSONObject()
+                                                    .put("field", JSONObject().put("fieldPath", "childId"))
+                                                    .put("op", "EQUAL")
+                                                    .put("value", strVal(active.childId))
+                                            )
+                                        )
+                                )
+                        )
+                    )
+                    .put("limit", 25)
+            ).toString()
+
+            var (code, body) = executeRequest(queryUrl, "POST", active.deviceIdToken, structuredQuery)
+            if (code == 401 && active.deviceRefreshToken.isNotBlank()) {
+                active = ensureFreshChildSession(active, forceRefresh = true)
+                val retry = executeRequest(queryUrl, "POST", active.deviceIdToken, structuredQuery)
+                code = retry.first
+                body = retry.second
+            }
+            if (code !in 200..299) {
+                return@withContext ChildRequestsFetchResult(
+                    success = false,
+                    refreshedToken = active.deviceIdToken,
+                    refreshedRefreshToken = active.deviceRefreshToken,
+                    refreshedExpiresAtMs = active.idTokenExpiresAtMs,
+                    message = "Child requests HTTP $code"
+                )
+            }
+            val arr = runCatching { JSONArray(body) }.getOrNull() ?: JSONArray()
+            val list = mutableListOf<OfflineExtraTimeRequest>()
+            for (i in 0 until arr.length()) {
+                val doc = arr.optJSONObject(i)?.optJSONObject("document") ?: continue
+                val fields = doc.optJSONObject("fields") ?: continue
+                val reqId = doc.optString("name", "").substringAfterLast('/')
+                if (reqId.isBlank()) continue
+                val createdMs = fsTimestampMs(fields, "createdAt").takeIf { it > 0L } ?: System.currentTimeMillis()
+                list.add(
+                    OfflineExtraTimeRequest(
+                        requestId = reqId,
+                        packageName = fsString(fields, "packageName") ?: "device.all",
+                        appName = fsString(fields, "appName") ?: "Screen Time",
+                        requestedMinutes = fsInt(fields, "requestedMinutes") ?: 15,
+                        reason = fsString(fields, "reason")?.takeIf { it.isNotBlank() },
+                        status = fsString(fields, "status") ?: "PENDING",
+                        requestedAtMillis = createdMs,
+                        expiresAtMillis = createdMs + 15 * 60_000L
+                    )
+                )
+            }
+            ChildRequestsFetchResult(
+                success = true,
+                requests = list.sortedByDescending { it.requestedAtMillis },
+                refreshedToken = active.deviceIdToken,
+                refreshedRefreshToken = active.deviceRefreshToken,
+                refreshedExpiresAtMs = active.idTokenExpiresAtMs,
+                message = "Synced ${list.size} cloud request updates"
+            )
+        } catch (t: Throwable) {
+            ChildRequestsFetchResult(false, message = "Child requests offline (${t.message ?: "network"})")
+        }
+    }
+
+    /**
+     * Live 5-Point Firebase Auth & Cloud Sync Diagnostic Probe for Parent & Child Android Modes.
+     */
+    suspend fun runLiveAuthAndSyncDiagnostic(
+        parentSession: ParentCloudSession? = null,
+        childSession: ChildDeviceCloudSession? = null,
+        activeChildId: String = "",
+        localPolicyVersion: Int = 0,
+        apiKey: String = DEFAULT_API_KEY
+    ): List<CloudDiagnosticCheckItem> = withContext(Dispatchers.IO) {
+        val checks = mutableListOf<CloudDiagnosticCheckItem>()
+        val probeKey = parentSession?.apiKey?.ifBlank { apiKey }
+            ?: childSession?.apiKey?.ifBlank { apiKey }
+            ?: apiKey
+
+        // 1. Auth & Verification Check
+        var freshParent: ParentCloudSession? = parentSession
+        var freshChild: ChildDeviceCloudSession? = childSession
+        if (parentSession != null) {
+            freshParent = ensureFreshParentSession(parentSession, forceRefresh = true)
+            val acct = lookupGuardianAccount(freshParent.idToken, freshParent.apiKey)
+            if (acct.success && acct.emailVerified) {
+                checks.add(
+                    CloudDiagnosticCheckItem(
+                        id = "auth_verify",
+                        label = "Guardian Email Verification",
+                        status = "PASS",
+                        detail = "Verified Guardian (${acct.email.ifBlank { freshParent.email }})"
+                    )
+                )
+            } else if (acct.success && !acct.emailVerified) {
+                checks.add(
+                    CloudDiagnosticCheckItem(
+                        id = "auth_verify",
+                        label = "Guardian Email Verification",
+                        status = "FAIL",
+                        detail = "Email (${acct.email.ifBlank { freshParent.email }}) is NOT verified yet — Firestore blocks all writes & QR generation with HTTP 403.",
+                        fixHint = "Open the verification email sent by Firebase Auth, click the link, then tap Sync Now."
+                    )
+                )
+            } else {
+                checks.add(
+                    CloudDiagnosticCheckItem(
+                        id = "auth_verify",
+                        label = "Guardian Email Verification",
+                        status = "WARN",
+                        detail = "Could not verify account status (${acct.message}).",
+                        fixHint = "Check internet connectivity or sign out and sign back in."
+                    )
+                )
+            }
+        } else if (childSession != null) {
+            freshChild = ensureFreshChildSession(childSession, forceRefresh = true)
+            val ok = freshChild.deviceIdToken.isNotBlank() && freshChild.deviceAuthUid.isNotBlank()
+            checks.add(
+                CloudDiagnosticCheckItem(
+                    id = "auth_verify",
+                    label = "Isolated Child Device Identity",
+                    status = if (ok) "PASS" else "FAIL",
+                    detail = if (ok) "Active Anonymous UID (${freshChild.deviceAuthUid.take(10)}...) · Token refreshed." else "Missing device auth token.",
+                    fixHint = if (ok) "" else "Re-scan a 15-minute FGCHILD31 QR code from Parent Mode."
+                )
+            )
+        } else {
+            checks.add(
+                CloudDiagnosticCheckItem(
+                    id = "auth_verify",
+                    label = "Cloud Session",
+                    status = "FAIL",
+                    detail = "No active cloud session linked on this device.",
+                    fixHint = "Sign in (Parent) or scan a 15-minute FGCHILD31 QR code (Child)."
+                )
+            )
+        }
+
+        // 2. Firebase Anonymous Sign-In Availability Probe (required for Child QR claiming)
+        val anonProbe = signInAnonymously(probeKey)
+        if (anonProbe.success) {
+            checks.add(
+                CloudDiagnosticCheckItem(
+                    id = "anon_auth",
+                    label = "Anonymous Sign-In (Child QR Claiming)",
+                    status = "PASS",
+                    detail = "Enabled in Firebase Authentication — Child phones can claim FGCHILD31 QR sessions."
+                )
+            )
+        } else {
+            val disabled = anonProbe.errorCode.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) ||
+                anonProbe.errorCode.contains("ADMIN_ONLY_OPERATION", ignoreCase = true)
+            checks.add(
+                CloudDiagnosticCheckItem(
+                    id = "anon_auth",
+                    label = "Anonymous Sign-In (Child QR Claiming)",
+                    status = if (disabled) "FAIL" else "WARN",
+                    detail = if (disabled) {
+                        "Anonymous Sign-In is DISABLED in Firebase Console (${anonProbe.errorCode}). Child QR pairing cannot succeed over internet."
+                    } else {
+                        "Anonymous auth probe returned: ${anonProbe.message}"
+                    },
+                    fixHint = if (disabled) {
+                        "Open Firebase Console -> Authentication -> Sign-in method -> Enable 'Anonymous'."
+                    } else {
+                        "Verify internet connectivity and Firebase API key."
+                    }
+                )
+            )
+        }
+
+        // 3. Family & Binding Integrity
+        if (freshParent != null) {
+            val famUrl = URL("${baseUrl(freshParent.projectId, freshParent.databaseId)}/families/${freshParent.familyId}")
+            val (fCode, fBody) = executeRequest(famUrl, "GET", freshParent.idToken, null)
+            val memUrl = URL("${baseUrl(freshParent.projectId, freshParent.databaseId)}/families/${freshParent.familyId}/members/${freshParent.ownerUid}")
+            val (mCode, _) = executeRequest(memUrl, "GET", freshParent.idToken, null)
+            if (fCode == 200) {
+                val famOwner = fsString(runCatching { JSONObject(fBody).optJSONObject("fields") }.getOrNull(), "ownerUid") ?: ""
+                val ownerMatch = famOwner == freshParent.ownerUid
+                checks.add(
+                    CloudDiagnosticCheckItem(
+                        id = "family_integrity",
+                        label = "Family & Guardian Membership",
+                        status = if (ownerMatch) "PASS" else "WARN",
+                        detail = "Family ${freshParent.familyId} accessible · ownerUid ${if (ownerMatch) "matches" else "differs ($famOwner)"} · member doc HTTP $mCode.",
+                        fixHint = if (ownerMatch) "" else "Tap Sync Now to align ownerUid."
+                    )
+                )
+            } else {
+                checks.add(
+                    CloudDiagnosticCheckItem(
+                        id = "family_integrity",
+                        label = "Family & Guardian Membership",
+                        status = "FAIL",
+                        detail = "Family read returned HTTP $fCode (${friendlyFirestoreError(fCode, fBody)}).",
+                        fixHint = "Verify Guardian email is confirmed and Firestore rules are deployed."
+                    )
+                )
+            }
+        } else if (freshChild != null) {
+            val authUrl = URL("${baseUrl(freshChild.projectId, freshChild.databaseId)}/families/${freshChild.familyId}/deviceAuth/${freshChild.deviceAuthUid}")
+            val (aCode, aBody) = executeRequest(authUrl, "GET", freshChild.deviceIdToken, null)
+            val status = fsString(runCatching { JSONObject(aBody).optJSONObject("fields") }.getOrNull(), "status") ?: "UNKNOWN"
+            checks.add(
+                CloudDiagnosticCheckItem(
+                    id = "family_integrity",
+                    label = "Child Device Cloud Binding",
+                    status = if (aCode == 200 && status == "ACTIVE") "PASS" else "FAIL",
+                    detail = if (aCode == 200) "deviceAuth status = $status for family ${freshChild.familyId}." else "deviceAuth lookup HTTP $aCode.",
+                    fixHint = if (aCode == 200 && status == "ACTIVE") "" else "Generate a fresh FGCHILD31 QR on Parent and re-pair."
+                )
+            )
+        }
+
+        // 4. Child Profile & Policy Parity
+        val targetCid = activeChildId.ifBlank { freshParent?.childId ?: freshChild?.childId ?: "" }
+        if (freshParent != null && targetCid.isNotBlank()) {
+            val cUrl = URL("${baseUrl(freshParent.projectId, freshParent.databaseId)}/families/${freshParent.familyId}/children/$targetCid")
+            val (cCode, cBody) = executeRequest(cUrl, "GET", freshParent.idToken, null)
+            if (cCode == 200) {
+                val cFields = runCatching { JSONObject(cBody).optJSONObject("fields") }.getOrNull()
+                val remoteVer = fsInt(cFields, "policyVersion") ?: 0
+                val hasLegacyPin = cFields?.has("guardianPinHash") == true
+                checks.add(
+                    CloudDiagnosticCheckItem(
+                        id = "child_policy",
+                        label = "Child Profile & Policy Parity",
+                        status = if (!hasLegacyPin) "PASS" else "WARN",
+                        detail = "Cloud child '$targetCid' found · Cloud v$remoteVer vs Local v$localPolicyVersion" +
+                            if (hasLegacyPin) " · Legacy v3.0 PIN field detected (auto-migrates on Sync Now)." else ".",
+                        fixHint = if (hasLegacyPin) "Tap Sync Now once to auto-strip legacy PIN field." else ""
+                    )
+                )
+            } else {
+                checks.add(
+                    CloudDiagnosticCheckItem(
+                        id = "child_policy",
+                        label = "Child Profile & Policy Parity",
+                        status = "FAIL",
+                        detail = "Child profile '$targetCid' returned HTTP $cCode (missing child doc blocks QR generation).",
+                        fixHint = "Tap Sync Now or Generate QR to auto-provision the missing child profile in Firestore."
+                    )
+                )
+            }
+        } else if (freshChild != null) {
+            val pRes = fetchChildPolicyForDevice(freshChild)
+            checks.add(
+                CloudDiagnosticCheckItem(
+                    id = "child_policy",
+                    label = "Child Cloud Policy Fetch",
+                    status = if (pRes.success) "PASS" else "FAIL",
+                    detail = if (pRes.success && pRes.policy != null) {
+                        "Fetched Cloud policy v${pRes.policy.version} (${pRes.policy.policyAlgorithm}) · Local v$localPolicyVersion."
+                    } else {
+                        "Cloud policy fetch failed: ${pRes.message}"
+                    },
+                    fixHint = if (pRes.success) "" else "Check internet access and ensure Parent has published a policy."
+                )
+            )
+        }
+
+        // 5. Device Heartbeat & Requests Channel
+        if (freshParent != null) {
+            val devRes = fetchFamilyDevices(freshParent)
+            val reqRes = fetchFamilyRequests(freshParent, targetCid)
+            val activeDevs = devRes.devices.filter { it.status != "REVOKED" }
+            val ok = devRes.success && reqRes.success
+            checks.add(
+                CloudDiagnosticCheckItem(
+                    id = "sync_channel",
+                    label = "Devices & Cloud Requests Channel",
+                    status = when {
+                        !ok -> "FAIL"
+                        activeDevs.isEmpty() -> "WARN"
+                        else -> "PASS"
+                    },
+                    detail = if (ok) {
+                        "Devices reachable (${activeDevs.size} active) · Cloud requests reachable (${reqRes.requests.size} total)."
+                    } else {
+                        "Devices: ${devRes.message} · Requests: ${reqRes.message}"
+                    },
+                    fixHint = when {
+                        !ok -> "Ensure latest Firestore rules are deployed and Guardian email is verified."
+                        activeDevs.isEmpty() -> "No active Child device linked yet — scan the 15-min FGCHILD31 QR on the Child phone."
+                        else -> ""
+                    }
+                )
+            )
+        } else if (freshChild != null) {
+            val reqRes = fetchChildRequestsForDevice(freshChild)
+            checks.add(
+                CloudDiagnosticCheckItem(
+                    id = "sync_channel",
+                    label = "Cloud Requests & Heartbeat Channel",
+                    status = if (reqRes.success) "PASS" else "FAIL",
+                    detail = if (reqRes.success) {
+                        "Two-way Cloud requests channel active (${reqRes.requests.size} records synced)."
+                    } else {
+                        "Child requests query failed: ${reqRes.message}"
+                    },
+                    fixHint = if (reqRes.success) "" else "Ensure latest Firestore rules are deployed and tap Sync Now."
+                )
+            )
+        }
+
+        checks
+    }
+
+    /**
      * P0-2 SyncCursor upsert for Child Mode (/families/{fid}/syncCursors/{deviceId}).
      */
     suspend fun upsertChildSyncCursor(
@@ -3487,7 +4208,7 @@ object CloudSyncClient {
             bedtimeWeekendStart = fsString(fields, "bedtimeWeekendStart") ?: "22:30",
             bedtimeWeekendEnd = fsString(fields, "bedtimeWeekendEnd") ?: "08:00",
             categoryLimits = catLimits,
-            appRules = appRules.ifEmpty { OfflinePolicySnapshot.defaultAppRules() },
+            appRules = appRules,
             scheduleWindows = scheduleWindows,
             customBlockedDomains = blockedDomains,
             customAllowedDomains = allowedDomains,

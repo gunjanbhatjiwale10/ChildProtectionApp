@@ -45,6 +45,7 @@ import com.familyguard.core.offline.ChildCloudSyncState
 import com.familyguard.core.offline.ChildPairingPayload
 import com.familyguard.core.offline.ChildRosterReconciler
 import com.familyguard.core.offline.ChildUnlockTokenCodec
+import com.familyguard.core.offline.CloudDiagnosticCheckItem
 import com.familyguard.core.offline.CloudSyncClient
 import com.familyguard.core.offline.DiagnosticScrubber
 import com.familyguard.core.offline.DomainRuleImportResult
@@ -397,6 +398,10 @@ fun ParentAppRoot(
                         val devRes = CloudSyncClient.fetchFamilyDevices(freshCloud)
                         devRes.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
                         if (devRes.success) stateStore.setCloudDevices(devRes.devices)
+
+                        val reqRes = CloudSyncClient.fetchFamilyRequests(freshCloud, stateStore.state.value.childId)
+                        reqRes.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
+                        if (reqRes.success) stateStore.setCloudRequests(reqRes.requests)
 
                         val histRes = CloudSyncClient.fetchPolicyHistory(freshCloud, stateStore.state.value.childId)
                         histRes.refreshedSession?.let { stateStore.updateParentCloudSession(it) }
@@ -1023,6 +1028,30 @@ fun ParentAppRoot(
         scope.launch {
             isSyncing = true
             try {
+                val cloud = stateStore.state.value.parentCloudSession
+                var cloudMsg: String? = null
+                if (cloud != null) {
+                    val resolveRes = CloudSyncClient.resolveExtraTimeRequest(
+                        parentSession = cloud,
+                        requestId = req.requestId,
+                        approved = approved
+                    )
+                    if (!resolveRes.refreshedToken.isNullOrBlank()) {
+                        stateStore.updateParentCloudSession(
+                            cloud.copy(
+                                idToken = resolveRes.refreshedToken!!,
+                                refreshToken = resolveRes.refreshedRefreshToken?.ifBlank { cloud.refreshToken } ?: cloud.refreshToken,
+                                idTokenExpiresAtMs = if (resolveRes.refreshedExpiresAtMs > 0L) resolveRes.refreshedExpiresAtMs else cloud.idTokenExpiresAtMs
+                            )
+                        )
+                    }
+                    cloudMsg = resolveRes.message
+                    val reqRes = CloudSyncClient.fetchFamilyRequests(
+                        stateStore.state.value.parentCloudSession ?: cloud,
+                        stateStore.state.value.childId
+                    )
+                    if (reqRes.success) stateStore.setCloudRequests(reqRes.requests)
+                }
                 publishPendingPolicyIfNeeded()
                 if (host.isNotBlank()) {
                     val res = syncClient.sendExtraTimeDecision(
@@ -1036,6 +1065,8 @@ fun ParentAppRoot(
                         familyId = latest.familyId
                     )
                     stateStore.setSyncStatus(res.message, isError = !res.success)
+                } else if (!cloudMsg.isNullOrBlank()) {
+                    stateStore.setSyncStatus(cloudMsg, isError = cloudMsg.contains("denied", ignoreCase = true) || cloudMsg.contains("403"))
                 }
             } finally {
                 isSyncing = false
@@ -1043,7 +1074,48 @@ fun ParentAppRoot(
         }
     }
 
-    val pendingCount = uiState.telemetry?.pendingRequests?.count { it.status == "PENDING" } ?: 0
+    fun handleDirectBonusGrant(minutes: Int, packageName: String = "device.all", appName: String = "All Apps Bonus", reason: String = "Direct bonus time granted by parent") {
+        val safeMins = minutes.coerceIn(5, 120)
+        stateStore.grantDirectBonus(safeMins)
+        scope.launch {
+            isSyncing = true
+            try {
+                val snap = stateStore.state.value
+                val cloud = snap.parentCloudSession
+                if (cloud != null) {
+                    val directRes = CloudSyncClient.createDirectBonusGrantInCloud(
+                        parentSession = cloud,
+                        childId = snap.childId,
+                        childName = snap.childName,
+                        packageName = packageName,
+                        appName = appName,
+                        minutes = safeMins,
+                        reason = reason
+                    )
+                    if (!directRes.refreshedToken.isNullOrBlank()) {
+                        stateStore.updateParentCloudSession(
+                            cloud.copy(
+                                idToken = directRes.refreshedToken!!,
+                                refreshToken = directRes.refreshedRefreshToken?.ifBlank { cloud.refreshToken } ?: cloud.refreshToken,
+                                idTokenExpiresAtMs = if (directRes.refreshedExpiresAtMs > 0L) directRes.refreshedExpiresAtMs else cloud.idTokenExpiresAtMs
+                            )
+                        )
+                    }
+                    stateStore.setSyncStatus(directRes.message, isError = !directRes.success)
+                    val reqRes = CloudSyncClient.fetchFamilyRequests(
+                        stateStore.state.value.parentCloudSession ?: cloud,
+                        snap.childId
+                    )
+                    if (reqRes.success) stateStore.setCloudRequests(reqRes.requests)
+                }
+                publishPendingPolicyIfNeeded()
+            } finally {
+                isSyncing = false
+            }
+        }
+    }
+
+    val pendingCount = uiState.mergedRequests.count { it.status == "PENDING" }
 
     FamilyGuardTheme {
         if (!uiState.onboardingCompleted) {
@@ -1103,8 +1175,7 @@ fun ParentAppRoot(
                                 syncNow(pushPolicy = true, pullTelemetry = true)
                             },
                             onGrantDirectBonus = { mins ->
-                                stateStore.grantDirectBonus(mins)
-                                syncNow(pushPolicy = true, pullTelemetry = true)
+                                handleDirectBonusGrant(mins)
                             },
                             onOpenPolicyHistory = { showPolicyHistoryDialog = true },
                             onGoToDevices = { currentDestination = ParentDestination.Devices },
@@ -1182,7 +1253,10 @@ fun ParentAppRoot(
                             isSyncing = isSyncing,
                             onRefresh = { syncNow(pushPolicy = false, pullTelemetry = true) },
                             onApprove = { req, mins -> handleExtraTimeDecision(req, true, mins) },
-                            onReject = { req -> handleExtraTimeDecision(req, false, 0) }
+                            onReject = { req -> handleExtraTimeDecision(req, false, 0) },
+                            onGrantDirectBonus = { mins, pkg, appName ->
+                                handleDirectBonusGrant(mins, pkg, appName)
+                            }
                         )
 
                         ParentDestination.Settings -> ParentSettingsScreen(
@@ -2248,6 +2322,9 @@ private fun ParentDevicesScreen(
     var pilotInviteCode by remember { mutableStateOf("") }
     var renameDialogDeviceId by remember { mutableStateOf<String?>(null) }
     var renameInput by remember { mutableStateOf("") }
+    var diagItems by remember { mutableStateOf<List<CloudDiagnosticCheckItem>>(emptyList()) }
+    var isRunningDiag by remember { mutableStateOf(false) }
+    val diagScope = rememberCoroutineScope()
 
     val qrString = remember(uiState.invite) { uiState.invite.toQrString() }
     val qrBitmap = remember(qrString) { QrCodeGenerator.generateQrBitmap(qrString, 560) }
@@ -2317,6 +2394,70 @@ private fun ParentDevicesScreen(
                                 fontWeight = FontWeight.Medium,
                                 color = if (pairingStatusIsError) FamilyGuardColors.ErrorText else FamilyGuardColors.StatusEnforcedText
                             )
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                isRunningDiag = true
+                                diagScope.launch {
+                                    diagItems = CloudSyncClient.runLiveAuthAndSyncDiagnostic(
+                                        parentSession = uiState.parentCloudSession,
+                                        activeChildId = uiState.childId,
+                                        localPolicyVersion = uiState.policy.version
+                                    )
+                                    isRunningDiag = false
+                                }
+                            },
+                            enabled = !isRunningDiag,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(if (isRunningDiag) "Running Live Firebase Auth & Sync Check..." else "Run Live Auth & Cloud Sync Diagnostic")
+                        }
+
+                        if (diagItems.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(FamilyGuardColors.NeutralBackground, RoundedCornerShape(10.dp))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Live 5-Point Firebase Auth & Sync Diagnostics",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = FamilyGuardColors.PrimaryNavy
+                                )
+                                diagItems.forEach { item ->
+                                    val badgeColor = when (item.status) {
+                                        "PASS" -> FamilyGuardColors.StatusEnforcedText
+                                        "WARN" -> FamilyGuardColors.WarningText
+                                        else -> FamilyGuardColors.ErrorText
+                                    }
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = "[${item.status}] ${item.label}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = badgeColor
+                                        )
+                                        Text(
+                                            text = item.detail,
+                                            fontSize = 11.sp,
+                                            color = FamilyGuardColors.BodyText
+                                        )
+                                        if (item.fixHint.isNotBlank()) {
+                                            Text(
+                                                text = "Fix: ${item.fixHint}",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = FamilyGuardColors.AccentBlue
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         if (cloudChildPair != null) {
@@ -3653,9 +3794,12 @@ private fun ParentRequestsScreen(
     isSyncing: Boolean,
     onRefresh: () -> Unit,
     onApprove: (OfflineExtraTimeRequest, Int) -> Unit,
-    onReject: (OfflineExtraTimeRequest) -> Unit
+    onReject: (OfflineExtraTimeRequest) -> Unit,
+    onGrantDirectBonus: (minutes: Int, packageName: String, appName: String) -> Unit
 ) {
-    val pending = uiState.telemetry?.pendingRequests?.filter { it.status == "PENDING" } ?: emptyList()
+    val allRequests = uiState.mergedRequests
+    val pending = allRequests.filter { it.status == "PENDING" }
+    val recentResolved = allRequests.filter { it.status != "PENDING" }.take(8)
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (isActive) {
@@ -3677,13 +3821,48 @@ private fun ParentRequestsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Extra-Time Requests",
+                    text = "Extra-Time & Bonus",
                     style = MaterialTheme.typography.titleLarge,
                     color = FamilyGuardColors.PrimaryNavy,
                     fontWeight = FontWeight.Bold
                 )
                 OutlinedButton(onClick = onRefresh, enabled = !isSyncing) {
-                    Text(if (isSyncing) "Checking..." else "Pull from Child")
+                    Text(if (isSyncing) "Syncing..." else "Sync Cloud")
+                }
+            }
+        }
+
+        // Direct Parent-to-Child Bonus Time over Internet (Cloud Firestore)
+        item {
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Send Direct Bonus Time to ${uiState.childName}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = FamilyGuardColors.PrimaryNavy
+                    )
+                    Text(
+                        text = "Works over cellular or separate Wi-Fi via Cloud Firestore — no Child request needed.",
+                        fontSize = 11.sp,
+                        color = FamilyGuardColors.SecondaryText
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(15, 30, 60).forEach { mins ->
+                            Button(
+                                onClick = { onGrantDirectBonus(mins, "device.all", "All Apps Bonus") },
+                                enabled = !isSyncing,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.AccentBlue)
+                            ) {
+                                Text("+${mins}m")
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3692,8 +3871,8 @@ private fun ParentRequestsScreen(
             item {
                 EmptyStateView(
                     title = "No Pending Requests",
-                    description = "When ${uiState.childName} taps 'Ask Parent for +15 Min' on a blocked app overlay, tap Pull from Child (or wait for 25s auto-sync) to approve it here.",
-                    actionButtonText = "Check Child Phone",
+                    description = "When ${uiState.childName} taps 'Ask Parent for +15 Min' on a blocked app, tap Sync Cloud (or wait for 25s auto-sync) to approve or deny it over the internet.",
+                    actionButtonText = "Sync Cloud Requests",
                     onActionClick = onRefresh
                 )
             }
@@ -3746,19 +3925,58 @@ private fun ParentRequestsScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 onClick = { onApprove(req, req.requestedMinutes.coerceAtLeast(15)) },
-                                enabled = !isExpired,
+                                enabled = !isExpired && !isSyncing,
                                 modifier = Modifier.weight(1f),
-                                colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.SuccessText)
+                                colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.AccentBlue)
                             ) {
-                                Text(if (isExpired) "Expired" else "Approve +${req.requestedMinutes}m", color = Color.White)
+                                Text(if (isExpired) "Expired" else "Approve +${req.requestedMinutes}m")
                             }
                             OutlinedButton(
                                 onClick = { onReject(req) },
+                                enabled = !isSyncing,
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text(if (isExpired) "Dismiss" else "Reject", color = FamilyGuardColors.ErrorText)
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        if (recentResolved.isNotEmpty()) {
+            item {
+                Text(
+                    text = "Recent Cloud Decisions & Direct Grants",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = FamilyGuardColors.PrimaryNavy
+                )
+            }
+            items(recentResolved) { req ->
+                Card(
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("${req.appName} (+${req.requestedMinutes}m)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = FamilyGuardColors.PrimaryNavy)
+                            if (!req.reason.isNullOrBlank()) {
+                                Text(req.reason, fontSize = 11.sp, color = FamilyGuardColors.SecondaryText)
+                            }
+                        }
+                        Text(
+                            text = req.status,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (req.status == "APPROVED" || req.status == "GRANTED_DIRECT") FamilyGuardColors.StatusEnforcedText else FamilyGuardColors.ErrorText
+                        )
                     }
                 }
             }

@@ -41,8 +41,8 @@ echo "Evidence Log:    $EVIDENCE_LOG"
 echo "========================================================================"
 
 EXPECTED_APP_ID="com.familyguard.app"
-EXPECTED_VERSION_NAME="3.1.0"
-EXPECTED_VERSION_CODE="7"
+EXPECTED_VERSION_NAME="3.1.1"
+EXPECTED_VERSION_CODE="8"
 DEFAULT_V30_CERT_SHA256="52a4917c301392606585ddcb5ed0763867f6afff9a424eb56aa00d47b704adc7"
 
 # 1. Resolve Android SDK, build-tools, and Gradle runner

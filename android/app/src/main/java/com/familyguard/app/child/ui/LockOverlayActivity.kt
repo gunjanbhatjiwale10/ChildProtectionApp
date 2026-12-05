@@ -24,7 +24,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.familyguard.app.child.offline.ChildOfflineStateStore
+import com.familyguard.app.child.service.GuardianMonitorService
 import com.familyguard.core.theme.FamilyGuardColors
 import com.familyguard.core.theme.FamilyGuardTheme
 
@@ -127,6 +129,13 @@ class LockOverlayActivity : ComponentActivity() {
                                         requestedMinutes = 15,
                                         reason = "Need 15 more minutes"
                                     )
+                                    try {
+                                        val syncIntent = Intent(this@LockOverlayActivity, GuardianMonitorService::class.java).apply {
+                                            action = GuardianMonitorService.ACTION_FORCE_SYNC
+                                        }
+                                        ContextCompat.startForegroundService(this@LockOverlayActivity, syncIntent)
+                                    } catch (_: Throwable) {
+                                    }
                                     requestSent = true
                                 },
                                 enabled = !requestSent,

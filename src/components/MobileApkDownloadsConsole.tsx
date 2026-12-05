@@ -64,7 +64,7 @@ const PHYSICAL_TEST_STEPS: ChecklistStep[] = [
     phase: '01. Install Unified v3.1 APK',
     title: 'Install familyguard-v3.1-unified-release.apk on BOTH Phone A (Parent) and Phone B (Child)',
     instruction:
-      'One release-signed APK (com.familyguard.app, v3.1.0, versionCode 7) upgrades cleanly over v3.0.0 using the exact continuity signing certificate. Verify the APK SHA-256 and Cert SHA-256 fingerprints below before sideloading.',
+      'One release-signed APK (com.familyguard.app, v3.1.1, versionCode 8) includes full Cloud extra-time requests, direct parent bonus grants, policy checksum parity, and live 5-point Firebase Auth & Sync diagnostics. Verify the APK SHA-256 and Cert SHA-256 fingerprints below before sideloading.',
   },
   {
     id: 'step_independent_parent_pilot_gate',

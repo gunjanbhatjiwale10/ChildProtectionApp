@@ -105,6 +105,7 @@ import {
   signInWithEmailAndPassword,
   signPolicySnapshot,
 } from '../firebase';
+import { LiveAuthDiagnosticCard } from './LiveAuthDiagnosticCard';
 
 type AgeBand = 'UNDER_9' | '9_TO_12' | '13_TO_15' | '16_PLUS';
 type ConsoleSection =
@@ -5357,7 +5358,13 @@ export const LiveCloudFamilyConsole: React.FC = () => {
 
       {/* SECTION: MULTI-DEVICE MANAGEMENT */}
       {activeSection === 'devices' && (
-        <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
+        <div className="space-y-4">
+          <LiveAuthDiagnosticCard
+            familyId={family?.id}
+            familyName={family?.familyName}
+            selectedChildId={selectedChild?.id}
+          />
+          <section className="rounded-xl bg-slate-900 border border-slate-800 p-6 space-y-4">
           <div className="flex items-center justify-between">
             <div>
               <h3 className="text-sm font-bold text-white">Enrolled Family Devices</h3>
@@ -5575,6 +5582,7 @@ export const LiveCloudFamilyConsole: React.FC = () => {
             </div>
           </div>
         </section>
+        </div>
       )}
 
       {/* SECTION: PARENT FEEDBACK & OPT-IN DIAGNOSTICS CENTRE (FR-11, FR-12) */}

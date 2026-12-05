@@ -44,7 +44,9 @@ import com.familyguard.core.components.EnforcementStatus
 import com.familyguard.core.components.MetricCard
 import com.familyguard.core.components.StatusChip
 import com.familyguard.core.components.UsageProgressBar
+import com.familyguard.core.offline.ChildDeviceCloudSession
 import com.familyguard.core.offline.ChildPairingPayload
+import com.familyguard.core.offline.CloudDiagnosticCheckItem
 import com.familyguard.core.offline.CloudSyncClient
 import com.familyguard.core.offline.IpLegalNotice
 import com.familyguard.core.offline.NumericPairingRateLimiter
@@ -356,7 +358,8 @@ fun ChildAppRoot(
                         ChildDestination.Usage.route -> ChildUsageScreen(stateStore = stateStore)
                         ChildDestination.Help.route -> ChildHelpScreen(
                             localIp = runtimeState.localIpAddress,
-                            cloudLinked = runtimeState.cloudSession != null,
+                            cloudSession = runtimeState.cloudSession,
+                            localPolicyVersion = runtimeState.enforcedPolicyVersion,
                             provisioningMode = runtimeState.provisioningMode,
                             keystoreBacked = runtimeState.keystoreBacked,
                             onEnsureMonitor = { ensureMonitorRunning() },
@@ -1266,36 +1269,93 @@ fun ChildUsageScreen(stateStore: ChildOfflineStateStore) {
 @Composable
 fun ChildHelpScreen(
     localIp: String?,
-    cloudLinked: Boolean,
+    cloudSession: ChildDeviceCloudSession?,
+    localPolicyVersion: Int,
     provisioningMode: String,
     keystoreBacked: Boolean,
     onEnsureMonitor: () -> Unit,
     onShowAbout: () -> Unit
 ) {
-    Column(
+    val cloudLinked = cloudSession != null
+    val diagScope = rememberCoroutineScope()
+    var isRunningDiag by remember { mutableStateOf(false) }
+    var diagItems by remember { mutableStateOf<List<CloudDiagnosticCheckItem>>(emptyList()) }
+
+    LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Card(colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("${IpLegalNotice.PRODUCT_NAME} v3.0 Secure Hybrid Guide", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
-                Text("• Cloud Auto-Sync: ${if (cloudLinked) "ACTIVE (isolated deviceAuthUid + auto-refresh token)" else "Not linked (scan FGCHILD30 QR from Parent Mode or Web Console)"}", fontSize = 13.sp)
-                Text("• Encrypted LAN Endpoint: ${localIp ?: "Unavailable"}:${OfflineCryptoHelper.PEER_SYNC_PORT} (AES-256-GCM + Replay Guard + /reconcile)", fontSize = 13.sp)
-                Text("• Policy Trust: Asymmetric ECDSA P-256 signature verification (ADR-003).", fontSize = 13.sp)
-                Text("• Provisioning Mode: $provisioningMode", fontSize = 13.sp)
-                Text("• Local Credential Storage: ${if (keystoreBacked) "AndroidKeyStore AES-256-GCM (isolated child store)" else "Private SharedPreferences"}", fontSize = 13.sp)
-                Text("• Anti-Tamper PIN: Salted PBKDF2-HMAC-SHA256 with 5-attempt lockout.", fontSize = 13.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = onEnsureMonitor) {
-                        Text("Restart Monitor")
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = FamilyGuardColors.SurfaceWhite)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${IpLegalNotice.PRODUCT_NAME} v3.1 Secure Hybrid Guide", style = MaterialTheme.typography.titleMedium, color = FamilyGuardColors.PrimaryNavy)
+                    Text("• Cloud Auto-Sync: ${if (cloudLinked) "ACTIVE (isolated deviceAuthUid + auto-refresh token)" else "Not linked (scan FGCHILD31 QR from Parent Mode or Web Console)"}", fontSize = 13.sp)
+                    Text("• Encrypted LAN Endpoint: ${localIp ?: "Unavailable"}:${OfflineCryptoHelper.PEER_SYNC_PORT} (AES-256-GCM + Replay Guard + /reconcile)", fontSize = 13.sp)
+                    Text("• Policy Trust: Asymmetric ECDSA P-256 + HMAC-SHA256 verification (ADR-003).", fontSize = 13.sp)
+                    Text("• Provisioning Mode: $provisioningMode", fontSize = 13.sp)
+                    Text("• Local Credential Storage: ${if (keystoreBacked) "AndroidKeyStore AES-256-GCM (isolated child store)" else "Private SharedPreferences"}", fontSize = 13.sp)
+                    Text("• Anti-Tamper Unlock: Parent-signed one-time ECDSA P-256 tokens (FGUNLOCK1) with 5-attempt lockout.", fontSize = 13.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onEnsureMonitor,
+                            colors = ButtonDefaults.buttonColors(containerColor = FamilyGuardColors.AccentBlue)
+                        ) {
+                            Text("Restart Monitor")
+                        }
+                        OutlinedButton(onClick = onShowAbout) {
+                            Text("About & IP Notices")
+                        }
                     }
-                    OutlinedButton(onClick = onShowAbout) {
-                        Text("About & IP Notices")
+                    OutlinedButton(
+                        onClick = {
+                            isRunningDiag = true
+                            diagScope.launch {
+                                diagItems = CloudSyncClient.runLiveAuthAndSyncDiagnostic(
+                                    childSession = cloudSession,
+                                    localPolicyVersion = localPolicyVersion
+                                )
+                                isRunningDiag = false
+                            }
+                        },
+                        enabled = !isRunningDiag,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (isRunningDiag) "Running Live Firebase Auth & Sync Check..." else "Run Live Auth & Cloud Sync Diagnostic")
                     }
+                    if (diagItems.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FamilyGuardColors.NeutralBackground, RoundedCornerShape(10.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "Live 5-Point Firebase Auth & Sync Diagnostics",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = FamilyGuardColors.PrimaryNavy
+                            )
+                            diagItems.forEach { item ->
+                                val badgeColor = when (item.status) {
+                                    "PASS" -> FamilyGuardColors.StatusEnforcedText
+                                    "WARN" -> FamilyGuardColors.WarningText
+                                    else -> FamilyGuardColors.ErrorText
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text("[${item.status}] ${item.label}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = badgeColor)
+                                    Text(item.detail, fontSize = 11.sp, color = FamilyGuardColors.BodyText)
+                                    if (item.fixHint.isNotBlank()) {
+                                        Text("Fix: ${item.fixHint}", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = FamilyGuardColors.AccentBlue)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Text(IpLegalNotice.COPYRIGHT_LINE, fontSize = 11.sp, color = FamilyGuardColors.MutedText)
                 }
-                Text(IpLegalNotice.COPYRIGHT_LINE, fontSize = 11.sp, color = FamilyGuardColors.MutedText)
             }
         }
     }

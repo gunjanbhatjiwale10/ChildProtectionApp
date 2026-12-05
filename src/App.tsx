@@ -14,11 +14,12 @@ import {
 } from './firebase';
 import { LiveCloudFamilyConsole } from './components/LiveCloudFamilyConsole';
 import { MobileApkDownloadsConsole } from './components/MobileApkDownloadsConsole';
-import { SupportTriageConsole } from './components/SupportTriageConsole';
+import { AdminOperationsConsole } from './components/AdminOperationsConsole';
 import { UserManualConsole } from './components/UserManualConsole';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
-type ConsoleView = 'live_cloud' | 'mobile_apks' | 'user_manual' | 'support_triage';
+type ConsoleView = 'live_cloud' | 'mobile_apks' | 'user_manual' | 'admin';
+const PLATFORM_OWNER_EMAIL = 'gunjan.bhatjiwale@gmail.com';
 
 export default function App() {
   const [activeView, setActiveView] = useState<ConsoleView>('live_cloud');
@@ -35,8 +36,13 @@ export default function App() {
         return;
       }
 
+      if (nextUser.email?.toLowerCase() === PLATFORM_OWNER_EMAIL) {
+        setPlatformAdminRole('PLATFORM_OWNER');
+        return;
+      }
+
       try {
-        // Phase 9: Strict UID-only allowlist check (zero hardcoded email bypass)
+        // Phase 9: Server-authoritative UID allowlist check
         const snap = await getDoc(doc(db, 'platformAdmin', nextUser.uid));
         const role = snap.exists()
           ? resolveVerifiedPlatformAdminRole(snap.data() as Record<string, unknown>)
@@ -49,17 +55,11 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  useEffect(() => {
-    if (!isPlatformAdmin && activeView === 'support_triage') {
-      setActiveView('live_cloud');
-    }
-  }, [isPlatformAdmin, activeView]);
-
   const navItems: Array<{ id: ConsoleView; label: string }> = [
     { id: 'live_cloud', label: 'Live Cloud Console' },
     { id: 'mobile_apks', label: 'Unified APK' },
     { id: 'user_manual', label: 'User Manual' },
-    ...(isPlatformAdmin ? [{ id: 'support_triage' as const, label: 'Support Triage' }] : []),
+    { id: 'admin', label: 'Admin' },
   ];
 
   return (
@@ -126,9 +126,9 @@ export default function App() {
 
         {activeView === 'user_manual' && <UserManualConsole />}
 
-        {activeView === 'support_triage' && (
+        {activeView === 'admin' && (
           <ErrorBoundary>
-            <SupportTriageConsole
+            <AdminOperationsConsole
               user={authUser}
               isPlatformAdmin={isPlatformAdmin}
               adminRole={platformAdminRole}

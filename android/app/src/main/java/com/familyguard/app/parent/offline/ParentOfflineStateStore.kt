@@ -160,6 +160,7 @@ data class ParentAppUiState(
     val invite: PairingInvitePayload,
     val activeChildPairingPayload: ChildPairingPayload? = null,
     val cloudDevices: List<CloudDeviceStatus> = emptyList(),
+    val cloudRequests: List<OfflineExtraTimeRequest> = emptyList(),
     val policyHistory: List<PolicyHistoryEntry> = emptyList(),
     val auditLogs: List<OfflineAuditEntry> = emptyList(),
     val guardianPublicKeySpkiB64: String = "",
@@ -174,6 +175,18 @@ data class ParentAppUiState(
 ) {
     val activeChild: ManagedChildEntry
         get() = children.find { it.childId == selectedChildId } ?: children.first()
+
+    val mergedRequests: List<OfflineExtraTimeRequest>
+        get() {
+            val byId = LinkedHashMap<String, OfflineExtraTimeRequest>()
+            cloudRequests.forEach { byId[it.requestId] = it }
+            telemetry?.pendingRequests?.forEach { lanReq ->
+                if (!byId.containsKey(lanReq.requestId)) {
+                    byId[lanReq.requestId] = lanReq
+                }
+            }
+            return byId.values.sortedByDescending { it.requestedAtMillis }
+        }
 
     val childId: String get() = activeChild.childId
     val childName: String get() = activeChild.displayName
@@ -837,6 +850,11 @@ class ParentOfflineStateStore private constructor(context: Context) {
     @Synchronized
     fun setCloudDevices(devices: List<CloudDeviceStatus>) {
         _state.value = _state.value.copy(cloudDevices = devices)
+    }
+
+    @Synchronized
+    fun setCloudRequests(requests: List<OfflineExtraTimeRequest>) {
+        _state.value = _state.value.copy(cloudRequests = requests)
     }
 
     @Synchronized
@@ -1606,6 +1624,12 @@ class ParentOfflineStateStore private constructor(context: Context) {
             )
             child.copy(telemetry = updatedTel)
         }
+        val nextStatus = if (approved) "APPROVED" else "DENIED"
+        _state.value = _state.value.copy(
+            cloudRequests = _state.value.cloudRequests.map {
+                if (it.requestId == request.requestId) it.copy(status = nextStatus) else it
+            }
+        )
 
         if (approved && minutes > 0) {
             val now = System.currentTimeMillis()
